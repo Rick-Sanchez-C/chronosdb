@@ -654,6 +654,31 @@ impl PySeriesStore {
         Ok(out)
     }
 
+    pub fn metrics(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let m = self.inner.metrics();
+        let d = PyDict::new(py);
+        d.set_item("steps_ingested", m.steps_ingested)?;
+        d.set_item("raw_bytes_ingested", m.raw_bytes_ingested)?;
+        d.set_item("disk_bytes_written", m.disk_bytes_written)?;
+        d.set_item("ingest_time_ns", m.ingest_time_ns)?;
+        d.set_item("async_wait_time_ns", m.async_wait_time_ns)?;
+        d.set_item("flushes", m.flushes)?;
+        d.set_item("flush_time_ns", m.flush_time_ns)?;
+        d.set_item("blocks_keyframe", m.blocks_keyframe)?;
+        d.set_item("blocks_sub_prev", m.blocks_sub_prev)?;
+        d.set_item("blocks_sub_keyframe", m.blocks_sub_keyframe)?;
+        d.set_item("blocks_derived_rne", m.blocks_derived_rne)?;
+        d.set_item("exact_cache_hits", m.exact_cache_hits)?;
+        d.set_item("exact_cache_misses", m.exact_cache_misses)?;
+        d.set_item("exact_cache_evictions", m.exact_cache_evictions)?;
+        d.set_item("exact_cache_used_bytes", m.exact_cache_used_bytes)?;
+        d.set_item("view_cache_used_bytes", m.view_cache_used_bytes)?;
+        d.set_item("steps_read", m.steps_read)?;
+        d.set_item("blocks_decoded", m.blocks_decoded)?;
+        d.set_item("slices_read", m.slices_read)?;
+        Ok(d.unbind())
+    }
+
     pub fn flush(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
         let store = Arc::clone(&self.inner);
         let meta_opt = py

@@ -15,6 +15,7 @@ from .types import (
     PruneReport,
     RecoveryReport,
     StepData,
+    StoreMetrics,
     TensorInput,
     TensorOutput,
     TensorSpec,
@@ -464,3 +465,6 @@ class SeriesStore:
 
     def diagnostics(self) -> list[dict[str, Any]]:
         return [dict(item) for item in self._core.diagnostics()]
+
+    def metrics(self) -> StoreMetrics:
+        return StoreMetrics.from_raw_dict(self._core.metrics())

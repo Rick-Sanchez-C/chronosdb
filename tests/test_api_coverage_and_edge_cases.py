@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shutil
 import struct
@@ -21,6 +22,7 @@ from chronosdb import (
     PySeriesStore,
     SeriesStore,
     StepData,
+    StoreMetrics,
     TensorInput,
     TensorOutput,
     VerifyReport,
@@ -629,3 +631,40 @@ def test_types_adapters_safetensors_and_verify_surface(tmp_path: Path) -> None:
         )
     with pytest.raises(ChronosIoError, match="I/O error"):
         verify.verify_series(tmp_path / "does_not_exist")
+
+
+def test_store_metrics_immutable_and_tracks_lifecycle(tmp_path: Path) -> None:
+    store = SeriesStore.create(tmp_path / "metrics_py", segment_steps=8)
+    m0 = store.metrics()
+    assert isinstance(m0, StoreMetrics)
+    assert m0.steps_ingested == 0
+    assert m0.exact_cache_used_bytes == 0
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        m0.steps_ingested = 99  # type: ignore[misc]
+
+    w = np.linspace(-1.0, 1.0, 256, dtype="<f4")
+    store.ingest_step(0, {"w": w}, small_records={"tag": b"v0"})
+    store.ingest_step_async(1, {"w": w * 1.0001})
+    store.wait_async()
+    store.flush()
+    _ = store.read_step(1)
+    _ = store.read_tensor_slice(1, "w", 0, 64)
+
+    m1 = store.metrics()
+    as_dict = m1.as_dict()
+    assert set(as_dict.keys()) == {f.name for f in dataclasses.fields(StoreMetrics)}
+    assert len(as_dict) == 19
+    assert m1.steps_ingested == 2
+    assert m1.raw_bytes_ingested == 2 * w.nbytes + 2
+    assert m1.disk_bytes_written > 0
+    assert m1.ingest_time_ns > 0
+    assert m1.async_wait_time_ns > 0
+    assert m1.flushes == 1
+    assert m1.flush_time_ns > 0
+    assert m1.blocks_keyframe + m1.blocks_sub_prev + m1.blocks_sub_keyframe == 2
+    assert m1.exact_cache_misses >= 1
+    assert m1.exact_cache_used_bytes >= w.nbytes
+    assert m1.view_cache_used_bytes >= w.nbytes
+    assert m1.steps_read == 1
+    assert m1.slices_read == 1
+    assert m1.blocks_decoded >= 2

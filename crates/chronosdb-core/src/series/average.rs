@@ -351,6 +351,7 @@ impl SeriesStore {
                                 dtype,
                                 ref chunk_elem_counts,
                                 ref chunk_elem_starts,
+                                ref nodes,
                                 n_targets,
                                 dfs_matches_target_order,
                                 ..
@@ -451,6 +452,7 @@ impl SeriesStore {
                                     total_written += out_bytes.len() as u64;
                                 }
                             }
+                            st.metrics.add_blocks_decoded(nodes.len() as u64);
                         }
                         TensorForestPlan::Fallback { targets, .. } => {
                             let mut decoded_by_step: HashMap<u64, Vec<u8>> = HashMap::new();
@@ -506,6 +508,7 @@ impl SeriesStore {
                             let TensorForestPlan::Chunked {
                                 ref chunk_elem_counts,
                                 ref chunk_elem_starts,
+                                ref nodes,
                                 ..
                             } = chunked
                             else {
@@ -553,6 +556,7 @@ impl SeriesStore {
                                     total_written += bytes.len() as u64;
                                 }
                             }
+                            st.metrics.add_blocks_decoded(nodes.len() as u64);
                         }
                         TensorForestPlan::Fallback { targets, .. } => {
                             let (sid, tid, tc) = targets[0];

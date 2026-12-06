@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -445,6 +445,78 @@ class AverageReport:
     n_steps: int
     n_tensors: int
     output_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class StoreMetrics:
+    """Immutable snapshot of lock-free `AtomicU64` operational counters from `SeriesStore.metrics()`."""
+
+    steps_ingested: int
+    raw_bytes_ingested: int
+    disk_bytes_written: int
+    ingest_time_ns: int
+    async_wait_time_ns: int
+    flushes: int
+    flush_time_ns: int
+    blocks_keyframe: int
+    blocks_sub_prev: int
+    blocks_sub_keyframe: int
+    blocks_derived_rne: int
+    exact_cache_hits: int
+    exact_cache_misses: int
+    exact_cache_evictions: int
+    exact_cache_used_bytes: int
+    view_cache_used_bytes: int
+    steps_read: int
+    blocks_decoded: int
+    slices_read: int
+
+    @classmethod
+    def from_raw_dict(cls, d: Mapping[str, int]) -> StoreMetrics:
+        return cls(
+            steps_ingested=int(d["steps_ingested"]),
+            raw_bytes_ingested=int(d["raw_bytes_ingested"]),
+            disk_bytes_written=int(d["disk_bytes_written"]),
+            ingest_time_ns=int(d["ingest_time_ns"]),
+            async_wait_time_ns=int(d["async_wait_time_ns"]),
+            flushes=int(d["flushes"]),
+            flush_time_ns=int(d["flush_time_ns"]),
+            blocks_keyframe=int(d["blocks_keyframe"]),
+            blocks_sub_prev=int(d["blocks_sub_prev"]),
+            blocks_sub_keyframe=int(d["blocks_sub_keyframe"]),
+            blocks_derived_rne=int(d["blocks_derived_rne"]),
+            exact_cache_hits=int(d["exact_cache_hits"]),
+            exact_cache_misses=int(d["exact_cache_misses"]),
+            exact_cache_evictions=int(d["exact_cache_evictions"]),
+            exact_cache_used_bytes=int(d["exact_cache_used_bytes"]),
+            view_cache_used_bytes=int(d["view_cache_used_bytes"]),
+            steps_read=int(d["steps_read"]),
+            blocks_decoded=int(d["blocks_decoded"]),
+            slices_read=int(d["slices_read"]),
+        )
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "steps_ingested": self.steps_ingested,
+            "raw_bytes_ingested": self.raw_bytes_ingested,
+            "disk_bytes_written": self.disk_bytes_written,
+            "ingest_time_ns": self.ingest_time_ns,
+            "async_wait_time_ns": self.async_wait_time_ns,
+            "flushes": self.flushes,
+            "flush_time_ns": self.flush_time_ns,
+            "blocks_keyframe": self.blocks_keyframe,
+            "blocks_sub_prev": self.blocks_sub_prev,
+            "blocks_sub_keyframe": self.blocks_sub_keyframe,
+            "blocks_derived_rne": self.blocks_derived_rne,
+            "exact_cache_hits": self.exact_cache_hits,
+            "exact_cache_misses": self.exact_cache_misses,
+            "exact_cache_evictions": self.exact_cache_evictions,
+            "exact_cache_used_bytes": self.exact_cache_used_bytes,
+            "view_cache_used_bytes": self.view_cache_used_bytes,
+            "steps_read": self.steps_read,
+            "blocks_decoded": self.blocks_decoded,
+            "slices_read": self.slices_read,
+        }
 
 
 def _keyed_tensor_dict(tensors: Sequence[TensorOutput]) -> dict[str, TensorOutput]:

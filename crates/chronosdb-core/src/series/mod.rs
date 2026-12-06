@@ -4,17 +4,20 @@ mod average;
 mod cache;
 mod forest;
 mod ingest;
+mod metrics;
 mod prune;
 mod read;
 #[cfg(test)]
 mod tests;
 
 pub use ingest::{BatchTensorProvider, TensorBatchMeta};
+pub use metrics::StoreMetrics;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::Instant;
 
 use rayon::prelude::*;
 
@@ -31,6 +34,7 @@ use crate::wal::{scan_wal, WalCommittedStep, WAL_FILENAME};
 use crate::wire::{BlockHeader, SmallRecord};
 
 use cache::{ExactCacheItem, PriorityByteLruCache, ViewCacheItem};
+use metrics::{elapsed_ns, AtomicMetrics};
 
 /// Default byte budget per parallel encoding batch during step ingestion (`96 MiB`).
 const INGEST_BATCH_TARGET_BYTES: usize = 96 * 1024 * 1024;
@@ -415,6 +419,7 @@ struct SeriesState {
     wal_file_ro: Option<File>,
     wal_steps: BTreeMap<u64, WalCommittedStep>,
     step_to_loc: BTreeMap<u64, StepLoc>,
+    metrics: Arc<AtomicMetrics>,
 }
 
 impl SeriesState {
@@ -513,6 +518,7 @@ pub struct SeriesStore {
     dir: PathBuf,
     write_state: Arc<Mutex<WriteState>>,
     state: Arc<RwLock<SeriesState>>,
+    metrics: Arc<AtomicMetrics>,
     async_worker: Mutex<Option<AsyncIngestWorker>>,
     async_status: Arc<(Mutex<AsyncStatus>, Condvar)>,
 }
@@ -669,18 +675,21 @@ impl SeriesStore {
             diagnostics: DiagnosticsState::default(),
         };
         write_state.evaluate_static_warnings(schema_epoch);
+        let metrics = Arc::new(AtomicMetrics::default());
         let state = SeriesState {
             manifest,
             segments: BTreeMap::new(),
             wal_file_ro: Some(wal_file_ro),
             wal_steps: BTreeMap::new(),
             step_to_loc: BTreeMap::new(),
+            metrics: Arc::clone(&metrics),
         };
 
         Ok(Self {
             dir: dir.to_path_buf(),
             write_state: Arc::new(Mutex::new(write_state)),
             state: Arc::new(RwLock::new(state)),
+            metrics,
             async_worker: Mutex::new(None),
             async_status: Arc::new((
                 Mutex::new(AsyncStatus {
@@ -816,12 +825,14 @@ impl SeriesStore {
             max_exact_prev_cache_bytes: DEFAULT_MAX_EXACT_PREV_CACHE_BYTES,
         };
 
+        let metrics = Arc::new(AtomicMetrics::default());
         let mut state = SeriesState {
             manifest,
             segments,
             wal_file_ro: Some(wal_file_ro),
             wal_steps,
             step_to_loc,
+            metrics: Arc::clone(&metrics),
         };
         // Ensure WAL steps are ordered in `step_to_loc`; BTreeMap already keeps sorted step_ids.
         let (last_saved, last_keyframe) = rebuild_write_tracking(&state);
@@ -858,6 +869,7 @@ impl SeriesStore {
                 dir: dir.to_path_buf(),
                 write_state: Arc::new(Mutex::new(write_state)),
                 state: Arc::new(RwLock::new(state)),
+                metrics,
                 async_worker: Mutex::new(None),
                 async_status: Arc::new((
                     Mutex::new(AsyncStatus {
@@ -874,6 +886,12 @@ impl SeriesStore {
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Lock-free snapshot of operational counters and gauges (`store.metrics()`).
+    #[must_use]
+    pub fn metrics(&self) -> StoreMetrics {
+        self.metrics.snapshot()
     }
 
     /// Updates in-memory cache byte budgets and `fast_ingest` without rewriting on-disk manifest.
@@ -956,6 +974,10 @@ impl SeriesStore {
             .map(|st| st.manifest.tensors.len() as u64)
             .unwrap_or(0);
         ws.evaluate_static_warnings(schema_epoch);
+        self.metrics.set_cache_used_bytes(
+            ws.exact_prev_cache.used_bytes() as u64,
+            ws.view_prev_cache.used_bytes() as u64,
+        );
         Ok(())
     }
 
@@ -964,10 +986,14 @@ impl SeriesStore {
         let mut st = lock.lock().map_err(|_| {
             ChronosError::InvalidState("async_status mutex poisoned".to_string())
         })?;
-        while st.active {
-            st = cvar.wait(st).map_err(|_| {
-                ChronosError::InvalidState("async_status condvar poisoned".to_string())
-            })?;
+        if st.active {
+            let t0 = Instant::now();
+            while st.active {
+                st = cvar.wait(st).map_err(|_| {
+                    ChronosError::InvalidState("async_status condvar poisoned".to_string())
+                })?;
+            }
+            self.metrics.add_async_wait_ns(elapsed_ns(t0));
         }
         Ok(())
     }

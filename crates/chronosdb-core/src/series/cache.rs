@@ -82,11 +82,21 @@ impl<K: Eq + Hash + Clone, V> PriorityByteLruCache<K, V> {
 
     /// Evicts `key` if present, then inserts `(priority, value)` iff `byte_size <= max_bytes`
     /// and evicting entries permitted by `policy` can free enough budget.
-    pub(super) fn insert_with_priority(&mut self, key: K, priority: u8, byte_size: usize, value: V) -> bool {
+    ///
+    /// Returns `(inserted, evicted_count)` where `evicted_count` counts capacity-driven evictions
+    /// (excluding overwriting the same key).
+    pub(super) fn insert_with_priority(
+        &mut self,
+        key: K,
+        priority: u8,
+        byte_size: usize,
+        value: V,
+    ) -> (bool, u64) {
         self.remove(&key);
         if self.max_bytes == 0 || byte_size > self.max_bytes {
-            return false;
+            return (false, 0);
         }
+        let mut evicted_count = 0u64;
         if self.used_bytes.saturating_add(byte_size) > self.max_bytes {
             let mut reclaimable = self.max_bytes.saturating_sub(self.used_bytes);
             for (&(Reverse(eprio), _), k) in &self.order {
@@ -101,7 +111,7 @@ impl<K: Eq + Hash + Clone, V> PriorityByteLruCache<K, V> {
                 }
             }
             if reclaimable < byte_size {
-                return false;
+                return (false, 0);
             }
             while self.used_bytes.saturating_add(byte_size) > self.max_bytes {
                 let Some((&(Reverse(eprio), eseq), oldest_key)) = self.order.iter().next() else {
@@ -114,6 +124,7 @@ impl<K: Eq + Hash + Clone, V> PriorityByteLruCache<K, V> {
                 self.order.remove(&(Reverse(eprio), eseq));
                 if let Some((_, _, evicted_bytes, _)) = self.entries.remove(&k_owned) {
                     self.used_bytes = self.used_bytes.saturating_sub(evicted_bytes);
+                    evicted_count = evicted_count.saturating_add(1);
                 }
             }
         }
@@ -123,7 +134,7 @@ impl<K: Eq + Hash + Clone, V> PriorityByteLruCache<K, V> {
         self.entries
             .insert(key.clone(), (priority, s, byte_size, value));
         self.order.insert((Reverse(priority), s), key);
-        true
+        (true, evicted_count)
     }
 
     pub(super) fn insert(&mut self, key: K, byte_size: usize, value: V) {
@@ -155,7 +166,7 @@ impl<K: Eq + Hash + Clone, V> PriorityByteLruCache<K, V> {
         self.used_bytes = 0;
     }
 
-    #[cfg(test)]
+    #[must_use]
     pub(super) fn used_bytes(&self) -> usize {
         self.used_bytes
     }

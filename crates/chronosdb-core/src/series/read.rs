@@ -306,6 +306,7 @@ impl SeriesState {
                 let master_bytes =
                     self.decode_tensor_chain(cur_step, master_tid, TensorClass::Master)?;
                 let (_, decoded) = decode_block(&raw_block, Some(&master_bytes), None)?;
+                self.metrics.add_blocks_decoded(1);
                 if decoded.len() != expected_cur_bytes {
                     return Err(ChronosError::CorruptBlock(format!(
                         "decoded derived block len {} != expected {expected_cur_bytes}",
@@ -332,6 +333,7 @@ impl SeriesState {
         if acc_buf.is_none() {
             if let Some((s_id, t_id, exp_bytes, raw0)) = iter.next() {
                 let (hdr, decoded) = decode_block(&raw0, None, None)?;
+                self.metrics.add_blocks_decoded(1);
                 if decoded.len() != exp_bytes {
                     return Err(ChronosError::CorruptBlock(format!(
                         "decoded block len {} != manifest schema len {exp_bytes}",
@@ -352,6 +354,7 @@ impl SeriesState {
         })?;
         for (s_id, t_id, exp_bytes, raw_link) in iter {
             let hdr = decode_block_in_place(&raw_link, &mut buf, None)?;
+            self.metrics.add_blocks_decoded(1);
             if buf.len() != exp_bytes {
                 return Err(ChronosError::CorruptBlock(format!(
                     "decoded block len {} != manifest schema len {exp_bytes}",
@@ -428,6 +431,7 @@ impl SeriesState {
                 let master_bytes =
                     self.decode_block_cached(cur_step, master_tid, TensorClass::Master, memo)?;
                 let (_, decoded) = decode_block(&raw_block, Some(&master_bytes), None)?;
+                self.metrics.add_blocks_decoded(1);
                 if decoded.len() != expected_cur_bytes {
                     return Err(ChronosError::CorruptBlock(format!(
                         "decoded derived block len {} != expected {expected_cur_bytes}",
@@ -455,6 +459,7 @@ impl SeriesState {
         if acc_buf.is_none() {
             if let Some((s_id, t_id, exp_bytes, raw0)) = iter.next() {
                 let (hdr, decoded) = decode_block(&raw0, None, None)?;
+                self.metrics.add_blocks_decoded(1);
                 if decoded.len() != exp_bytes {
                     return Err(ChronosError::CorruptBlock(format!(
                         "decoded block len {} != manifest schema len {exp_bytes}",
@@ -475,6 +480,7 @@ impl SeriesState {
         })?;
         for (s_id, t_id, exp_bytes, raw_link) in iter {
             let hdr = decode_block_in_place(&raw_link, &mut buf, None)?;
+            self.metrics.add_blocks_decoded(1);
             if buf.len() != exp_bytes {
                 return Err(ChronosError::CorruptBlock(format!(
                     "decoded block len {} != manifest schema len {exp_bytes}",
@@ -659,6 +665,7 @@ impl SeriesState {
                     ref shape,
                     ref chunk_elem_counts,
                     ref chunk_elem_starts,
+                    ref nodes,
                     ..
                 } = chunked
                 else {
@@ -726,6 +733,7 @@ impl SeriesState {
                 for part in pieces {
                     out.extend_from_slice(&part);
                 }
+                self.metrics.add_blocks_decoded(nodes.len() as u64);
                 Ok((dtype, shape.clone(), out))
             }
         }
@@ -819,6 +827,7 @@ impl SeriesStore {
                             ))
                         })?;
                         let (_, dec) = decode_block(&raw_block, Some(master_bytes), None)?;
+                        st.metrics.add_blocks_decoded(1);
                         if dec.len() != exp_bytes {
                             return Err(ChronosError::CorruptBlock(format!(
                                 "decoded derived block len {} != expected {exp_bytes}",
@@ -866,6 +875,7 @@ impl SeriesStore {
             small_records.push(rec);
         }
 
+        self.metrics.inc_steps_read();
         Ok(StepData {
             step_id,
             tensors,
@@ -1117,7 +1127,9 @@ impl SeriesStore {
         let st = self.state.read().map_err(|_| {
             ChronosError::InvalidState("state lock poisoned".to_string())
         })?;
-        st.decode_tensor_slice_state(step_id, tensor_name, tensor_class, elem_start, elem_end)
+        let res = st.decode_tensor_slice_state(step_id, tensor_name, tensor_class, elem_start, elem_end)?;
+        self.metrics.inc_slices_read();
+        Ok(res)
     }
 
     /// Reads exact bit-identical trajectory of a single `(tensor_name, tensor_class)` across `step_ids`.
@@ -1190,6 +1202,7 @@ impl SeriesStore {
                         ref shape,
                         ref chunk_elem_counts,
                         ref chunk_elem_starts,
+                        ref nodes,
                         n_targets,
                         ..
                     } = chunked
@@ -1247,6 +1260,7 @@ impl SeriesStore {
                         }
                     }
 
+                    st.metrics.add_blocks_decoded(nodes.len() as u64);
                     for ((sid, _, _, _), buf) in run.iter().zip(run_bufs) {
                         out.push((*sid, dtype, shape.clone(), buf));
                     }

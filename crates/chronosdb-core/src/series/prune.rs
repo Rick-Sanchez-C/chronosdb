@@ -306,6 +306,10 @@ impl SeriesStore {
                 }
             }
             ws.reset_volatile_caches(&st);
+            self.metrics.set_cache_used_bytes(
+                ws.exact_prev_cache.used_bytes() as u64,
+                ws.view_prev_cache.used_bytes() as u64,
+            );
         }
         drop(retired_readers);
 

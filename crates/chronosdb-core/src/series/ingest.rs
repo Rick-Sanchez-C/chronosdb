@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 use rayon::prelude::*;
 
@@ -26,10 +27,34 @@ use crate::wal::{WalCommitRecord, WalCommittedStep, WalRecordEntry, WalRecordKin
 use crate::wire::SmallRecord;
 
 use super::cache::{class_cache_priority, ExactCacheItem, ViewCacheItem};
+use super::metrics::{elapsed_ns, AtomicMetrics};
 use super::{
     AsyncFinishGuard, AsyncIngestJob, AsyncIngestWorker, AsyncStatus, SeriesState, SeriesStore,
     StepLoc, TensorInput, WriteState, INGEST_BATCH_TARGET_BYTES,
 };
+
+#[derive(Default)]
+struct IngestBlockCounts {
+    keyframe: u64,
+    sub_prev: u64,
+    sub_keyframe: u64,
+    derived_rne: u64,
+}
+
+impl IngestBlockCounts {
+    #[inline]
+    fn record(&mut self, pred_mode: PredMode, is_derived_rne: bool) {
+        if is_derived_rne {
+            self.derived_rne += 1;
+        } else {
+            match pred_mode {
+                PredMode::None => self.keyframe += 1,
+                PredMode::SubPrev => self.sub_prev += 1,
+                PredMode::SubKeyframe => self.sub_keyframe += 1,
+            }
+        }
+    }
+}
 
 impl SeriesStore {
     /// Two-phase owned-snapshot asynchronous ingestion with strict `max_inflight = 1` backpressure (`PB-v2-07`).
@@ -52,6 +77,7 @@ impl SeriesStore {
                 dir: self.dir.clone(),
                 write_state: Arc::clone(&self.write_state),
                 state: Arc::clone(&self.state),
+                metrics: Arc::clone(&self.metrics),
                 async_worker: Mutex::new(None),
                 async_status: Arc::new((
                     Mutex::new(AsyncStatus {
@@ -177,6 +203,7 @@ impl SeriesStore {
         provider: &mut dyn BatchTensorProvider,
         small_records: &[SmallRecord],
     ) -> Result<usize> {
+        let ingest_start = Instant::now();
         let mut ws = self.write_state.lock().map_err(|_| {
             ChronosError::InvalidState("write_state mutex poisoned".to_string())
         })?;
@@ -316,6 +343,9 @@ impl SeriesStore {
             has_low_prec_view_master,
         );
 
+        let small_raw_bytes: u64 = small_records.iter().map(|s| s.data.len() as u64).sum();
+        let total_raw_bytes = step_raw_bytes.saturating_add(small_raw_bytes);
+
         let res = if step_raw_bytes >= ws.config.direct_segment_threshold_bytes {
             self.ingest_step_direct_to_segment(
                 &mut ws,
@@ -338,18 +368,38 @@ impl SeriesStore {
                 &master_by_name,
             )
         };
-        if res.is_err() {
-            if let Ok(st) = self.state.read() {
-                ws.reset_volatile_caches(&st);
+        let out = match res {
+            Ok((written, counts)) => {
+                self.metrics.record_ingest(
+                    total_raw_bytes,
+                    written as u64,
+                    elapsed_ns(ingest_start),
+                    counts.keyframe,
+                    counts.sub_prev,
+                    counts.sub_keyframe,
+                    counts.derived_rne,
+                );
+                Ok(written)
             }
-        }
-        res
+            Err(e) => {
+                if let Ok(st) = self.state.read() {
+                    ws.reset_volatile_caches(&st);
+                }
+                Err(e)
+            }
+        };
+        self.metrics.set_cache_used_bytes(
+            ws.exact_prev_cache.used_bytes() as u64,
+            ws.view_prev_cache.used_bytes() as u64,
+        );
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
     fn prepare_batch_jobs<'a>(
         ws: &mut WriteState,
         st: &SeriesState,
+        metrics: &AtomicMetrics,
         batch_indices: &[usize],
         metas: &'a [TensorBatchMeta],
         extracted: &HashMap<usize, Arc<Vec<u8>>>,
@@ -426,8 +476,10 @@ impl SeriesStore {
                 } else {
                     None
                 } {
+                    metrics.add_exact_cache_hits(1);
                     (Some(prev), None)
                 } else {
+                    metrics.add_exact_cache_misses(1);
                     let kf_opt = if same_active_tid && class_max_depth >= 1 {
                         ws.last_keyframe
                             .get(&tid)
@@ -881,6 +933,7 @@ impl SeriesStore {
     #[allow(clippy::too_many_arguments)]
     fn commit_exact_cache_update(
         ws: &mut WriteState,
+        metrics: &AtomicMetrics,
         step_id: u64,
         m: &TensorBatchMeta,
         raw_arc: Arc<Vec<u8>>,
@@ -900,7 +953,7 @@ impl SeriesStore {
             if should_cache {
                 let prio = class_cache_priority(m.tensor_class);
                 let byte_len = raw_arc.len();
-                ws.exact_prev_cache.insert_with_priority(
+                let (_, evicted) = ws.exact_prev_cache.insert_with_priority(
                     tid,
                     prio,
                     byte_len,
@@ -910,6 +963,7 @@ impl SeriesStore {
                         raw_bytes: raw_arc,
                     },
                 );
+                metrics.add_exact_cache_evictions(evicted);
             }
         }
         ws.last_saved
@@ -926,7 +980,7 @@ impl SeriesStore {
         tensor_ids: &[u32],
         small_records: &[SmallRecord],
         master_by_name: &HashMap<&str, (usize, u32)>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, IngestBlockCounts)> {
         let exact_zstd_level = i32::from(ws.config.exact_zstd_level);
 
         let mut wal_entries: Vec<WalRecordEntry> =
@@ -943,6 +997,7 @@ impl SeriesStore {
 
         let mut cursor = ws.wal_len;
         let mut total_written = 0usize;
+        let mut block_counts = IngestBlockCounts::default();
 
         let all_indices: Vec<usize> = (0..metas.len()).collect();
         let batches = partition_index_batches(&all_indices, metas, master_by_name, true);
@@ -957,6 +1012,7 @@ impl SeriesStore {
                 let jobs = Self::prepare_batch_jobs(
                     ws,
                     &st,
+                    &self.metrics,
                     &batch,
                     metas,
                     &extracted,
@@ -977,6 +1033,7 @@ impl SeriesStore {
                         let block_len = ex.block_bytes.len() as u64;
                         ws.wal_file.write_all(&ex.block_bytes)?;
                         total_written += ex.block_bytes.len();
+                        block_counts.record(ex.pred_mode, ex.skip_cache);
                         wal_entries.push(WalRecordEntry {
                             kind: WalRecordKind::ExactBlock,
                             tensor_class: t.tensor_class as u8,
@@ -998,6 +1055,7 @@ impl SeriesStore {
 
                         Self::commit_exact_cache_update(
                             ws,
+                            &self.metrics,
                             step_id,
                             t,
                             job.data,
@@ -1140,7 +1198,7 @@ impl SeriesStore {
             self.flush_with_write_state(ws)?;
         }
 
-        Ok(total_written)
+        Ok((total_written, block_counts))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1154,7 +1212,7 @@ impl SeriesStore {
         small_records: &[SmallRecord],
         mut next_manifest: SeriesManifest,
         master_by_name: &HashMap<&str, (usize, u32)>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, IngestBlockCounts)> {
         let has_wal_steps = {
             let st = self.state.read().map_err(|_| {
                 ChronosError::InvalidState("state lock poisoned".to_string())
@@ -1181,6 +1239,7 @@ impl SeriesStore {
         let mut writer =
             StreamingSegmentWriter::create(&self.dir, next_seg_id, step_id, n_summary_slots)?;
         let mut summary_accs: HashMap<&str, (u32, SummaryAccumulator)> = HashMap::new();
+        let mut block_counts = IngestBlockCounts::default();
 
         {
             let st = self.state.read().map_err(|_| {
@@ -1204,6 +1263,7 @@ impl SeriesStore {
                 let jobs = Self::prepare_batch_jobs(
                     ws,
                     &st,
+                    &self.metrics,
                     &batch,
                     metas,
                     &extracted,
@@ -1247,6 +1307,7 @@ impl SeriesStore {
                 let jobs = Self::prepare_batch_jobs(
                     ws,
                     &st,
+                    &self.metrics,
                     &batch,
                     metas,
                     &extracted,
@@ -1263,6 +1324,7 @@ impl SeriesStore {
                     if let Some(ex) = item.exact {
                         let t = job.meta;
                         let tid = job.tid;
+                        block_counts.record(ex.pred_mode, ex.skip_cache);
                         writer.write_weight_block(
                             tid,
                             t.tensor_class,
@@ -1273,6 +1335,7 @@ impl SeriesStore {
                         )?;
                         Self::commit_exact_cache_update(
                             ws,
+                            &self.metrics,
                             step_id,
                             t,
                             job.data,
@@ -1301,6 +1364,7 @@ impl SeriesStore {
                 let jobs = Self::prepare_batch_jobs(
                     ws,
                     &st,
+                    &self.metrics,
                     &batch,
                     metas,
                     &extracted,
@@ -1317,6 +1381,7 @@ impl SeriesStore {
                     if let Some(ex) = item.exact {
                         let t = job.meta;
                         let tid = job.tid;
+                        block_counts.record(ex.pred_mode, ex.skip_cache);
                         writer.write_optimizer_block(
                             tid,
                             t.tensor_class,
@@ -1327,6 +1392,7 @@ impl SeriesStore {
                         )?;
                         Self::commit_exact_cache_update(
                             ws,
+                            &self.metrics,
                             step_id,
                             t,
                             job.data,
@@ -1375,7 +1441,7 @@ impl SeriesStore {
                 .insert(step_id, StepLoc::Segment(meta.segment_id));
         }
 
-        Ok(meta.file_len as usize)
+        Ok((meta.file_len as usize, block_counts))
     }
 
     /// Explicitly flushes all committed WAL steps into a new unified `sNNNNNN.seg` (`US-03`).
@@ -1398,6 +1464,8 @@ impl SeriesStore {
             let steps: Vec<WalCommittedStep> = st.wal_steps.values().cloned().collect();
             (st.manifest.next_segment_id(), steps, st.manifest.clone())
         };
+
+        let flush_start = Instant::now();
 
         let wal_refs: Vec<&WalCommittedStep> = wal_steps_vec.iter().collect();
         let wal_ro = File::open(self.dir.join(WAL_FILENAME))?;
@@ -1436,6 +1504,7 @@ impl SeriesStore {
             st.wal_file_ro = Some(File::open(&wal_path)?);
         }
 
+        self.metrics.record_flush(elapsed_ns(flush_start));
         Ok(Some(meta))
     }
 }

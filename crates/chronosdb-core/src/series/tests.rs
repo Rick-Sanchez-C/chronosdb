@@ -30,25 +30,25 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn byte_lru_cache_enforces_budget_and_evicts_oldest() {
         let mut cache = PriorityByteLruCache::new(20);
-        assert!(cache.insert_with_priority(1u32, 0, 10, vec![1u8; 10]));
-        assert!(cache.insert_with_priority(2u32, 0, 10, vec![2u8; 10]));
+        assert_eq!(cache.insert_with_priority(1u32, 0, 10, vec![1u8; 10]), (true, 0));
+        assert_eq!(cache.insert_with_priority(2u32, 0, 10, vec![2u8; 10]), (true, 0));
         assert_eq!(cache.used_bytes(), 20);
 
         // Touch key 1 so key 2 becomes LRU
         assert!(cache.get(&1).is_some());
-        assert!(cache.insert_with_priority(3u32, 0, 10, vec![3u8; 10]));
+        assert_eq!(cache.insert_with_priority(3u32, 0, 10, vec![3u8; 10]), (true, 1));
         assert_eq!(cache.used_bytes(), 20);
         assert!(cache.get(&1).is_some());
         assert!(cache.get(&2).is_none());
         assert!(cache.get(&3).is_some());
 
         // Lower-priority item (priority 1 = V) must NOT evict higher-priority (priority 0 = Master)
-        assert!(!cache.insert_with_priority(5u32, 1, 10, vec![5u8; 10]));
+        assert_eq!(cache.insert_with_priority(5u32, 1, 10, vec![5u8; 10]), (false, 0));
         assert!(cache.get(&1).is_some());
         assert!(cache.get(&3).is_some());
 
         // Oversized item is skipped without exceeding budget
-        assert!(!cache.insert_with_priority(4u32, 0, 25, vec![4u8; 25]));
+        assert_eq!(cache.insert_with_priority(4u32, 0, 25, vec![4u8; 25]), (false, 0));
         assert!(cache.used_bytes() <= 20);
         assert!(cache.get(&4).is_none());
     }
@@ -1400,20 +1400,20 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     fn exact_prev_cache_sweeps_stale_names_and_enforces_priority() {
         let mut cache = PriorityByteLruCache::new_scan_resistant(20);
         // Pin two Master (priority 0) items filling 20/20 bytes
-        assert!(cache.insert_with_priority(1u32, 0, 10, vec![1u8; 10]));
-        assert!(cache.insert_with_priority(2u32, 0, 10, vec![2u8; 10]));
+        assert_eq!(cache.insert_with_priority(1u32, 0, 10, vec![1u8; 10]), (true, 0));
+        assert_eq!(cache.insert_with_priority(2u32, 0, 10, vec![2u8; 10]), (true, 0));
         // Third Master must NOT evict pinned Master (scan-resistant)
-        assert!(!cache.insert_with_priority(3u32, 0, 10, vec![3u8; 10]));
+        assert_eq!(cache.insert_with_priority(3u32, 0, 10, vec![3u8; 10]), (false, 0));
         assert!(cache.get(&1).is_some());
         assert!(cache.get(&2).is_some());
         assert_eq!(cache.used_bytes(), 20);
 
         // Lower priority V (1) does not evict Master (0), but Master (0) DOES evict V (1)
         cache.clear();
-        assert!(cache.insert_with_priority(10u32, 0, 10, vec![10u8; 10]));
-        assert!(cache.insert_with_priority(11u32, 1, 10, vec![11u8; 10]));
-        assert!(!cache.insert_with_priority(12u32, 1, 10, vec![12u8; 10])); // V cannot evict Master or pinned V
-        assert!(cache.insert_with_priority(13u32, 0, 10, vec![13u8; 10])); // Master evicts V (11)
+        assert_eq!(cache.insert_with_priority(10u32, 0, 10, vec![10u8; 10]), (true, 0));
+        assert_eq!(cache.insert_with_priority(11u32, 1, 10, vec![11u8; 10]), (true, 0));
+        assert_eq!(cache.insert_with_priority(12u32, 1, 10, vec![12u8; 10]), (false, 0)); // V cannot evict Master or pinned V
+        assert_eq!(cache.insert_with_priority(13u32, 0, 10, vec![13u8; 10]), (true, 1)); // Master evicts V (11)
         assert!(cache.get(&10).is_some());
         assert!(cache.get(&11).is_none());
         assert!(cache.get(&13).is_some());
@@ -1424,7 +1424,7 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
         cache.retain_keys(&keep);
         assert_eq!(cache.used_bytes(), 10);
         assert!(cache.get(&10).is_none());
-        assert!(cache.insert_with_priority(14u32, 0, 10, vec![14u8; 10]));
+        assert_eq!(cache.insert_with_priority(14u32, 0, 10, vec![14u8; 10]), (true, 0));
 
         // End-to-end LoRA adapter swap: step 0 fills cache with lora_a_*, step 1 swaps to lora_b_*,
         // stale sweep evicts lora_a_* so lora_b_* gets admitted and hits SUB_PREV at step 2!
@@ -1465,5 +1465,170 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
         for b in step2_blocks {
             assert_eq!(b.3, PredMode::SubPrev);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_metrics_tracks_ingest_cache_compression_flush_reads_and_async() {
+        let dir = temp_dir("metrics");
+        let n_elems = 1024usize;
+        let master_bytes = n_elems * 4; // 4096 bytes
+        let mut cfg = SeriesConfig {
+            segment_steps: 16,
+            min_delta_savings_pct: 0,
+            max_keyframe_span: 8,
+            // Fits one Master (4096B) + one V (4096B), so Master can evict V when needed.
+            exact_cache_budget: CacheBudget::Bytes(master_bytes),
+            ..Default::default()
+        };
+        cfg.view.enabled = true;
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        assert_eq!(store.metrics(), StoreMetrics::default());
+
+        let mk_master_v = |step: u64, bias: f32| -> Vec<TensorInput> {
+            let f32_vals: Vec<f32> = (0..n_elems)
+                .map(|i| (i as f32) * 1e-3 + bias + (step as f32) * 1e-4)
+                .collect();
+            let raw_f32: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let raw_bf16: Vec<u8> = f32_vals
+                .iter()
+                .flat_map(|v| rne_f32_to_bf16(v.to_bits()).to_le_bytes())
+                .collect();
+            let raw_v: Vec<u8> = (0..n_elems)
+                .flat_map(|i| ((i as f32) * 1e-5 + (step as f32) * 1e-6).to_le_bytes())
+                .collect();
+            vec![
+                TensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![n_elems as u64],
+                    data: raw_f32,
+                },
+                TensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Derived,
+                    dtype: DType::BF16,
+                    shape: vec![n_elems as u64],
+                    data: raw_bf16,
+                },
+                TensorInput {
+                    name: "opt_v".to_string(),
+                    tensor_class: TensorClass::V,
+                    dtype: DType::F32,
+                    shape: vec![n_elems as u64],
+                    data: raw_v,
+                },
+            ]
+        };
+
+        // Step 0: misses for Master + V; Master (prio 0) is cached, V (prio 1) is rejected/evicted if full.
+        let small0 = SmallRecord {
+            step_id: 0,
+            name: "meta".to_string(),
+            data: b"step0".to_vec(),
+        };
+        let written0 = store.ingest_step_owned(0, mk_master_v(0, 0.0), vec![small0]).unwrap();
+        let m0 = store.metrics();
+        assert_eq!(m0.steps_ingested, 1);
+        assert_eq!(
+            m0.raw_bytes_ingested,
+            (master_bytes * 2 + n_elems * 2 + 5) as u64
+        );
+        assert_eq!(m0.disk_bytes_written, written0 as u64);
+        assert!(m0.ingest_time_ns > 0);
+        assert_eq!(m0.blocks_keyframe, 2); // Master + V
+        assert_eq!(m0.blocks_derived_rne, 1);
+        assert_eq!(m0.blocks_sub_prev, 0);
+        assert_eq!(m0.blocks_sub_keyframe, 0);
+        assert_eq!(m0.exact_cache_misses, 2);
+        assert_eq!(m0.exact_cache_hits, 0);
+        assert_eq!(m0.exact_cache_used_bytes, master_bytes as u64);
+        assert_eq!(m0.view_cache_used_bytes, master_bytes as u64);
+
+        // Step 1: Master hits exact cache (SUB_PREV), V misses cache and hits SUB_KEYFRAME fallback.
+        store.ingest_step_owned(1, mk_master_v(1, 0.0), vec![]).unwrap();
+        let m1 = store.metrics();
+        assert_eq!(m1.steps_ingested, 2);
+        assert_eq!(m1.exact_cache_hits, 1);
+        assert_eq!(m1.exact_cache_misses, 3);
+        assert_eq!(m1.blocks_sub_prev, 1);
+        assert_eq!(m1.blocks_sub_keyframe, 1);
+        assert_eq!(m1.blocks_derived_rne, 2);
+
+        // Explicit flush + no-op flush
+        assert!(store.flush().unwrap().is_some());
+        let mf1 = store.metrics();
+        assert_eq!(mf1.flushes, 1);
+        assert!(mf1.flush_time_ns > 0);
+        assert!(store.flush().unwrap().is_none());
+        assert_eq!(store.metrics().flushes, 1);
+
+        // Test cache eviction path via PriorityByteLruCache budget permitting two items -> third Master evicts V
+        store
+            .configure_runtime_v2(
+                None,
+                None,
+                Some(CacheBudget::Bytes(master_bytes * 2)),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let m_reset = store.metrics();
+        assert_eq!(m_reset.exact_cache_used_bytes, 0);
+        let extra = |name: &str, tc: TensorClass| TensorInput {
+            name: name.to_string(),
+            tensor_class: tc,
+            dtype: DType::F32,
+            shape: vec![n_elems as u64],
+            data: vec![0u8; master_bytes],
+        };
+        store
+            .ingest_step_owned(
+                2,
+                vec![
+                    extra("w1", TensorClass::Master),
+                    extra("v1", TensorClass::V),
+                ],
+                vec![],
+            )
+            .unwrap();
+        store
+            .ingest_step_owned(
+                3,
+                vec![
+                    extra("w1", TensorClass::Master),
+                    extra("v1", TensorClass::V),
+                    extra("w2", TensorClass::Master),
+                ],
+                vec![],
+            )
+            .unwrap();
+        let m_evict = store.metrics();
+        assert!(m_evict.exact_cache_evictions >= 1);
+
+        // Reads: full step and tensor slice
+        let _ = store.read_step(1).unwrap();
+        let _ = store
+            .read_tensor_slice(1, "w", TensorClass::Master, 0, 128)
+            .unwrap();
+        let m_read = store.metrics();
+        assert_eq!(m_read.steps_read, 1);
+        assert_eq!(m_read.slices_read, 1);
+        assert!(m_read.blocks_decoded >= 4);
+
+        // Async ingest shares Arc<AtomicMetrics> with worker thread
+        store
+            .ingest_step_async(4, mk_master_v(4, 0.0), vec![])
+            .unwrap();
+        store.wait_async().unwrap();
+        let m_async = store.metrics();
+        assert_eq!(m_async.steps_ingested, 5);
+        assert!(m_async.async_wait_time_ns > 0);
+
         let _ = fs::remove_dir_all(&dir);
     }

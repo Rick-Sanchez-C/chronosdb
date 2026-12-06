@@ -35,7 +35,7 @@ pub use segment::{
 pub use series::{
     AverageReport, BatchTensorProvider, CacheBudget, ConfigWarning, ConfigWarningKind,
     PruneReport, RecoveryReport, SeriesConfig, SeriesStore, StepData, StorageBreakdown,
-    TensorBatchMeta, TensorInput, VerifyReport, ViewOutput, WarningSeverity,
+    StoreMetrics, TensorBatchMeta, TensorInput, VerifyReport, ViewOutput, WarningSeverity,
     DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES, DEFAULT_MAX_EXACT_PREV_CACHE_BYTES,
     DEFAULT_MAX_KEYFRAME_SPAN, DEFAULT_MAX_VIEW_CACHE_BYTES, DEFAULT_MIN_DELTA_SAVINGS_PCT,
     DEFAULT_SEGMENT_MAX_BYTES,
