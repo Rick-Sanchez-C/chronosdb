@@ -218,6 +218,44 @@ pub fn alloc_uninit_u8_vec(byte_len: usize) -> Vec<u8> {
     }
 }
 
+fn format_contains_object_pointer(fmt: &str) -> bool {
+    let mut in_field_name = false;
+    for ch in fmt.chars() {
+        if ch == ':' {
+            in_field_name = !in_field_name;
+            continue;
+        }
+        if !in_field_name && ch == 'O' {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_pep3118_format(fmt: &str, target_big_endian: bool) -> Result<(), &'static str> {
+    if format_contains_object_pointer(fmt) {
+        return Err(
+            "object-dtype PEP-3118 buffers ('O') containing Python pointers are unsupported",
+        );
+    }
+    if fmt.starts_with('>') || fmt.starts_with('!') {
+        return Err(
+            "big-endian buffer format is unsupported; convert to little-endian first",
+        );
+    }
+    if target_big_endian {
+        let is_le = fmt.starts_with('<');
+        let stripped = fmt.trim_start_matches(['@', '=']);
+        let is_one_byte = matches!(stripped, "b" | "B" | "?" | "c" | "x");
+        if !is_le && !is_one_byte {
+            return Err(
+                "big-endian buffer format is unsupported; convert to little-endian first",
+            );
+        }
+    }
+    Ok(())
+}
+
 fn acquire_pep3118_buffer<'py>(obj: &Bound<'py, PyAny>) -> PyResult<PinnedReadBuffer<'py>> {
     let mut view = std::mem::MaybeUninit::<ffi::Py_buffer>::zeroed();
     // SAFETY: `obj.as_ptr()` is valid under the active GIL; `PyBUF_FULL_RO` requests
@@ -242,16 +280,11 @@ fn acquire_pep3118_buffer<'py>(obj: &Bound<'py, PyAny>) -> PyResult<PinnedReadBu
     }
     if !buf_view.format.is_null() {
         // SAFETY: PEP-3118 guarantees non-null `format` strings are NUL-terminated.
-        if let Ok(fmt) = unsafe { CStr::from_ptr(buf_view.format) }.to_str() {
-            if fmt.starts_with('>')
-                || fmt.starts_with('!')
-                || (cfg!(target_endian = "big") && (fmt.starts_with('=') || fmt.starts_with('@')))
-            {
-                return Err(PyValueError::new_err(
-                    "big-endian buffer format is unsupported; convert to little-endian first",
-                ));
-            }
-        }
+        let fmt = unsafe { CStr::from_ptr(buf_view.format) }
+            .to_str()
+            .map_err(|_| PyValueError::new_err("non-UTF-8 PEP-3118 buffer format"))?;
+        validate_pep3118_format(fmt, cfg!(target_endian = "big"))
+            .map_err(PyValueError::new_err)?;
     }
     if buf_view.len < 0 {
         return Err(PyValueError::new_err("negative PEP-3118 buffer length"));
@@ -453,18 +486,52 @@ pub fn bytes_to_numpy(
 
 /// Transfers ownership of `Vec<f32>` into a contiguous little-endian `np.float32` array (`PB-v2-03`).
 pub fn f32_vec_to_numpy(py: Python<'_>, data: Vec<f32>, shape: &[u64]) -> PyResult<Py<PyAny>> {
-    let mut bytes = Vec::with_capacity(data.len().saturating_mul(4));
-    for v in data {
-        bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        let expected_bytes = checked_expected_bytes("decoded_view", DType::F32, shape)?;
+        let expected_elems = expected_bytes / DType::F32.byte_size();
+        if data.len() != expected_elems {
+            return Err(super::ChronosCorruptionError::new_err(format!(
+                "decoded view element length {} != expected {expected_elems}",
+                data.len()
+            )));
+        }
+        let mut shape_usize = Vec::with_capacity(shape.len());
+        for &d in shape {
+            shape_usize.push(
+                usize::try_from(d)
+                    .map_err(|_| PyValueError::new_err("tensor dimension overflows usize"))?,
+            );
+        }
+        let arr = PyArray1::from_vec(py, data);
+        if shape_usize.len() == 1 {
+            return Ok(arr.into_any().unbind());
+        }
+        let shaped = arr.call_method1("reshape", (shape_usize,))?;
+        Ok(shaped.unbind())
     }
-    bytes_to_numpy(py, bytes, DType::F32, shape)
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut bytes = Vec::with_capacity(data.len().saturating_mul(4));
+        for v in data {
+            bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        bytes_to_numpy(py, bytes, DType::F32, shape)
+    }
 }
 
 /// Transfers a `[u32; 64]` histogram into a 1D `np.uint32` NumPy array (`PB-v2-02`).
 pub fn u32_hist_to_numpy(py: Python<'_>, hist: [u32; 64]) -> PyResult<Py<PyAny>> {
-    let mut bytes = Vec::with_capacity(64 * 4);
-    for count in hist {
-        bytes.extend_from_slice(&count.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        Ok(PyArray1::from_vec(py, hist.to_vec()).into_any().unbind())
     }
-    bytes_to_numpy(py, bytes, DType::U32, &[64])
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut bytes = Vec::with_capacity(64 * 4);
+        for count in hist {
+            bytes.extend_from_slice(&count.to_le_bytes());
+        }
+        bytes_to_numpy(py, bytes, DType::U32, &[64])
+    }
 }

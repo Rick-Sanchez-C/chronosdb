@@ -733,10 +733,128 @@ impl SeriesState {
                 for part in pieces {
                     out.extend_from_slice(&part);
                 }
-                self.metrics.add_blocks_decoded(nodes.len() as u64);
+        self.metrics.add_blocks_decoded(nodes.len() as u64);
                 Ok((dtype, shape.clone(), out))
             }
         }
+    }
+
+    pub(super) fn decode_blocks_sharing_masters(
+        &self,
+        step_id: u64,
+        blocks: &[SegBlockEntry],
+    ) -> Result<Vec<TensorInput>> {
+        let has_derived = blocks.iter().any(|b| b.tensor_class == TensorClass::Derived);
+        if !has_derived {
+            return blocks
+                .par_iter()
+                .map(|b| {
+                    let schema = self.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
+                        ChronosError::CorruptBlock(format!("unknown tensor_id {}", b.tensor_id))
+                    })?;
+                    let data = self.decode_tensor_chain(step_id, b.tensor_id, b.tensor_class)?;
+                    Ok(TensorInput {
+                        name: schema.name.clone(),
+                        tensor_class: schema.tensor_class,
+                        dtype: schema.dtype,
+                        shape: schema.shape.clone(),
+                        data,
+                    })
+                })
+                .collect::<Result<Vec<TensorInput>>>();
+        }
+
+        let non_derived: Vec<(usize, &SegBlockEntry)> = blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.tensor_class != TensorClass::Derived)
+            .collect();
+        let decoded_non = non_derived
+            .par_iter()
+            .map(|&(idx, b)| {
+                let schema = self.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
+                    ChronosError::CorruptBlock(format!("unknown tensor_id {}", b.tensor_id))
+                })?;
+                let data = self.decode_tensor_chain(step_id, b.tensor_id, b.tensor_class)?;
+                Ok((
+                    idx,
+                    TensorInput {
+                        name: schema.name.clone(),
+                        tensor_class: schema.tensor_class,
+                        dtype: schema.dtype,
+                        shape: schema.shape.clone(),
+                        data,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<(usize, TensorInput)>>>()?;
+
+        let mut slots: Vec<Option<TensorInput>> = (0..blocks.len()).map(|_| None).collect();
+        for (idx, ti) in decoded_non {
+            slots[idx] = Some(ti);
+        }
+        let master_refs: HashMap<&str, &[u8]> = slots
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .filter(|t| t.tensor_class == TensorClass::Master)
+            .map(|t| (t.name.as_str(), t.data.as_slice()))
+            .collect();
+
+        let derived_list: Vec<(usize, &SegBlockEntry)> = blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.tensor_class == TensorClass::Derived)
+            .collect();
+        let decoded_der = derived_list
+            .par_iter()
+            .map(|&(idx, b)| {
+                let schema = self.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
+                    ChronosError::CorruptBlock(format!("unknown tensor_id {}", b.tensor_id))
+                })?;
+                let (_entry, raw_block, hdr, exp_bytes) =
+                    self.read_and_validate_block(step_id, b.tensor_id, b.tensor_class)?;
+                let data = if hdr.derived_rule != DerivedRule::None {
+                    let master_bytes = master_refs.get(schema.name.as_str()).ok_or_else(|| {
+                        ChronosError::CorruptBlock(format!(
+                            "DERIVED_RNE block '{}' at step {step_id} missing matching Master",
+                            schema.name
+                        ))
+                    })?;
+                    let (_, dec) = decode_block(&raw_block, Some(master_bytes), None)?;
+                    self.metrics.add_blocks_decoded(1);
+                    if dec.len() != exp_bytes {
+                        return Err(ChronosError::CorruptBlock(format!(
+                            "decoded derived block len {} != expected {exp_bytes}",
+                            dec.len()
+                        )));
+                    }
+                    dec
+                } else {
+                    self.decode_tensor_chain(step_id, b.tensor_id, b.tensor_class)?
+                };
+                Ok((
+                    idx,
+                    TensorInput {
+                        name: schema.name.clone(),
+                        tensor_class: schema.tensor_class,
+                        dtype: schema.dtype,
+                        shape: schema.shape.clone(),
+                        data,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<(usize, TensorInput)>>>()?;
+        for (idx, ti) in decoded_der {
+            slots[idx] = Some(ti);
+        }
+        slots
+            .into_iter()
+            .map(|s| {
+                s.ok_or_else(|| {
+                    ChronosError::InvalidState("missing decoded tensor slot".to_string())
+                })
+            })
+            .collect::<Result<Vec<TensorInput>>>()
     }
 }
 
@@ -750,118 +868,7 @@ impl SeriesStore {
         })?;
         let (blocks, _) = st.step_blocks(step_id)?;
         let (small_entries, small_loc) = st.step_smalls(step_id)?;
-
-        let has_derived = blocks.iter().any(|b| b.tensor_class == TensorClass::Derived);
-        let tensors = if !has_derived {
-            blocks
-                .par_iter()
-                .map(|b| {
-                    let schema = st.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
-                        ChronosError::CorruptBlock(format!("unknown tensor_id {}", b.tensor_id))
-                    })?;
-                    let data = st.decode_tensor_chain(step_id, b.tensor_id, b.tensor_class)?;
-                    Ok(TensorInput {
-                        name: schema.name.clone(),
-                        tensor_class: schema.tensor_class,
-                        dtype: schema.dtype,
-                        shape: schema.shape.clone(),
-                        data,
-                    })
-                })
-                .collect::<Result<Vec<TensorInput>>>()?
-        } else {
-            let non_derived: Vec<(usize, &SegBlockEntry)> = blocks
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.tensor_class != TensorClass::Derived)
-                .collect();
-            let decoded_non = non_derived
-                .par_iter()
-                .map(|&(idx, b)| {
-                    let schema = st.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
-                        ChronosError::CorruptBlock(format!("unknown tensor_id {}", b.tensor_id))
-                    })?;
-                    let data = st.decode_tensor_chain(step_id, b.tensor_id, b.tensor_class)?;
-                    Ok((
-                        idx,
-                        TensorInput {
-                            name: schema.name.clone(),
-                            tensor_class: schema.tensor_class,
-                            dtype: schema.dtype,
-                            shape: schema.shape.clone(),
-                            data,
-                        },
-                    ))
-                })
-                .collect::<Result<Vec<(usize, TensorInput)>>>()?;
-
-            let mut slots: Vec<Option<TensorInput>> = (0..blocks.len()).map(|_| None).collect();
-            for (idx, ti) in decoded_non {
-                slots[idx] = Some(ti);
-            }
-            let master_refs: HashMap<&str, &[u8]> = slots
-                .iter()
-                .filter_map(|s| s.as_ref())
-                .filter(|t| t.tensor_class == TensorClass::Master)
-                .map(|t| (t.name.as_str(), t.data.as_slice()))
-                .collect();
-
-            let derived_list: Vec<(usize, &SegBlockEntry)> = blocks
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.tensor_class == TensorClass::Derived)
-                .collect();
-            let decoded_der = derived_list
-                .par_iter()
-                .map(|&(idx, b)| {
-                    let schema = st.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
-                        ChronosError::CorruptBlock(format!("unknown tensor_id {}", b.tensor_id))
-                    })?;
-                    let (_entry, raw_block, hdr, exp_bytes) =
-                        st.read_and_validate_block(step_id, b.tensor_id, b.tensor_class)?;
-                    let data = if hdr.derived_rule != DerivedRule::None {
-                        let master_bytes = master_refs.get(schema.name.as_str()).ok_or_else(|| {
-                            ChronosError::CorruptBlock(format!(
-                                "DERIVED_RNE block '{}' at step {step_id} missing matching Master",
-                                schema.name
-                            ))
-                        })?;
-                        let (_, dec) = decode_block(&raw_block, Some(master_bytes), None)?;
-                        st.metrics.add_blocks_decoded(1);
-                        if dec.len() != exp_bytes {
-                            return Err(ChronosError::CorruptBlock(format!(
-                                "decoded derived block len {} != expected {exp_bytes}",
-                                dec.len()
-                            )));
-                        }
-                        dec
-                    } else {
-                        st.decode_tensor_chain(step_id, b.tensor_id, b.tensor_class)?
-                    };
-                    Ok((
-                        idx,
-                        TensorInput {
-                            name: schema.name.clone(),
-                            tensor_class: schema.tensor_class,
-                            dtype: schema.dtype,
-                            shape: schema.shape.clone(),
-                            data,
-                        },
-                    ))
-                })
-                .collect::<Result<Vec<(usize, TensorInput)>>>()?;
-            for (idx, ti) in decoded_der {
-                slots[idx] = Some(ti);
-            }
-            slots
-                .into_iter()
-                .map(|s| {
-                    s.ok_or_else(|| {
-                        ChronosError::InvalidState("missing decoded tensor slot".to_string())
-                    })
-                })
-                .collect::<Result<Vec<TensorInput>>>()?
-        };
+        let tensors = st.decode_blocks_sharing_masters(step_id, &blocks)?;
 
         let mut small_records = Vec::with_capacity(small_entries.len());
         for se in small_entries {
@@ -885,34 +892,69 @@ impl SeriesStore {
 
     /// Reads ONLY weight-section tensors (`Master`, `Derived`, `Buffer`) across `step_ids` without touching `M` or `V` (`US-04`).
     pub fn read_weights(&self, step_ids: &[u64]) -> Result<Vec<(u64, Vec<TensorInput>)>> {
+        self.read_weights_filtered(step_ids, None)
+    }
+
+    /// Reads weight-section tensors (`Master`, `Derived`, `Buffer`) across `step_ids`, optionally filtered by `tensor_class`.
+    pub fn read_weights_filtered(
+        &self,
+        step_ids: &[u64],
+        tensor_class: Option<TensorClass>,
+    ) -> Result<Vec<(u64, Vec<TensorInput>)>> {
         self.wait_async()?;
         let st = self.state.read().map_err(|_| {
             ChronosError::InvalidState("state lock poisoned".to_string())
         })?;
+        if let Some(tc) = tensor_class {
+            if !is_weights_section_class(tc) {
+                let mut out = Vec::with_capacity(step_ids.len());
+                for &sid in step_ids {
+                    if !st.step_to_loc.contains_key(&sid) {
+                        return Err(ChronosError::InvalidState(format!(
+                            "step {sid} not found in series"
+                        )));
+                    }
+                    out.push((sid, Vec::new()));
+                }
+                return Ok(out);
+            }
+        }
         if step_ids.len() <= 1 {
             let mut out = Vec::with_capacity(step_ids.len());
             for &sid in step_ids {
                 let (blocks, _) = st.step_blocks(sid)?;
                 let weight_blocks: Vec<SegBlockEntry> = blocks
                     .into_iter()
-                    .filter(|b| is_weights_section_class(b.tensor_class))
-                    .collect();
-                let items = weight_blocks
-                    .par_iter()
-                    .map(|b| {
-                        let schema = st.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
-                            ChronosError::CorruptBlock(format!("unknown tensor_id {}", b.tensor_id))
-                        })?;
-                        let data = st.decode_tensor_chain(sid, b.tensor_id, b.tensor_class)?;
-                        Ok(TensorInput {
-                            name: schema.name.clone(),
-                            tensor_class: schema.tensor_class,
-                            dtype: schema.dtype,
-                            shape: schema.shape.clone(),
-                            data,
-                        })
+                    .filter(|b| {
+                        is_weights_section_class(b.tensor_class)
+                            && tensor_class.is_none_or(|tc| b.tensor_class == tc)
                     })
-                    .collect::<Result<Vec<TensorInput>>>()?;
+                    .collect();
+                let items = if tensor_class.is_none() {
+                    st.decode_blocks_sharing_masters(sid, &weight_blocks)?
+                } else {
+                    // When filtering to a single class (e.g., `Derived`), resolve any matching
+                    // `Master` on demand and drop it immediately instead of holding all `Master`s in RAM.
+                    weight_blocks
+                        .par_iter()
+                        .map(|b| {
+                            let schema = st.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
+                                ChronosError::CorruptBlock(format!(
+                                    "unknown tensor_id {}",
+                                    b.tensor_id
+                                ))
+                            })?;
+                            let data = st.decode_tensor_chain(sid, b.tensor_id, b.tensor_class)?;
+                            Ok(TensorInput {
+                                name: schema.name.clone(),
+                                tensor_class: schema.tensor_class,
+                                dtype: schema.dtype,
+                                shape: schema.shape.clone(),
+                                data,
+                            })
+                        })
+                        .collect::<Result<Vec<TensorInput>>>()?
+                };
                 out.push((sid, items));
             }
             return Ok(out);
@@ -929,7 +971,9 @@ impl SeriesStore {
             let (blocks, _) = st.step_blocks(sid)?;
             let mut w_count = 0usize;
             for b in blocks {
-                if !is_weights_section_class(b.tensor_class) {
+                if !is_weights_section_class(b.tensor_class)
+                    || tensor_class.is_some_and(|tc| b.tensor_class != tc)
+                {
                     continue;
                 }
                 let blk_idx = w_count;

@@ -10,11 +10,17 @@ import json
 import os
 import re
 import struct
+import sys
 from collections.abc import Callable, Mapping
 from os import PathLike
 from pathlib import Path
+from typing import Any
+
+import numpy as np
 
 from .types import StepData, TensorInput, TensorOutput, normalize_tensor_class
+
+_WEIGHT_TENSOR_CLASSES = frozenset({"master", "derived", "buffer"})
 
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 
@@ -162,6 +168,56 @@ def read_safetensors_raw(
     return inputs, metadata
 
 
+def _is_little_endian_or_1byte(arr: np.ndarray[Any, Any]) -> bool:
+    bo = arr.dtype.byteorder
+    return bo in ("<", "|") or (bo == "=" and sys.byteorder == "little")
+
+
+def _payload_byte_len(data: Any) -> int:
+    if isinstance(data, np.ndarray):
+        return int(data.nbytes)
+    if isinstance(data, (bytes, bytearray)):
+        return len(data)
+    if isinstance(data, memoryview):
+        return int(data.nbytes)
+    raise TypeError(f"unsupported tensor payload {type(data)!r}")
+
+
+def _write_payload(f: Any, data: Any) -> None:
+    if isinstance(data, np.ndarray):
+        if data.nbytes == 0:
+            return
+        if data.flags.c_contiguous and _is_little_endian_or_1byte(data):
+            try:
+                with memoryview(data) as raw_mv, raw_mv.cast("B") as byte_mv:
+                    f.write(byte_mv)
+                return
+            except TypeError:
+                pass
+        if not _is_little_endian_or_1byte(data):
+            f.write(data.astype(data.dtype.newbyteorder("<"), order="C").tobytes(order="C"))
+        else:
+            f.write(data.tobytes(order="C"))
+        return
+    if isinstance(data, (bytes, bytearray)):
+        if data:
+            f.write(data)
+        return
+    if isinstance(data, memoryview):
+        if data.nbytes == 0:
+            return
+        if data.c_contiguous:
+            try:
+                with data.cast("B") as byte_mv:
+                    f.write(byte_mv)
+                return
+            except TypeError:
+                pass
+        f.write(data.tobytes(order="C"))
+        return
+    f.write(data.tobytes(order="C"))
+
+
 def write_safetensors_raw(
     out_path: str | PathLike[str],
     tensors: Mapping[str, TensorInput | TensorOutput] | list[TensorOutput],
@@ -169,17 +225,13 @@ def write_safetensors_raw(
     metadata: Mapping[str, str] | None = None,
 ) -> Path:
     """Writes raw tensors cleanly into canonical `.safetensors` format without `bf16` conversion."""
-    items: list[tuple[str, str, tuple[int, ...], bytes]] = []
+    items: list[tuple[str, str, tuple[int, ...], Any]] = []
     if isinstance(tensors, Mapping):
         for key, val in tensors.items():
             if isinstance(val, TensorOutput):
-                items.append((str(key), val.dtype, val.shape, val.raw_bytes()))
+                items.append((str(key), val.dtype, val.shape, val.array))
             elif isinstance(val, TensorInput):
-                if isinstance(val.data, (bytes, bytearray)):
-                    raw = bytes(val.data)
-                else:
-                    raw = val.data.tobytes(order="C")
-                items.append((str(key), val.dtype, tuple(val.shape), raw))
+                items.append((str(key), val.dtype, tuple(val.shape), val.data))
             else:
                 raise TypeError(f"unsupported tensor object {type(val)!r}")
     else:
@@ -195,7 +247,7 @@ def write_safetensors_raw(
                 key = f"{base_key}#{suffix}"
                 suffix += 1
             used_keys.add(key)
-            items.append((key, t.dtype, t.shape, t.raw_bytes()))
+            items.append((key, t.dtype, t.shape, t.array))
 
     items.sort(key=lambda row: row[0])
     header: dict[str, object] = {}
@@ -203,18 +255,16 @@ def write_safetensors_raw(
         header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
 
     offset = 0
-    payload_chunks: list[bytes] = []
-    for key, chronos_dt, shape, raw in items:
+    for key, chronos_dt, shape, payload in items:
         st_dt = _CHRONOS_TO_ST_DTYPE.get(chronos_dt)
         if st_dt is None:
             raise ValueError(f"unsupported dtype {chronos_dt!r} for safetensors export")
-        end = offset + len(raw)
+        end = offset + _payload_byte_len(payload)
         header[key] = {
             "dtype": st_dt,
             "shape": [int(d) for d in shape],
             "data_offsets": [offset, end],
         }
-        payload_chunks.append(raw)
         offset = end
 
     header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -228,8 +278,8 @@ def write_safetensors_raw(
         with tmp.open("wb") as f:
             f.write(struct.pack("<Q", len(header_padded)))
             f.write(header_padded)
-            for chunk in payload_chunks:
-                f.write(chunk)
+            for _key, _chronos_dt, _shape, payload in items:
+                _write_payload(f, payload)
             f.flush()
             os.fsync(f.fileno())
         tmp.replace(dest)
@@ -292,10 +342,15 @@ def export_step_to_safetensors(
     *,
     tensor_class: str | None = None,
 ) -> Path:
-    """Exports reconstructed tensors from `store.read_step(step_id)` into a bit-exact `.safetensors` file."""
-    step: StepData = store.read_step(step_id)
+    """Exports reconstructed tensors from `store` at `step_id` into a bit-exact `.safetensors` file."""
     if tensor_class is not None:
         tc = normalize_tensor_class(tensor_class)
+        if tc in _WEIGHT_TENSOR_CLASSES:
+            sid = int(step_id)
+            tensors = store.read_weights([sid], tensor_class=tc)[sid]
+            return write_safetensors_raw(out_path, tensors)
+        step: StepData = store.read_step(step_id)
         tensors = {t.name: t for t in step.tensors if t.tensor_class == tc}
         return write_safetensors_raw(out_path, tensors)
+    step = store.read_step(step_id)
     return write_safetensors_raw(out_path, step.tensors)

@@ -304,8 +304,11 @@ class SeriesStore:
     def read_weights_items(
         self,
         step_ids: Sequence[int],
+        *,
+        tensor_class: str | None = None,
     ) -> dict[int, list[TensorOutput]]:
-        rows = self._core.read_weights([int(s) for s in step_ids])
+        tc = None if tensor_class is None else normalize_tensor_class(tensor_class)
+        rows = self._core.read_weights([int(s) for s in step_ids], tensor_class=tc)
         return {
             int(sid): [_tuple_to_output(t) for t in tensors]
             for sid, tensors in rows
@@ -317,12 +320,12 @@ class SeriesStore:
         *,
         tensor_class: str | None = None,
     ) -> dict[int, dict[str, TensorOutput]]:
-        rows = self.read_weights_items(step_ids)
-        if tensor_class is None:
+        tc = None if tensor_class is None else normalize_tensor_class(tensor_class)
+        rows = self.read_weights_items(step_ids, tensor_class=tc)
+        if tc is None:
             return {sid: _keyed_tensor_dict(items) for sid, items in rows.items()}
-        tc = normalize_tensor_class(tensor_class)
         return {
-            sid: {t.name: t for t in items if t.tensor_class == tc}
+            sid: {t.name: t for t in items}
             for sid, items in rows.items()
         }
 

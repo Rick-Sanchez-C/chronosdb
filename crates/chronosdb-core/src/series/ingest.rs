@@ -971,7 +971,7 @@ impl SeriesStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ingest_step_to_wal(
+    fn write_step_records_to_wal(
         &self,
         ws: &mut WriteState,
         step_id: u64,
@@ -980,7 +980,8 @@ impl SeriesStore {
         tensor_ids: &[u32],
         small_records: &[SmallRecord],
         master_by_name: &HashMap<&str, (usize, u32)>,
-    ) -> Result<(usize, IngestBlockCounts)> {
+        orig_wal_len: u64,
+    ) -> Result<(u64, usize, IngestBlockCounts, WalCommittedStep)> {
         let exact_zstd_level = i32::from(ws.config.exact_zstd_level);
 
         let mut wal_entries: Vec<WalRecordEntry> =
@@ -995,7 +996,7 @@ impl SeriesStore {
         let mut m_stats_by_name: HashMap<&str, MStats> = HashMap::new();
         let mut v_stats_by_name: HashMap<&str, VStats> = HashMap::new();
 
-        let mut cursor = ws.wal_len;
+        let mut cursor = orig_wal_len;
         let mut total_written = 0usize;
         let mut block_counts = IngestBlockCounts::default();
 
@@ -1173,22 +1174,68 @@ impl SeriesStore {
         total_written += commit_bytes.len();
         ws.wal_file.flush()?;
         ws.wal_file.sync_all()?;
+
+        Ok((
+            cursor,
+            total_written,
+            block_counts,
+            WalCommittedStep {
+                step_id,
+                blocks: step_blocks_meta,
+                smalls: step_smalls_meta,
+                views: step_views_meta,
+                summaries: step_summaries_meta,
+            },
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_step_to_wal(
+        &self,
+        ws: &mut WriteState,
+        step_id: u64,
+        metas: &[TensorBatchMeta],
+        provider: &mut dyn BatchTensorProvider,
+        tensor_ids: &[u32],
+        small_records: &[SmallRecord],
+        master_by_name: &HashMap<&str, (usize, u32)>,
+    ) -> Result<(usize, IngestBlockCounts)> {
+        let orig_wal_len = ws.wal_len;
+        let write_res = self.write_step_records_to_wal(
+            ws,
+            step_id,
+            metas,
+            provider,
+            tensor_ids,
+            small_records,
+            master_by_name,
+            orig_wal_len,
+        );
+        let (cursor, total_written, block_counts, wal_step) = match write_res {
+            Ok(res) => res,
+            Err(e) => {
+                // Roll back any partially appended bytes on O_APPEND WAL file so `ws.wal_len`
+                // and on-disk file length never diverge.
+                if ws.wal_file.set_len(orig_wal_len).is_err() {
+                    if let Ok(trunc) = OpenOptions::new().write(true).open(self.dir.join(WAL_FILENAME))
+                    {
+                        let _ = trunc.set_len(orig_wal_len);
+                        let _ = trunc.sync_all();
+                    }
+                } else {
+                    let _ = ws.wal_file.sync_all();
+                }
+                ws.wal_len = orig_wal_len;
+                return Err(e);
+            }
+        };
         ws.wal_len = cursor;
 
         let should_flush = {
             let mut st = self.state.write().map_err(|_| {
                 ChronosError::InvalidState("state write lock poisoned".to_string())
             })?;
-            st.wal_steps.insert(
-                step_id,
-                WalCommittedStep {
-                    step_id,
-                    blocks: step_blocks_meta,
-                    smalls: step_smalls_meta,
-                    views: step_views_meta,
-                    summaries: step_summaries_meta,
-                },
-            );
+            st.wal_steps.insert(step_id, wal_step);
             st.step_to_loc.insert(step_id, StepLoc::Wal);
             st.wal_steps.len() >= ws.config.segment_steps as usize
                 || ws.wal_len >= ws.config.segment_max_bytes
