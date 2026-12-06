@@ -326,7 +326,9 @@ class TensorInput:
             self.data = converted.data
             return
 
-        if isinstance(data, (bytes, bytearray, memoryview)):
+        if isinstance(data, (bytes, bytearray, memoryview)) or bool(
+            getattr(data, "_chronos_pinned_sealed", False)
+        ):
             if dtype is None or shape is None:
                 raise ValueError(
                     f"raw byte buffer for {name!r} requires explicit dtype and shape"
