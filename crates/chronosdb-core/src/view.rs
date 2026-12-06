@@ -1041,9 +1041,11 @@ mod tests {
     #[test]
     fn view_multistep_error_bound_and_bit_exact_encoder_decoder_across_dtypes() {
         for dtype in [DType::F32, DType::BF16, DType::F16] {
-            let mut cfg = ViewConfig::default();
-            cfg.block_elems = 128;
-            cfg.dtype_mask = VIEW_DTYPE_MASK_ALL;
+            let cfg = ViewConfig {
+                block_elems: 128,
+                dtype_mask: VIEW_DTYPE_MASK_ALL,
+                ..Default::default()
+            };
             let n = 300usize;
             let mut w: Vec<f32> = (0..n)
                 .map(|i| ((i as f32 * 0.137).sin()) * 0.25)
@@ -1091,8 +1093,10 @@ mod tests {
 
     #[test]
     fn view_delta_overflow_falls_back_to_intra_and_nonfinite_uses_raw() {
-        let mut cfg = ViewConfig::default();
-        cfg.block_elems = 4;
+        let cfg = ViewConfig {
+            block_elems: 4,
+            ..Default::default()
+        };
 
         // Step 0: normal weights in block 0 and block 1
         let w0 = [1.0f32, -2.0, 0.5, 3.0, 1.0, 2.0, 3.0, 4.0];

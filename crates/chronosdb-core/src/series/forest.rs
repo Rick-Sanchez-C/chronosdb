@@ -15,6 +15,9 @@ use crate::wire::{BlockHeader, ByteCursor};
 
 use super::{SeriesState, StepLoc};
 
+type StepEntryHintMap<'a> = HashMap<u64, HashMap<(&'a str, TensorClass), SegBlockEntry>>;
+type DerivedParsedCacheEntry = Option<(u32, Arc<DerivedRneParsed>)>;
+
 impl SeriesState {
     pub(super) fn parse_derived_rne_block(
         &self,
@@ -125,7 +128,7 @@ impl SeriesState {
         tensor_name: &str,
         tensor_class: TensorClass,
         step_ids: &[u64],
-        step_entry_hint: Option<&HashMap<u64, HashMap<(&'a str, TensorClass), SegBlockEntry>>>,
+        step_entry_hint: Option<&StepEntryHintMap<'a>>,
     ) -> Result<TensorForestPlan<'a>> {
         let mut target_dtype: Option<DType> = None;
         let mut target_shape: Option<Vec<u64>> = None;
@@ -192,8 +195,7 @@ impl SeriesState {
             return Ok(TensorForestPlan::Empty { dtype, shape });
         }
 
-        let mut derived_cache: HashMap<(u64, u32), Option<(u32, Arc<DerivedRneParsed>)>> =
-            HashMap::new();
+        let mut derived_cache: HashMap<(u64, u32), DerivedParsedCacheEntry> = HashMap::new();
         let mut fallback_targets: Vec<(u64, u32, TensorClass)> =
             Vec::with_capacity(resolved_targets.len());
         let mut anchor_bindings: Vec<(ForestNodeKey, TargetBinding)> =

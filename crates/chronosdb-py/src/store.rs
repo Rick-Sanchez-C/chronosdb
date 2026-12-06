@@ -22,6 +22,10 @@ use crate::buffers::{
 use crate::map_chronos_err;
 
 type RawTensorTuple = (String, String, String, Vec<u64>, Py<PyAny>);
+type RawTensorArg<'py> = (String, String, String, Vec<u64>, Bound<'py, PyAny>);
+type RawStepTuple = (Vec<RawTensorTuple>, Vec<(String, Py<PyBytes>)>);
+type StepSummariesRow = (u64, Vec<(String, Py<PyDict>)>);
+type TrajectoryRow = (u64, String, Vec<u64>, Py<PyAny>);
 type SchemaTuple = (String, String, String, Vec<u64>);
 type ViewOutputTuple = (String, u32, Vec<u64>, Py<PyAny>);
 
@@ -101,10 +105,7 @@ impl PySeriesStore {
         Ok(out)
     }
 
-    fn step_data_to_py(
-        py: Python<'_>,
-        step: StepData,
-    ) -> PyResult<(Vec<RawTensorTuple>, Vec<(String, Py<PyBytes>)>)> {
+    fn step_data_to_py(py: Python<'_>, step: StepData) -> PyResult<RawStepTuple> {
         let tensors = Self::tensor_inputs_to_py(py, step.tensors)?;
         let mut smalls = Vec::with_capacity(step.small_records.len());
         for s in step.small_records {
@@ -494,7 +495,7 @@ impl PySeriesStore {
         &self,
         py: Python<'_>,
         step_id: u64,
-        tensors: Vec<(String, String, String, Vec<u64>, Bound<'_, PyAny>)>,
+        tensors: Vec<RawTensorArg<'_>>,
         small_records: Option<Vec<(String, Bound<'_, PyAny>)>>,
     ) -> PyResult<usize> {
         let mut metas = Vec::with_capacity(tensors.len());
@@ -557,7 +558,7 @@ impl PySeriesStore {
         &self,
         py: Python<'_>,
         step_id: u64,
-        tensors: Vec<(String, String, String, Vec<u64>, Bound<'_, PyAny>)>,
+        tensors: Vec<RawTensorArg<'_>>,
         small_records: Option<Vec<(String, Bound<'_, PyAny>)>>,
     ) -> PyResult<()> {
         // Enforce max_inflight=1 backpressure and propagate prior async error BEFORE extracting new snapshots.
@@ -674,11 +675,7 @@ impl PySeriesStore {
         }
     }
 
-    pub fn read_step(
-        &self,
-        py: Python<'_>,
-        step_id: u64,
-    ) -> PyResult<(Vec<RawTensorTuple>, Vec<(String, Py<PyBytes>)>)> {
+    pub fn read_step(&self, py: Python<'_>, step_id: u64) -> PyResult<RawStepTuple> {
         let store = Arc::clone(&self.inner);
         let step_data = py
             .allow_threads(|| store.read_step(step_id))
@@ -731,7 +728,7 @@ impl PySeriesStore {
         py: Python<'_>,
         step_ids: Option<Vec<u64>>,
         tensors: Option<Vec<String>>,
-    ) -> PyResult<Vec<(u64, Vec<(String, Py<PyDict>)>)>> {
+    ) -> PyResult<Vec<StepSummariesRow>> {
         let store = Arc::clone(&self.inner);
         let rows = py
             .allow_threads(|| store.read_summary(step_ids.as_deref(), tensors.as_deref()))
@@ -754,7 +751,7 @@ impl PySeriesStore {
         tensor_name: String,
         tensor_class: &str,
         step_ids: Option<Vec<u64>>,
-    ) -> PyResult<Vec<(u64, String, Vec<u64>, Py<PyAny>)>> {
+    ) -> PyResult<Vec<TrajectoryRow>> {
         let tc = parse_tensor_class(tensor_class)?;
         let store = Arc::clone(&self.inner);
         let rows = py

@@ -142,8 +142,10 @@ fn t5_116_step_unified_segments_bit_exact_and_section_isolation() {
     let dir = temp_dir("116steps");
     let n_steps = 116u64;
 
-    let mut cfg = SeriesConfig::default();
-    cfg.segment_steps = 16;
+    let mut cfg = SeriesConfig {
+        segment_steps: 16,
+        ..Default::default()
+    };
     cfg.view.block_elems = 1024;
     cfg.view.view_keyframe = 16;
 

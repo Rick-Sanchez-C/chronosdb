@@ -568,9 +568,12 @@ fn cleanup_temp_and_orphan_files(
     Ok(cleaned)
 }
 
-fn rebuild_write_tracking(
-    state: &SeriesState,
-) -> (HashMap<(String, TensorClass), (u64, u32)>, HashMap<u32, (u64, u32)>) {
+type RebuildWriteTrackingResult = (
+    HashMap<(String, TensorClass), (u64, u32)>,
+    HashMap<u32, (u64, u32)>,
+);
+
+fn rebuild_write_tracking(state: &SeriesState) -> RebuildWriteTrackingResult {
     let mut last_saved = HashMap::new();
     let mut last_keyframe: HashMap<u32, (u64, u32)> = HashMap::new();
     for &step_id in state.step_to_loc.keys() {
@@ -628,7 +631,7 @@ impl SeriesStore {
             config.segment_steps,
             config.max_chain_depth,
             config.exact_zstd_level,
-            config.view.clone(),
+            config.view,
         )?;
         for (name, tc, dt, shape) in initial_schema {
             if name.is_empty() {

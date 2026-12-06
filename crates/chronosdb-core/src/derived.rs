@@ -229,7 +229,7 @@ pub fn encode_derived_rne(
     rule: DerivedRule,
 ) -> Result<Vec<u8>> {
     ensure_derived_rule(rule)?;
-    if master_bytes.len() % 4 != 0 || derived_bytes.len() % 2 != 0 {
+    if !master_bytes.len().is_multiple_of(4) || !derived_bytes.len().is_multiple_of(2) {
         return Err(ChronosError::CorruptBlock(
             "derived RNE inputs must be aligned to fp32/16-bit elements".to_string(),
         ));

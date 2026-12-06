@@ -135,7 +135,7 @@ pub fn delta_encode_bytes(dtype: DType, curr: &[u8], reference: &[u8]) -> Result
         )));
     }
     let elem_size = dtype.byte_size();
-    if curr.len() % elem_size != 0 {
+    if !curr.len().is_multiple_of(elem_size) {
         return Err(ChronosError::CorruptBlock(format!(
             "byte length {} not aligned to dtype size {}",
             curr.len(),
@@ -218,7 +218,7 @@ pub fn delta_decode_bytes(dtype: DType, delta: &[u8], reference: &[u8]) -> Resul
         )));
     }
     let elem_size = dtype.byte_size();
-    if delta.len() % elem_size != 0 {
+    if !delta.len().is_multiple_of(elem_size) {
         return Err(ChronosError::CorruptBlock(format!(
             "byte length {} not aligned to dtype size {}",
             delta.len(),
@@ -338,7 +338,7 @@ pub fn f16_to_f32(bits: u16) -> f32 {
 /// Decodes little-endian `F32`, `BF16`, or `F16` tensor bytes into `Vec<f32>` without normalizing special values.
 pub fn raw_floats_to_f32(raw: &[u8], dtype: DType) -> Result<Vec<f32>> {
     let elem_size = dtype.byte_size();
-    if raw.len() % elem_size != 0 {
+    if !raw.len().is_multiple_of(elem_size) {
         return Err(ChronosError::CorruptBlock(format!(
             "float buffer len {} not divisible by {:?} size {}",
             raw.len(),

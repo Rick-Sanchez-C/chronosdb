@@ -228,13 +228,15 @@ fn bench_average_steps(c: &mut Criterion) {
         .collect();
 
     let populate_store = |dir: &std::path::Path, budget: CacheBudget| -> SeriesStore {
-        let mut cfg = SeriesConfig::default();
-        cfg.segment_steps = 16;
-        cfg.max_chain_depth = 8;
-        cfg.min_delta_savings_pct = 0;
-        cfg.exact_cache_budget = budget;
-        cfg.view = ViewConfig {
-            enabled: false,
+        let cfg = SeriesConfig {
+            segment_steps: 16,
+            max_chain_depth: 8,
+            min_delta_savings_pct: 0,
+            exact_cache_budget: budget,
+            view: ViewConfig {
+                enabled: false,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let store = SeriesStore::create(dir, cfg).unwrap();

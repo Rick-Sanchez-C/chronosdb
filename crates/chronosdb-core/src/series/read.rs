@@ -908,9 +908,13 @@ impl SeriesStore {
             return Ok(out);
         }
 
+        type WeightTarget = (usize, u64, usize);
+        type WeightGroup = ((u32, TensorClass), Vec<WeightTarget>);
+        type DecodedWeightItem = (usize, usize, TensorInput);
+
         let mut step_skeletons: Vec<(u64, Vec<Option<TensorInput>>)> =
             Vec::with_capacity(step_ids.len());
-        let mut by_tensor: BTreeMap<(u32, TensorClass), Vec<(usize, u64, usize)>> = BTreeMap::new();
+        let mut by_tensor: BTreeMap<(u32, TensorClass), Vec<WeightTarget>> = BTreeMap::new();
         for (step_idx, &sid) in step_ids.iter().enumerate() {
             let (blocks, _) = st.step_blocks(sid)?;
             let mut w_count = 0usize;
@@ -928,8 +932,7 @@ impl SeriesStore {
             step_skeletons.push((sid, (0..w_count).map(|_| None).collect()));
         }
 
-        let groups: Vec<((u32, TensorClass), Vec<(usize, u64, usize)>)> =
-            by_tensor.into_iter().collect();
+        let groups: Vec<WeightGroup> = by_tensor.into_iter().collect();
         let decoded_groups = groups
             .into_par_iter()
             .map(|((tid, tclass), mut targets)| {
@@ -956,7 +959,7 @@ impl SeriesStore {
                 }
                 Ok(out_items)
             })
-            .collect::<Result<Vec<Vec<(usize, usize, TensorInput)>>>>()?;
+            .collect::<Result<Vec<Vec<DecodedWeightItem>>>>()?;
 
         for grp in decoded_groups {
             for (step_idx, blk_idx, item) in grp {
@@ -1025,6 +1028,7 @@ impl SeriesStore {
     }
 
     /// Reads ONLY `TensorSummary` (`CKSU`) Section 0 records without decompressing any tensor weights or optimizer states (`US-04`).
+    #[allow(clippy::type_complexity)]
     pub fn read_summary(
         &self,
         step_ids: Option<&[u64]>,
@@ -1057,13 +1061,17 @@ impl SeriesStore {
                 }
                 let sum = match loc {
                     StepLoc::Segment(seg_id) => {
-                        if !seg_summary_cache.contains_key(&seg_id) {
-                            let seg = st.segments.get(&seg_id).ok_or_else(|| {
-                                ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
-                            })?;
-                            seg_summary_cache.insert(seg_id, seg.read_summary_section()?);
-                        }
-                        let (sec_off, sec_bytes) = &seg_summary_cache[&seg_id];
+                        let (sec_off, sec_bytes) = match seg_summary_cache.entry(seg_id) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let seg = st.segments.get(&seg_id).ok_or_else(|| {
+                                    ChronosError::InvalidState(format!(
+                                        "missing SegmentReader {seg_id}"
+                                    ))
+                                })?;
+                                e.insert(seg.read_summary_section()?)
+                            }
+                        };
                         let rel_off_u64 = se.file_offset.checked_sub(*sec_off).ok_or_else(|| {
                             ChronosError::CorruptBlock("summary offset precedes Section 0".to_string())
                         })?;
@@ -1113,6 +1121,7 @@ impl SeriesStore {
     }
 
     /// Reads exact bit-identical trajectory of a single `(tensor_name, tensor_class)` across `step_ids`.
+    #[allow(clippy::type_complexity)]
     pub fn read_tensor_trajectory(
         &self,
         tensor_name: &str,
@@ -1238,7 +1247,7 @@ impl SeriesStore {
                         }
                     }
 
-                    for ((sid, _, _, _), buf) in run.iter().zip(run_bufs.into_iter()) {
+                    for ((sid, _, _, _), buf) in run.iter().zip(run_bufs) {
                         out.push((*sid, dtype, shape.clone(), buf));
                     }
                 }

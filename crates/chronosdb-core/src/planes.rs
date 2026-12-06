@@ -10,7 +10,7 @@ use crate::types::{DType, TransformMode};
 /// Splits a raw little-endian chunk into byte planes `P_{K-1} .. P_0` (`CM-05`).
 pub fn split_planes(raw_chunk: &[u8], dtype: DType, mode: TransformMode) -> Result<Vec<Vec<u8>>> {
     let elem_size = dtype.byte_size();
-    if raw_chunk.len() % elem_size != 0 {
+    if !raw_chunk.len().is_multiple_of(elem_size) {
         return Err(ChronosError::CorruptBlock(format!(
             "chunk byte length {} not divisible by dtype size {}",
             raw_chunk.len(),
@@ -188,7 +188,7 @@ pub fn delta_split_planes(
         )));
     }
     let elem_size = dtype.byte_size();
-    if curr.len() % elem_size != 0 {
+    if !curr.len().is_multiple_of(elem_size) {
         return Err(ChronosError::CorruptBlock(format!(
             "chunk byte length {} not divisible by dtype size {elem_size}",
             curr.len()

@@ -980,6 +980,7 @@ impl CompactedSegmentWriter {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_block_bytes(
         &mut self,
         step_id: u64,

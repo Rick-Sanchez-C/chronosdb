@@ -90,7 +90,7 @@ fn validate_float_slice(raw: &[u8], dtype: DType, label: &str) -> Result<usize> 
         )));
     }
     let elem_size = dtype.byte_size();
-    if raw.len() % elem_size != 0 {
+    if !raw.len().is_multiple_of(elem_size) {
         return Err(ChronosError::CorruptBlock(format!(
             "{label} buffer len {} not divisible by {elem_size}",
             raw.len()
@@ -299,9 +299,11 @@ impl SummaryAccumulator {
             (u64::MAX, f64::NAN, w_sq_sum.sqrt())
         };
 
-        let upd_ratio = if (flags & SUMMARY_FLAG_HAS_UPD_REF) == 0 {
-            f64::NAN
-        } else if w_norm == 0.0 || !w_norm.is_finite() || !upd_norm.is_finite() {
+        let upd_ratio = if (flags & SUMMARY_FLAG_HAS_UPD_REF) == 0
+            || w_norm == 0.0
+            || !w_norm.is_finite()
+            || !upd_norm.is_finite()
+        {
             f64::NAN
         } else {
             upd_norm / w_norm

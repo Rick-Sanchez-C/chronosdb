@@ -28,8 +28,10 @@ fn temp_dir(prefix: &str) -> PathBuf {
 
 fn setup_flushed_and_wal(name: &str) -> (PathBuf, SeriesStore) {
     let dir = temp_dir(name);
-    let mut cfg = SeriesConfig::default();
-    cfg.segment_steps = 2;
+    let mut cfg = SeriesConfig {
+        segment_steps: 2,
+        ..Default::default()
+    };
     cfg.view.block_elems = 256;
     let store = SeriesStore::create(&dir, cfg).unwrap();
 

@@ -36,7 +36,7 @@ fn build_step_payload(step: u64, n_elems: usize) -> (Vec<TensorInput>, Vec<Small
         let w_bits = w.to_bits();
         master.extend_from_slice(&w_bits.to_le_bytes());
 
-        let d_bits = if step % 3 == 0 && i == 7 {
+        let d_bits = if step.is_multiple_of(3) && i == 7 {
             0x7fc1u16
         } else {
             rne_f32_to_bf16(w_bits)
@@ -104,11 +104,13 @@ fn t2_chain_cap_16_and_fast_ingest_bit_exact_equivalence() {
     let n_elems = 1024usize;
     let total_steps = 40u64;
 
-    let mut cfg_dual = SeriesConfig::default();
-    cfg_dual.segment_steps = 16;
-    cfg_dual.max_chain_depth = MAX_CHAIN_DEPTH;
-    cfg_dual.min_delta_savings_pct = 0;
-    cfg_dual.fast_ingest = false;
+    let cfg_dual = SeriesConfig {
+        segment_steps: 16,
+        max_chain_depth: MAX_CHAIN_DEPTH,
+        min_delta_savings_pct: 0,
+        fast_ingest: false,
+        ..Default::default()
+    };
 
     let mut cfg_fast = cfg_dual.clone();
     cfg_fast.fast_ingest = true;
@@ -171,13 +173,15 @@ fn t2_chain_cap_16_and_fast_ingest_bit_exact_equivalence() {
 #[test]
 fn t2_view_keyframe_triggers_lru_eviction_shape_evolution_and_sparse_summary() {
     let dir = temp_dir("kf_triggers");
-    let mut cfg = SeriesConfig::default();
-    cfg.segment_steps = 8;
+    let mut cfg = SeriesConfig {
+        segment_steps: 8,
+        // Budget holds at most 1 tensor of 128 f32 elements (512 B) -> evicts when 2nd tensor is inserted
+        max_view_cache_bytes: 600,
+        max_exact_prev_cache_bytes: 600,
+        ..Default::default()
+    };
     cfg.view.block_elems = 64;
     cfg.view.view_keyframe = 4;
-    // Budget holds at most 1 tensor of 128 f32 elements (512 B) -> evicts when 2nd tensor is inserted
-    cfg.max_view_cache_bytes = 600;
-    cfg.max_exact_prev_cache_bytes = 600;
 
     let make_w = |n: usize, offset: f32| -> Vec<u8> {
         (0..n)
@@ -320,10 +324,12 @@ fn t2_view_keyframe_triggers_lru_eviction_shape_evolution_and_sparse_summary() {
 #[test]
 fn t2_tight_budget_sub_keyframe_spill_and_auto_refresh() {
     let dir = temp_dir("sub_kf_spill");
-    let mut cfg = SeriesConfig::default();
-    cfg.segment_steps = 4;
-    cfg.max_keyframe_span = 3; // refresh keyframe every 3 steps
-    cfg.exact_cache_budget = chronosdb_core::CacheBudget::Bytes(0); // force 100% disk streaming SUB_KEYFRAME
+    let cfg = SeriesConfig {
+        segment_steps: 4,
+        max_keyframe_span: 3, // refresh keyframe every 3 steps
+        exact_cache_budget: chronosdb_core::CacheBudget::Bytes(0), // force 100% disk streaming SUB_KEYFRAME
+        ..Default::default()
+    };
 
     let make_vec = |n: usize, delta: f32| -> Vec<u8> {
         (0..n)

@@ -660,6 +660,8 @@ struct EncodedChunk {
     chunk_data_len: usize,
 }
 
+type EncodedChunkPlanes = (u64, Vec<(PlaneCodec, Vec<u8>)>, u32, usize);
+
 fn encode_chunk_planes(
     curr_chunk: &[u8],
     ref_chunk: Option<&[u8]>,
@@ -668,7 +670,7 @@ fn encode_chunk_planes(
     codec: Codec,
     zstd_level: i32,
     enc_dict: Option<&EncoderDictionary<'_>>,
-) -> Result<(u64, Vec<(PlaneCodec, Vec<u8>)>, u32, usize)> {
+) -> Result<EncodedChunkPlanes> {
     let chunk_hash = xxh3_64(curr_chunk);
     let planes = delta_split_planes(curr_chunk, ref_chunk, dtype, transform_mode)?;
     let mut comp_planes = Vec::with_capacity(planes.len());
@@ -788,7 +790,7 @@ pub fn encode_block(
     dict: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let elem_size = cfg.dtype.byte_size();
-    if raw_bytes.len() % elem_size != 0 {
+    if !raw_bytes.len().is_multiple_of(elem_size) {
         return Err(ChronosError::CorruptBlock(format!(
             "raw_bytes len {} not divisible by dtype size {}",
             raw_bytes.len(),
@@ -1075,12 +1077,14 @@ fn decode_chunk_planes_and_merge<'a>(
     }
 }
 
+type PreparedDecodeTarget<'a> = (Option<&'a [u8]>, Option<Vec<u8>>, Option<&'a mut [u8]>);
+
 fn prepare_decode_target<'a>(
     header: &BlockHeader,
     total_out_bytes: usize,
     target: DecodeTarget<'a>,
     verify_full_payload_crc: &dyn Fn() -> Result<()>,
-) -> Result<(Option<&'a [u8]>, Option<Vec<u8>>, Option<&'a mut [u8]>)> {
+) -> Result<PreparedDecodeTarget<'a>> {
     match target {
         DecodeTarget::Allocate { reference_bytes } => {
             let rs = match header.pred_mode {
@@ -2103,7 +2107,7 @@ pub fn encode_block_streaming_keyframe(
         )));
     }
     let elem_size = cfg.dtype.byte_size();
-    if raw_bytes.len() % elem_size != 0 {
+    if !raw_bytes.len().is_multiple_of(elem_size) {
         return Err(ChronosError::CorruptBlock(
             "raw_bytes len not divisible by dtype size".to_string(),
         ));
@@ -2278,8 +2282,8 @@ mod tests {
 
     #[test]
     fn zstd_dictionary_roundtrip_and_flag_validation() {
-        let sample_a = vec![0x3f, 0x80, 0x00, 0x00].repeat(1024);
-        let sample_b = vec![0xbf, 0x80, 0x01, 0x00].repeat(1024);
+        let sample_a = [0x3f, 0x80, 0x00, 0x00].repeat(1024);
+        let sample_b = [0xbf, 0x80, 0x01, 0x00].repeat(1024);
         let samples: Vec<&[u8]> = (0..16)
             .map(|i| if i % 2 == 0 { &sample_a[..] } else { &sample_b[..] })
             .collect();
@@ -2554,14 +2558,11 @@ mod tests {
         let oom_payload = encode_standard_payload(
             &[u32::MAX],
             &[0],
-            &vec![
-                PlaneDesc {
-                    codec: PlaneCodec::Zstd,
-                    payload_offset: 0,
-                    compressed_len: 0,
-                };
-                8
-            ],
+            &[PlaneDesc {
+                codec: PlaneCodec::Zstd,
+                payload_offset: 0,
+                compressed_len: 0,
+            }; 8],
             &[],
         )
         .unwrap();

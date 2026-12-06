@@ -198,7 +198,7 @@ fn zipnn_decompress_tensor(
             let first_len = plane_refs.first().map_or(0, |p| p.len());
             let n_elems = match mode {
                 TransformMode::Identity => {
-                    if first_len % dt.byte_size() != 0 {
+                    if !first_len.is_multiple_of(dt.byte_size()) {
                         return Err(CoreError::CorruptBlock(
                             "zipnn Identity payload length not divisible by dtype size".to_string(),
                         ));

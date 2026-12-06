@@ -45,8 +45,10 @@ fn make_step(step: u64) -> (Vec<TensorInput>, Vec<SmallRecord>) {
 #[test]
 fn t3_wal_crash_recovery_across_50_random_truncation_offsets() {
     let dir = temp_dir("wal_trunc50");
-    let mut cfg = SeriesConfig::default();
-    cfg.segment_steps = 32; // Keep all 8 steps inside wal.log
+    let cfg = SeriesConfig {
+        segment_steps: 32, // Keep all 8 steps inside wal.log
+        ..Default::default()
+    };
     let series = SeriesStore::create(&dir, cfg).unwrap();
 
     let mut originals = Vec::new();
@@ -134,8 +136,10 @@ fn t3_wal_crash_recovery_across_50_random_truncation_offsets() {
 #[test]
 fn t3_mid_flush_crash_recovery_orphan_tmp_unregistered_seg_and_wal_dedup() {
     let dir = temp_dir("mid_flush");
-    let mut cfg = SeriesConfig::default();
-    cfg.segment_steps = 4;
+    let cfg = SeriesConfig {
+        segment_steps: 4,
+        ..Default::default()
+    };
 
     // 1) Simulate crash AFTER s000000.seg + manifest commit, BEFORE wal.log truncation
     let saved_wal_bytes;
@@ -183,8 +187,10 @@ fn t3_mid_flush_crash_recovery_orphan_tmp_unregistered_seg_and_wal_dedup() {
 #[test]
 fn t3_direct_to_segment_crash_recovery_purges_orphan_seg_tmp_and_unregistered_seg() {
     let dir = temp_dir("direct_seg_crash");
-    let mut cfg = SeriesConfig::default();
-    cfg.direct_segment_threshold_bytes = 512; // Force Direct-to-Segment for 4 KiB steps
+    let cfg = SeriesConfig {
+        direct_segment_threshold_bytes: 512, // Force Direct-to-Segment for 4 KiB steps
+        ..Default::default()
+    };
 
     let (t0, s0) = make_step(0);
     {

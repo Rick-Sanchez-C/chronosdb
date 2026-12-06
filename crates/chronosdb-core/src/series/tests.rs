@@ -56,8 +56,10 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn series_v2_wal_flush_reopen_append_view_and_summary_end_to_end() {
         let dir = temp_dir("e2e");
-        let mut cfg = SeriesConfig::default();
-        cfg.segment_steps = 4;
+        let mut cfg = SeriesConfig {
+            segment_steps: 4,
+            ..Default::default()
+        };
         cfg.view.block_elems = 64;
         cfg.view.view_keyframe = 3;
 
@@ -188,8 +190,10 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn open_recover_persists_prev_manifest_and_verify_catches_manifest_bitrot() {
         let dir = temp_dir("recover_manifest");
-        let mut cfg = SeriesConfig::default();
-        cfg.segment_steps = 2;
+        let cfg = SeriesConfig {
+            segment_steps: 2,
+            ..Default::default()
+        };
         {
             let store = SeriesStore::create(&dir, cfg).unwrap();
             for step in 0..4u64 {
@@ -201,7 +205,7 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
                             tensor_class: TensorClass::Master,
                             dtype: DType::F32,
                             shape: vec![16],
-                            data: make_f32_bytes(&vec![1.0 + step as f32 * 0.1; 16]),
+                            data: make_f32_bytes(&[1.0 + step as f32 * 0.1; 16]),
                         }],
                         &[],
                     )
@@ -256,7 +260,7 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
                         tensor_class: TensorClass::Master,
                         dtype: DType::F32,
                         shape: vec![16],
-                        data: make_f32_bytes(&vec![1.0; 16]),
+                        data: make_f32_bytes(&[1.0; 16]),
                     },
                     TensorInput {
                         name: "w".to_string(),
@@ -289,7 +293,7 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
                     tensor_class: TensorClass::Master,
                     dtype: DType::F32,
                     shape: vec![32],
-                    data: make_f32_bytes(&vec![2.0; 32]),
+                    data: make_f32_bytes(&[2.0; 32]),
                 }],
                 &[],
             )
@@ -304,7 +308,7 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
                     tensor_class: TensorClass::Master,
                     dtype: DType::F32,
                     shape: vec![16],
-                    data: make_f32_bytes(&vec![3.0; 16]),
+                    data: make_f32_bytes(&[3.0; 16]),
                 }],
                 &[],
             )
@@ -321,9 +325,11 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn direct_to_segment_hybrid_wal_flush_and_contiguous_summary() {
         let dir = temp_dir("direct_seg");
-        let mut cfg = SeriesConfig::default();
-        cfg.segment_steps = 16;
-        cfg.direct_segment_threshold_bytes = 2048; // trigger on step >= 2 KiB
+        let mut cfg = SeriesConfig {
+            segment_steps: 16,
+            direct_segment_threshold_bytes: 2048, // trigger on step >= 2 KiB
+            ..Default::default()
+        };
         cfg.view.block_elems = 64;
 
         let make_tensors = |step: u64, n: usize| {
@@ -405,10 +411,12 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn config_warnings_deduplicate_per_schema_epoch_and_priority_evicts_v_before_master() {
         let dir = temp_dir("warnings_dedup");
-        let mut cfg = SeriesConfig::default();
-        cfg.exact_cache_budget = CacheBudget::Bytes(48); // 48 bytes -> fits 1 Master (32B), spills V (32B)!
+        let mut cfg = SeriesConfig {
+            exact_cache_budget: CacheBudget::Bytes(48), // 48 bytes -> fits 1 Master (32B), spills V (32B)!
+            max_view_cache_bytes: 32,                   // undersized for 16 * 4 = 64B view!
+            ..Default::default()
+        };
         cfg.view.dtype_mask = crate::view::VIEW_DTYPE_MASK_BF16;
-        cfg.max_view_cache_bytes = 32; // undersized for 16 * 4 = 64B view!
 
         let store = SeriesStore::create(&dir, cfg).unwrap();
         for step in 0..3u64 {
@@ -601,8 +609,10 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn m_max_chain_depth_validation_and_auto_hybrid_spill_warning() {
         let dir = temp_dir("m_depth_auto");
-        let mut bad_cfg = SeriesConfig::default();
-        bad_cfg.m_max_chain_depth = MAX_CHAIN_DEPTH + 1;
+        let bad_cfg = SeriesConfig {
+            m_max_chain_depth: MAX_CHAIN_DEPTH + 1,
+            ..Default::default()
+        };
         assert!(matches!(
             SeriesStore::create(&dir, bad_cfg).err().unwrap(),
             ChronosError::InvalidState(_)
@@ -636,8 +646,10 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn read_tensor_slice_multichunk_wal_and_oob_errors() {
         let dir = temp_dir("v22_slice");
-        let mut cfg = SeriesConfig::default();
-        cfg.segment_steps = 2;
+        let mut cfg = SeriesConfig {
+            segment_steps: 2,
+            ..Default::default()
+        };
         cfg.view.enabled = false;
         let store = SeriesStore::create(&dir, cfg).unwrap();
 
@@ -695,9 +707,11 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn prune_steps_rebases_wal_and_rejects_invalid_inputs() {
         let dir = temp_dir("v22_prune");
-        let mut cfg = SeriesConfig::default();
-        cfg.segment_steps = 2;
-        cfg.max_chain_depth = 8;
+        let cfg = SeriesConfig {
+            segment_steps: 2,
+            max_chain_depth: 8,
+            ..Default::default()
+        };
         let store = SeriesStore::create(&dir, cfg).unwrap();
 
         let mk = |sid: u64| -> Vec<u8> {
@@ -738,8 +752,10 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn average_steps_uniform_weighted_multichunk_dtypes_and_errors() {
         let dir = temp_dir("v22_avg");
-        let mut cfg = SeriesConfig::default();
-        cfg.segment_steps = 2;
+        let mut cfg = SeriesConfig {
+            segment_steps: 2,
+            ..Default::default()
+        };
         cfg.view.enabled = false;
         let store = SeriesStore::create(&dir, cfg).unwrap();
 
@@ -755,7 +771,7 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
                 .flat_map(|i| ((i as f64) + sid as f64 * 2.0).to_bits().to_le_bytes())
                 .collect();
             let i32_bytes: Vec<u8> = (0..4)
-                .flat_map(|i| ((i + sid as i32 * 10) as i32).to_le_bytes())
+                .flat_map(|i| (i + sid as i32 * 10).to_le_bytes())
                 .collect();
             store
                 .ingest_step_owned(
@@ -847,10 +863,12 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn forest_average_sub_prev_chain_depth8_single_decode_per_block() {
         let dir = temp_dir("forest_sub_prev_d8");
-        let mut cfg = SeriesConfig::default();
-        cfg.segment_steps = 16;
-        cfg.max_chain_depth = 8;
-        cfg.min_delta_savings_pct = 0;
+        let mut cfg = SeriesConfig {
+            segment_steps: 16,
+            max_chain_depth: 8,
+            min_delta_savings_pct: 0,
+            ..Default::default()
+        };
         cfg.view.enabled = false;
         let store = SeriesStore::create(&dir, cfg).unwrap();
 
@@ -931,11 +949,13 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn forest_average_sub_keyframe_star_and_duplicate_unsorted_steps() {
         let dir = temp_dir("forest_kf_star");
-        let mut cfg = SeriesConfig::default();
-        cfg.segment_steps = 16;
-        cfg.max_chain_depth = 8;
-        cfg.min_delta_savings_pct = 0;
-        cfg.exact_cache_budget = CacheBudget::Bytes(0); // forces streaming SUB_KEYFRAME star onto step 0
+        let mut cfg = SeriesConfig {
+            segment_steps: 16,
+            max_chain_depth: 8,
+            min_delta_savings_pct: 0,
+            exact_cache_budget: CacheBudget::Bytes(0), // forces streaming SUB_KEYFRAME star onto step 0
+            ..Default::default()
+        };
         cfg.view.enabled = false;
         let store = SeriesStore::create(&dir, cfg).unwrap();
 
@@ -1002,8 +1022,10 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn forest_average_mixed_wal_segment_and_derived_rne_standalone() {
         let dir = temp_dir("forest_mixed_wal_derived");
-        let mut cfg = SeriesConfig::default();
-        cfg.segment_steps = 2; // steps 0,1 flush to segment 0; step 2 stays in WAL
+        let mut cfg = SeriesConfig {
+            segment_steps: 2, // steps 0,1 flush to segment 0; step 2 stays in WAL
+            ..Default::default()
+        };
         cfg.view.enabled = false;
         let store = SeriesStore::create(&dir, cfg).unwrap();
 
@@ -1049,8 +1071,8 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
         let mut expected = Vec::with_capacity(n_elems * 2);
         for i in 0..n_elems {
             let mut sum = 0.0_f64;
-            for sid in 0..3 {
-                let b = u16::from_le_bytes([step_derived[sid][i * 2], step_derived[sid][i * 2 + 1]]);
+            for derived_buf in step_derived.iter().take(3) {
+                let b = u16::from_le_bytes([derived_buf[i * 2], derived_buf[i * 2 + 1]]);
                 sum += bf16_to_f32(b) as f64;
             }
             let avg = sum / 3.0;
@@ -1063,10 +1085,12 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn read_tensor_trajectory_shared_forest_matches_read_step() {
         let dir = temp_dir("forest_traj");
-        let mut cfg = SeriesConfig::default();
-        cfg.segment_steps = 4;
-        cfg.max_chain_depth = 8;
-        cfg.min_delta_savings_pct = 0;
+        let mut cfg = SeriesConfig {
+            segment_steps: 4,
+            max_chain_depth: 8,
+            min_delta_savings_pct: 0,
+            ..Default::default()
+        };
         cfg.view.enabled = false;
         let store = SeriesStore::create(&dir, cfg).unwrap();
 
@@ -1238,7 +1262,7 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
         // Worst-case input order: all Masters first, then all Deriveds
         let mut metas = Vec::with_capacity(n_tensors * 2);
         let mut payloads = Vec::with_capacity(n_tensors * 2);
-        for t in 0..n_tensors {
+        for (t, mp) in master_payloads.iter().enumerate() {
             metas.push(TensorBatchMeta {
                 name: format!("layer.{t:02}.weight"),
                 tensor_class: TensorClass::Master,
@@ -1246,9 +1270,9 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
                 shape: vec![n_elems as u64],
                 expected_bytes: n_elems * 4,
             });
-            payloads.push(Arc::clone(&master_payloads[t]));
+            payloads.push(Arc::clone(mp));
         }
-        for t in 0..n_tensors {
+        for (t, dp) in derived_payloads.iter().enumerate() {
             metas.push(TensorBatchMeta {
                 name: format!("layer.{t:02}.weight"),
                 tensor_class: TensorClass::Derived,
@@ -1256,7 +1280,7 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
                 shape: vec![n_elems as u64],
                 expected_bytes: n_elems * 2,
             });
-            payloads.push(Arc::clone(&derived_payloads[t]));
+            payloads.push(Arc::clone(dp));
         }
 
         for (label, direct_threshold) in [("wal", u64::MAX), ("direct", 0u64)] {
@@ -1274,11 +1298,11 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
             };
             store.ingest_step_streaming(0, &mut provider, &[]).unwrap();
 
-            for idx in 0..metas.len() {
+            for (idx, meta) in metas.iter().enumerate() {
                 assert_eq!(
                     provider.extract_counts[idx], 1,
                     "mode={label} tensor idx {idx} ({:?} {}) extracted {} times != 1",
-                    metas[idx].tensor_class, metas[idx].name, provider.extract_counts[idx]
+                    meta.tensor_class, meta.name, provider.extract_counts[idx]
                 );
             }
 
@@ -1306,13 +1330,15 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     #[test]
     fn exact_prev_cache_scan_resistant_sequential_scan_100pct_pinned_hit_rate() {
         let dir = temp_dir("scan_resistant");
-        let mut cfg = SeriesConfig::default();
-        cfg.segment_steps = 16;
-        cfg.max_chain_depth = 8;
-        cfg.min_delta_savings_pct = 0;
+        let mut cfg = SeriesConfig {
+            segment_steps: 16,
+            max_chain_depth: 8,
+            min_delta_savings_pct: 0,
+            // Budget = 1024B; 8 Masters * 256B = 2048B = 2 * max_bytes -> pins 4, spills 4
+            exact_cache_budget: CacheBudget::Bytes(1024),
+            ..Default::default()
+        };
         cfg.view.enabled = false;
-        // Budget = 1024B; 8 Masters * 256B = 2048B = 2 * max_bytes -> pins 4, spills 4
-        cfg.exact_cache_budget = CacheBudget::Bytes(1024);
         let store = SeriesStore::create(&dir, cfg).unwrap();
 
         let n_elems = 64usize; // 256B F32
@@ -1359,12 +1385,12 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
                 assert_eq!(b.4, 1);
             }
         }
-        for step in 0u64..5 {
-            let rd = store.read_step(step).unwrap();
-            for t in 0..8usize {
+        for (step, per_step) in step_payloads.iter().enumerate() {
+            let rd = store.read_step(step as u64).unwrap();
+            for (t, expected_bytes) in per_step.iter().enumerate() {
                 let name = format!("w{t}");
                 let got = rd.tensors.iter().find(|x| x.name == name).unwrap();
-                assert_eq!(got.data, step_payloads[step as usize][t]);
+                assert_eq!(got.data, *expected_bytes);
             }
         }
         let _ = fs::remove_dir_all(&dir);
@@ -1403,11 +1429,13 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
         // End-to-end LoRA adapter swap: step 0 fills cache with lora_a_*, step 1 swaps to lora_b_*,
         // stale sweep evicts lora_a_* so lora_b_* gets admitted and hits SUB_PREV at step 2!
         let dir = temp_dir("lora_sweep");
-        let mut cfg = SeriesConfig::default();
-        cfg.segment_steps = 8;
-        cfg.min_delta_savings_pct = 0;
+        let mut cfg = SeriesConfig {
+            segment_steps: 8,
+            min_delta_savings_pct: 0,
+            exact_cache_budget: CacheBudget::Bytes(1024), // fits exactly 4 * 256B
+            ..Default::default()
+        };
         cfg.view.enabled = false;
-        cfg.exact_cache_budget = CacheBudget::Bytes(1024); // fits exactly 4 * 256B
         let store = SeriesStore::create(&dir, cfg).unwrap();
 
         let mk_tensors = |prefix: &str, step: u64| -> Vec<TensorInput> {

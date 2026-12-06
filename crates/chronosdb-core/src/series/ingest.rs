@@ -297,13 +297,14 @@ impl SeriesStore {
             if matches!(m.tensor_class, TensorClass::Master | TensorClass::V) {
                 master_v_bytes = master_v_bytes.saturating_add(m.expected_bytes as u64);
             }
-            if m.tensor_class == TensorClass::Master && is_summary_eligible_dtype(m.dtype) {
-                if view_cfg.tau_for(m.dtype).is_some() {
-                    let n_elems = m.shape.iter().copied().product::<u64>();
-                    view_f32_bytes = view_f32_bytes.saturating_add(n_elems.saturating_mul(4));
-                    if matches!(m.dtype, DType::BF16 | DType::F16) {
-                        has_low_prec_view_master = true;
-                    }
+            if m.tensor_class == TensorClass::Master
+                && is_summary_eligible_dtype(m.dtype)
+                && view_cfg.tau_for(m.dtype).is_some()
+            {
+                let n_elems = m.shape.iter().copied().product::<u64>();
+                view_f32_bytes = view_f32_bytes.saturating_add(n_elems.saturating_mul(4));
+                if matches!(m.dtype, DType::BF16 | DType::F16) {
+                    has_low_prec_view_master = true;
                 }
             }
         }
@@ -871,12 +872,13 @@ impl SeriesStore {
             )));
         }
         let mut map = HashMap::with_capacity(extract_indices.len());
-        for (idx, buf) in extract_indices.into_iter().zip(bufs.into_iter()) {
+        for (idx, buf) in extract_indices.into_iter().zip(bufs) {
             map.insert(idx, buf);
         }
         Ok(map)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_exact_cache_update(
         ws: &mut WriteState,
         step_id: u64,
@@ -968,7 +970,7 @@ impl SeriesStore {
                     .map(|job| Self::encode_tensor_job(&st, step_id, job, true))
                     .collect::<Result<Vec<BatchEncodedOutput>>>()?;
 
-                for (job, item) in jobs.into_iter().zip(encoded.into_iter()) {
+                for (job, item) in jobs.into_iter().zip(encoded) {
                     let t = job.meta;
                     let tid = job.tid;
                     if let Some(ex) = item.exact {
@@ -1214,7 +1216,7 @@ impl SeriesStore {
                     .par_iter()
                     .map(|job| Self::encode_tensor_job(&st, step_id, job, false))
                     .collect::<Result<Vec<BatchEncodedOutput>>>()?;
-                for (job, item) in jobs.into_iter().zip(encoded.into_iter()) {
+                for (job, item) in jobs.into_iter().zip(encoded) {
                     if let Some((ref_step_or_max, units_since_kf, view_bytes, w_hat)) = item.view
                     {
                         writer.write_view(job.tid, ref_step_or_max, &view_bytes)?;
@@ -1257,7 +1259,7 @@ impl SeriesStore {
                     .par_iter()
                     .map(|job| Self::encode_tensor_job(&st, step_id, job, true))
                     .collect::<Result<Vec<BatchEncodedOutput>>>()?;
-                for (job, item) in jobs.into_iter().zip(encoded.into_iter()) {
+                for (job, item) in jobs.into_iter().zip(encoded) {
                     if let Some(ex) = item.exact {
                         let t = job.meta;
                         let tid = job.tid;
@@ -1311,7 +1313,7 @@ impl SeriesStore {
                     .par_iter()
                     .map(|job| Self::encode_tensor_job(&st, step_id, job, true))
                     .collect::<Result<Vec<BatchEncodedOutput>>>()?;
-                for (job, item) in jobs.into_iter().zip(encoded.into_iter()) {
+                for (job, item) in jobs.into_iter().zip(encoded) {
                     if let Some(ex) = item.exact {
                         let t = job.meta;
                         let tid = job.tid;
@@ -1647,9 +1649,11 @@ struct ExactEncodedItem {
     skip_cache: bool,
 }
 
+type EncodedViewOutput = (u64, u32, Vec<u8>, Arc<Vec<f32>>);
+
 struct BatchEncodedOutput {
     exact: Option<ExactEncodedItem>,
-    view: Option<(u64, u32, Vec<u8>, Arc<Vec<f32>>)>,
+    view: Option<EncodedViewOutput>,
 }
 
 pub(super) fn partition_index_batches(

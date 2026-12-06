@@ -82,8 +82,8 @@ fn gen_adversarial_f32(n_elems: usize, seed: u64) -> Vec<u8> {
     let mut rng = SplitMix64(seed);
     let mut out = Vec::with_capacity(n_elems * 4);
     for i in 0..n_elems {
-        let bits = if i < F32_ADVERSARIAL.len() {
-            F32_ADVERSARIAL[i]
+        let bits = if let Some(&adv) = F32_ADVERSARIAL.get(i) {
+            adv
         } else if i % 11 == 0 {
             F32_ADVERSARIAL[(rng.next_u32() as usize) % F32_ADVERSARIAL.len()]
         } else {
@@ -98,8 +98,8 @@ fn gen_adversarial_16(n_elems: usize, seed: u64) -> Vec<u8> {
     let mut rng = SplitMix64(seed);
     let mut out = Vec::with_capacity(n_elems * 2);
     for i in 0..n_elems {
-        let bits = if i < F16_OR_BF16_ADVERSARIAL.len() {
-            F16_OR_BF16_ADVERSARIAL[i]
+        let bits = if let Some(&adv) = F16_OR_BF16_ADVERSARIAL.get(i) {
+            adv
         } else if i % 11 == 0 {
             F16_OR_BF16_ADVERSARIAL[(rng.next_u32() as usize) % F16_OR_BF16_ADVERSARIAL.len()]
         } else {
@@ -186,7 +186,7 @@ fn t1_ieee754_fuzzing_none_and_sub_prev() {
 #[test]
 fn t1_ieee754_fuzzing_derived_rne() {
     let n_elems = 70_000usize;
-    let master = gen_adversarial_f32(n_elems, 0xfeed_face_cafebeef);
+    let master = gen_adversarial_f32(n_elems, 0xfeed_face_cafe_beef);
 
     for &(dtype, rule) in &[
         (DType::BF16, DerivedRule::RneBf16),
@@ -224,9 +224,11 @@ fn ulp_f32(v: f32) -> f64 {
 
 #[test]
 fn t1_view_ieee754_fuzz_and_error_bound() {
-    let mut cfg = ViewConfig::default();
-    cfg.block_elems = 1024;
-    cfg.dtype_mask = chronosdb_core::VIEW_DTYPE_MASK_ALL;
+    let cfg = ViewConfig {
+        block_elems: 1024,
+        dtype_mask: chronosdb_core::VIEW_DTYPE_MASK_ALL,
+        ..Default::default()
+    };
     let n_elems = 2_500usize;
 
     for &dtype in &[DType::F32, DType::BF16, DType::F16] {

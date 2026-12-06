@@ -16,7 +16,6 @@ const COPY_STRIPE_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const HUGEPAGE_ADVISORY_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
 
-#[must_use]
 pub fn parse_tensor_class(value: &str) -> PyResult<TensorClass> {
     match value.trim().to_ascii_lowercase().as_str() {
         "master" => Ok(TensorClass::Master),

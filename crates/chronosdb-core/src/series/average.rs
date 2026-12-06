@@ -453,9 +453,10 @@ impl SeriesStore {
                         TensorForestPlan::Fallback { targets, .. } => {
                             let mut decoded_by_step: HashMap<u64, Vec<u8>> = HashMap::new();
                             for &(sid, tid, tc) in &targets {
-                                if !decoded_by_step.contains_key(&sid) {
-                                    decoded_by_step
-                                        .insert(sid, st.decode_tensor_chain(sid, tid, tc)?);
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    decoded_by_step.entry(sid)
+                                {
+                                    e.insert(st.decode_tensor_chain(sid, tid, tc)?);
                                 }
                             }
                             let elem_size = ts.dtype.byte_size();
