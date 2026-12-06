@@ -10,7 +10,7 @@ mod read;
 #[cfg(test)]
 mod tests;
 
-pub use ingest::{BatchTensorProvider, FileRangeSpec, TensorBatchMeta};
+pub use ingest::{BatchTensorProvider, FileRangeSpec, MultiFileRangeSpec, TensorBatchMeta};
 pub use metrics::StoreMetrics;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -182,11 +182,14 @@ impl Default for SeriesConfig {
     }
 }
 
-/// Shared or owned byte payload backing zero-copy `PyBytes`, staging pools, and `exact_prev_cache`.
+/// Shared or owned byte payload backing zero-copy `PyBytes`, staging pools, pinned D2H buffers, and `exact_prev_cache`.
 #[derive(Clone)]
 pub enum TensorBytes {
     Vec(Arc<Vec<u8>>),
     Shared(Arc<dyn AsRef<[u8]> + Send + Sync>),
+    /// External page-locked (`mlock`) buffer: never retained directly in `exact_prev_cache`,
+    /// and deferred for drop outside `write_state` so `Drop` never contends on locks.
+    PinnedExternal(Arc<dyn AsRef<[u8]> + Send + Sync>),
 }
 
 impl TensorBytes {
@@ -207,10 +210,25 @@ impl TensorBytes {
 
     #[inline]
     #[must_use]
+    pub fn from_pinned_external<T>(owner: T) -> Self
+    where
+        T: AsRef<[u8]> + Send + Sync + 'static,
+    {
+        Self::PinnedExternal(Arc::new(owner))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_pinned_external(&self) -> bool {
+        matches!(self, Self::PinnedExternal(_))
+    }
+
+    #[inline]
+    #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         match self {
             Self::Vec(v) => v.as_slice(),
-            Self::Shared(s) => {
+            Self::Shared(s) | Self::PinnedExternal(s) => {
                 let inner: &(dyn AsRef<[u8]> + Send + Sync) = &**s;
                 inner.as_ref()
             }

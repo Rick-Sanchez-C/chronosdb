@@ -66,6 +66,53 @@ def _fmt_bytes_human(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
+def _torch_dtype_to_chronos(tdtype: Any, name: str) -> str:
+    torch = _require_torch()
+    if tdtype == torch.bfloat16:
+        return "bf16"
+    chronos_dt = _get_torch_dtype_map().get(tdtype)
+    if chronos_dt is None:
+        raise ValueError(f"unsupported torch.dtype {tdtype!r} for tensor {name!r}")
+    return chronos_dt
+
+
+class _FrozenPinnedTensor:
+    """Sealed read-only handle transferring ownership of a `PinnedBufferPool` slot to Rust `TensorBytes`."""
+
+    __slots__ = ("_pool", "_handle", "_raw_u8", "_mv", "_released", "_chronos_pinned_sealed")
+
+    def __init__(
+        self,
+        pool: PinnedBufferPool,
+        handle: tuple[int, int, Any] | None,
+        raw_u8: Any,
+        nbytes: int,
+    ) -> None:
+        self._pool = pool
+        self._handle = handle
+        self._raw_u8 = raw_u8
+        if nbytes == 0:
+            self._mv = memoryview(b"")
+        else:
+            # Slice raw uint8 staging storage to exact byte length and seal read-only.
+            self._mv = memoryview(raw_u8[:nbytes].numpy()).toreadonly()
+        self._released = handle is None
+        self._chronos_pinned_sealed = True
+
+    def release(self) -> None:
+        if not self._released:
+            self._released = True
+            self._mv.release()
+            self._raw_u8 = None
+            handle = self._handle
+            self._handle = None
+            if handle is not None:
+                self._pool.release(handle)
+
+    def __del__(self) -> None:
+        self.release()
+
+
 def _cpu_tensor_to_input(
     name: str,
     cpu_contig_tensor: Any,
@@ -78,11 +125,7 @@ def _cpu_tensor_to_input(
             name, arr, tensor_class=tc, dtype="bf16", shape=tuple(cpu_contig_tensor.shape)
         )
 
-    chronos_dt = _get_torch_dtype_map().get(cpu_contig_tensor.dtype)
-    if chronos_dt is None:
-        raise ValueError(
-            f"unsupported torch.dtype {cpu_contig_tensor.dtype!r} for tensor {name!r}"
-        )
+    chronos_dt = _torch_dtype_to_chronos(cpu_contig_tensor.dtype, name)
     return TensorInput(
         name,
         cpu_contig_tensor.numpy(),
@@ -185,12 +228,16 @@ class PinnedBufferPool:
             if not bucket:
                 del self._freelist[largest_size]
 
-    def acquire(self, shape: tuple[int, ...], dtype: Any) -> tuple[Any, tuple[int, int, Any] | None]:
+    def acquire_raw(
+        self, shape: tuple[int, ...], dtype: Any
+    ) -> tuple[Any, tuple[int, int, Any] | None, Any, int]:
+        """Acquires a buffer view along with its underlying raw uint8 buffer and exact byte size."""
         torch = self._torch
         elem_size = int(torch.empty((), dtype=dtype).element_size())
         nbytes = int(math.prod(shape)) * elem_size
         if nbytes == 0:
-            return torch.empty(shape, dtype=dtype, device="cpu"), None
+            t = torch.empty(shape, dtype=dtype, device="cpu")
+            return t, None, None, 0
 
         warn_bytes: int | None = None
         with self._lock:
@@ -202,15 +249,17 @@ class PinnedBufferPool:
                 self._idle_bytes -= nbytes
                 self._hits += 1
                 gen = self._generation
-                return raw_u8.view(dtype).reshape(shape), (gen, nbytes, raw_u8)
+                return raw_u8.view(dtype).reshape(shape), (gen, nbytes, raw_u8), raw_u8, nbytes
 
             self._misses += 1
             if self._max_bytes is not None:
                 if nbytes > self._max_bytes:
-                    return torch.empty(shape, dtype=dtype, device="cpu"), None
+                    t = torch.empty(shape, dtype=dtype, device="cpu")
+                    return t, None, None, nbytes
                 self._evict_idle_for_budget(nbytes)
                 if self._allocated_bytes + nbytes > self._max_bytes:
-                    return torch.empty(shape, dtype=dtype, device="cpu"), None
+                    t = torch.empty(shape, dtype=dtype, device="cpu")
+                    return t, None, None, nbytes
 
             raw_u8 = torch.empty((nbytes,), dtype=torch.uint8, device="cpu", pin_memory=self._pin_memory)
             self._allocated_bytes += nbytes
@@ -219,8 +268,12 @@ class PinnedBufferPool:
                 warn_bytes = self._allocated_bytes
 
         if warn_bytes is not None:
-            self._check_per_rank_ram(warn_bytes, stacklevel=3)
-        return raw_u8.view(dtype).reshape(shape), (gen, nbytes, raw_u8)
+            self._check_per_rank_ram(warn_bytes, stacklevel=4)
+        return raw_u8.view(dtype).reshape(shape), (gen, nbytes, raw_u8), raw_u8, nbytes
+
+    def acquire(self, shape: tuple[int, ...], dtype: Any) -> tuple[Any, tuple[int, int, Any] | None]:
+        view, handle, _raw_u8, _nbytes = self.acquire_raw(shape, dtype)
+        return view, handle
 
     def release(self, handle: tuple[int, int, Any] | None) -> None:
         if handle is None:
@@ -291,6 +344,7 @@ def _prepare_torch_checkpoint_inputs(
     default_tensor_class: str,
     non_blocking: bool,
     pinned_pool: PinnedBufferPool | None,
+    transfer_pinned_for_async: bool = False,
 ) -> tuple[list[TensorInput], list[tuple[int, int, Any]]]:
     if not non_blocking and pinned_pool is None:
         inputs: list[TensorInput] = []
@@ -303,8 +357,9 @@ def _prepare_torch_checkpoint_inputs(
     inputs = []
     cuda_devices: list[Any] = []
     seen_device_keys: set[str] = set()
-    pending_d2h: list[tuple[int, str, str, Any]] = []
+    pending_d2h: list[tuple[int, str, str, Any, tuple[int, int, Any] | None, Any, int]] = []
     borrowed_slots: list[tuple[int, int, Any]] = []
+    frozen_owners: list[_FrozenPinnedTensor] = []
 
     try:
         for key, tensor in tensors.items():
@@ -312,8 +367,11 @@ def _prepare_torch_checkpoint_inputs(
             tc = normalize_tensor_class(tc_raw)
             if bool(getattr(tensor, "is_cuda", False)):
                 src = tensor.detach().contiguous()
+                slot: tuple[int, int, Any] | None = None
+                raw_u8: Any = None
+                nbytes = 0
                 if pinned_pool is not None:
-                    dst, slot = pinned_pool.acquire(tuple(src.shape), src.dtype)
+                    dst, slot, raw_u8, nbytes = pinned_pool.acquire_raw(tuple(src.shape), src.dtype)
                     if slot is not None:
                         borrowed_slots.append(slot)
                 else:
@@ -326,21 +384,65 @@ def _prepare_torch_checkpoint_inputs(
                     cuda_devices.append(dev)
                 slot_idx = len(inputs)
                 inputs.append(None)  # type: ignore[arg-type]
-                pending_d2h.append((slot_idx, name, tc, dst))
+                pending_d2h.append((slot_idx, name, tc, dst, slot, raw_u8, nbytes))
+            elif transfer_pinned_for_async and pinned_pool is not None:
+                src_cpu = tensor.detach().cpu().contiguous()
+                dst, slot, raw_u8, nbytes = pinned_pool.acquire_raw(tuple(src_cpu.shape), src_cpu.dtype)
+                if slot is not None and raw_u8 is not None:
+                    dst.copy_(src_cpu)
+                    chronos_dt = _torch_dtype_to_chronos(src_cpu.dtype, name)
+                    frozen = _FrozenPinnedTensor(pinned_pool, slot, raw_u8, nbytes)
+                    frozen_owners.append(frozen)
+                    inputs.append(
+                        TensorInput(
+                            name,
+                            frozen,
+                            tensor_class=tc,
+                            dtype=chronos_dt,
+                            shape=tuple(src_cpu.shape),
+                        )
+                    )
+                else:
+                    inputs.append(_cpu_tensor_to_input(name, src_cpu, tc))
             else:
                 inputs.append(from_torch_tensor(name, tensor, tensor_class=tc))
 
         for dev in cuda_devices:
             torch.cuda.synchronize(dev)
 
-        for slot_idx, name, tc, dst in pending_d2h:
-            inputs[slot_idx] = _cpu_tensor_to_input(name, dst, tc)
+        for slot_idx, name, tc, dst, slot, raw_u8, nbytes in pending_d2h:
+            if (
+                transfer_pinned_for_async
+                and pinned_pool is not None
+                and slot is not None
+                and raw_u8 is not None
+            ):
+                chronos_dt = _torch_dtype_to_chronos(dst.dtype, name)
+                frozen = _FrozenPinnedTensor(pinned_pool, slot, raw_u8, nbytes)
+                frozen_owners.append(frozen)
+                if slot in borrowed_slots:
+                    borrowed_slots.remove(slot)
+                inputs[slot_idx] = TensorInput(
+                    name,
+                    frozen,
+                    tensor_class=tc,
+                    dtype=chronos_dt,
+                    shape=tuple(dst.shape),
+                )
+            else:
+                inputs[slot_idx] = _cpu_tensor_to_input(name, dst, tc)
     except BaseException:
+        for f in frozen_owners:
+            f.release()
         if pinned_pool is not None:
             for slot in borrowed_slots:
                 pinned_pool.release(slot)
         raise
 
+    if transfer_pinned_for_async and pinned_pool is not None:
+        # Ownership of pooled slots has moved into `_FrozenPinnedTensor` handles;
+        # return empty `borrowed_slots` so caller only releases on pre-submit failure.
+        return inputs, []
     return inputs, borrowed_slots
 
 
@@ -383,6 +485,7 @@ def ingest_torch_checkpoint_async(
     small_records: Mapping[str, bytes] | None = None,
     non_blocking: bool = False,
     pinned_pool: PinnedBufferPool | None = None,
+    zero_copy_pinned: bool = False,
 ) -> None:
     """Two-phase async snapshot ingest of PyTorch tensors (`PB-v2-07`), safe to overwrite inputs after return.
 
@@ -390,20 +493,27 @@ def ingest_torch_checkpoint_async(
     (recommended with :class:`PinnedBufferPool`) and synchronized per input CUDA device via
     ``torch.cuda.synchronize(dev)`` before calling ``store.ingest_step_async``.
 
-    Future optimization note: passing pinned buffer ownership directly to ``ingest_step_async``
-    (zero-copy like ``bytes``) will eliminate the remaining CPU->CPU copy so GPU stall equals
-    physical PCIe DMA time only.
+    When ``zero_copy_pinned=True`` (with ``pinned_pool``), sealed pinned host buffer ownership
+    is transferred zero-copy directly into Rust ``TensorBytes::PinnedExternal`` and recycled back
+    to ``pinned_pool`` automatically when the background Rust encoder completes each batch.
     """
+    use_zero_copy = bool(zero_copy_pinned and pinned_pool is not None)
     inputs, borrowed_slots = _prepare_torch_checkpoint_inputs(
         tensors,
         default_tensor_class=default_tensor_class,
         non_blocking=non_blocking,
         pinned_pool=pinned_pool,
+        transfer_pinned_for_async=use_zero_copy,
     )
     try:
         store.ingest_step_async(step_id, inputs, small_records=small_records)
+    except BaseException:
+        for item in inputs:
+            if isinstance(item.data, _FrozenPinnedTensor):
+                item.data.release()
+        raise
     finally:
-        if pinned_pool is not None:
+        if not use_zero_copy and pinned_pool is not None:
             for slot in borrowed_slots:
                 pinned_pool.release(slot)
 
@@ -418,7 +528,9 @@ def read_torch_checkpoint(
     step: StepData = store.read_step(step_id)
     if tensor_class is not None:
         tc = normalize_tensor_class(tensor_class)
-        out = {t.name: to_torch_tensor(t) for t in step.tensors if t.tensor_class == tc}
+        out: dict[str | tuple[str, str], Any] = {
+            t.name: to_torch_tensor(t) for t in step.tensors if t.tensor_class == tc
+        }
         return out, dict(step.small_records)
 
     counts: dict[str, int] = {}

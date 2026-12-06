@@ -208,6 +208,18 @@ impl SeriesStore {
         self.ingest_step_streaming(step_id, &mut provider, small_records)
     }
 
+    /// Streams one checkpoint step directly from multiple files' byte ranges in bounded `<= 96 MiB` `pread` batches.
+    pub fn ingest_step_from_multi_file_ranges(
+        &self,
+        step_id: u64,
+        paths: &[std::path::PathBuf],
+        specs: Vec<MultiFileRangeSpec>,
+        small_records: &[SmallRecord],
+    ) -> Result<usize> {
+        let mut provider = MultiFileRangeBatchProvider::open(paths, specs)?;
+        self.ingest_step_streaming(step_id, &mut provider, small_records)
+    }
+
     pub(super) fn ingest_step_shared_no_wait(
         &self,
         step_id: u64,
@@ -231,6 +243,9 @@ impl SeriesStore {
         small_records: &[SmallRecord],
     ) -> Result<usize> {
         let ingest_start = Instant::now();
+        // Declared BEFORE `ws` so Rust's reverse-declaration drop order guarantees any external
+        // pinned Python owners are dropped strictly AFTER `write_state` is unlocked.
+        let mut deferred_drops: Vec<TensorBytes> = Vec::new();
         let mut ws = self.write_state.lock().map_err(|_| {
             ChronosError::InvalidState("write_state mutex poisoned".to_string())
         })?;
@@ -383,6 +398,7 @@ impl SeriesStore {
                 small_records,
                 working_manifest,
                 &master_by_name,
+                &mut deferred_drops,
             )
         } else {
             self.ingest_step_to_wal(
@@ -393,6 +409,7 @@ impl SeriesStore {
                 &tensor_ids,
                 small_records,
                 &master_by_name,
+                &mut deferred_drops,
             )
         };
         let out = match res {
@@ -419,6 +436,8 @@ impl SeriesStore {
             ws.exact_prev_cache.used_bytes() as u64,
             ws.view_prev_cache.used_bytes() as u64,
         );
+        drop(ws);
+        drop(deferred_drops);
         out
     }
 
@@ -974,7 +993,9 @@ impl SeriesStore {
         pred_mode: PredMode,
         chain_depth: u8,
         skip_cache: bool,
+        deferred_drops: &mut Vec<TensorBytes>,
     ) {
+        let mut pinned_to_defer: Option<TensorBytes> = None;
         if !skip_cache {
             if pred_mode == PredMode::None {
                 ws.last_keyframe.insert(tid, (step_id, 0));
@@ -986,6 +1007,15 @@ impl SeriesStore {
             if should_cache {
                 let prio = class_cache_priority(m.tensor_class);
                 let byte_len = raw_arc.len();
+                let cache_bytes = if raw_arc.is_pinned_external() {
+                    // Copy pinned external buffer to pageable Vec on background Rust thread so
+                    // `mlock` host slots return promptly to `PinnedBufferPool`.
+                    let copied = TensorBytes::from_vec(raw_arc.as_slice().to_vec());
+                    pinned_to_defer = Some(raw_arc);
+                    copied
+                } else {
+                    raw_arc
+                };
                 let (_, evicted) = ws.exact_prev_cache.insert_with_priority(
                     tid,
                     prio,
@@ -993,14 +1023,38 @@ impl SeriesStore {
                     ExactCacheItem {
                         step_id,
                         chain_depth,
-                        raw_bytes: raw_arc,
+                        raw_bytes: cache_bytes,
                     },
                 );
                 metrics.add_exact_cache_evictions(evicted);
+            } else if raw_arc.is_pinned_external() {
+                pinned_to_defer = Some(raw_arc);
             }
+        } else if raw_arc.is_pinned_external() {
+            pinned_to_defer = Some(raw_arc);
+        }
+        if let Some(p) = pinned_to_defer {
+            deferred_drops.push(p);
         }
         ws.last_saved
             .insert((m.name.clone(), m.tensor_class), (step_id, tid));
+    }
+
+    #[inline]
+    fn defer_pinned_bytes(bytes: TensorBytes, deferred_drops: &mut Vec<TensorBytes>) {
+        if bytes.is_pinned_external() {
+            deferred_drops.push(bytes);
+        }
+    }
+
+    #[inline]
+    fn defer_pinned_map(
+        extracted: HashMap<usize, TensorBytes>,
+        deferred_drops: &mut Vec<TensorBytes>,
+    ) {
+        for (_, b) in extracted {
+            Self::defer_pinned_bytes(b, deferred_drops);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1014,6 +1068,7 @@ impl SeriesStore {
         small_records: &[SmallRecord],
         master_by_name: &HashMap<&str, (usize, u32)>,
         orig_wal_len: u64,
+        deferred_drops: &mut Vec<TensorBytes>,
     ) -> Result<(u64, usize, IngestBlockCounts, WalCommittedStep)> {
         let exact_zstd_level = i32::from(ws.config.exact_zstd_level);
 
@@ -1097,7 +1152,11 @@ impl SeriesStore {
                             ex.pred_mode,
                             ex.chain_depth,
                             ex.skip_cache,
+                            deferred_drops,
                         );
+                        if let Some((master_b, _)) = job.derived_pair {
+                            Self::defer_pinned_bytes(master_b, deferred_drops);
+                        }
 
                         if let Some(acc) = ex.summary_acc {
                             master_order.push(t.name.as_str());
@@ -1108,6 +1167,11 @@ impl SeriesStore {
                         }
                         if let Some(vs) = ex.v_stats {
                             v_stats_by_name.insert(t.name.as_str(), vs);
+                        }
+                    } else {
+                        Self::defer_pinned_bytes(job.data, deferred_drops);
+                        if let Some((master_b, _)) = job.derived_pair {
+                            Self::defer_pinned_bytes(master_b, deferred_drops);
                         }
                     }
 
@@ -1144,6 +1208,7 @@ impl SeriesStore {
                         );
                     }
                 }
+                Self::defer_pinned_map(extracted, deferred_drops);
             }
         }
 
@@ -1232,6 +1297,7 @@ impl SeriesStore {
         tensor_ids: &[u32],
         small_records: &[SmallRecord],
         master_by_name: &HashMap<&str, (usize, u32)>,
+        deferred_drops: &mut Vec<TensorBytes>,
     ) -> Result<(usize, IngestBlockCounts)> {
         let orig_wal_len = ws.wal_len;
         let write_res = self.write_step_records_to_wal(
@@ -1243,6 +1309,7 @@ impl SeriesStore {
             small_records,
             master_by_name,
             orig_wal_len,
+            deferred_drops,
         );
         let (cursor, total_written, block_counts, wal_step) = match write_res {
             Ok(res) => res,
@@ -1292,6 +1359,7 @@ impl SeriesStore {
         small_records: &[SmallRecord],
         mut next_manifest: SeriesManifest,
         master_by_name: &HashMap<&str, (usize, u32)>,
+        deferred_drops: &mut Vec<TensorBytes>,
     ) -> Result<(usize, IngestBlockCounts)> {
         let has_wal_steps = {
             let st = self.state.read().map_err(|_| {
@@ -1371,7 +1439,12 @@ impl SeriesStore {
                             },
                         );
                     }
+                    Self::defer_pinned_bytes(job.data, deferred_drops);
+                    if let Some((master_b, _)) = job.derived_pair {
+                        Self::defer_pinned_bytes(master_b, deferred_drops);
+                    }
                 }
+                Self::defer_pinned_map(extracted, deferred_drops);
             }
 
             // Section 2: WEIGHTS (Master, Derived, Buffer) in bounded parallel batches
@@ -1423,12 +1496,22 @@ impl SeriesStore {
                             ex.pred_mode,
                             ex.chain_depth,
                             ex.skip_cache,
+                            deferred_drops,
                         );
+                        if let Some((master_b, _)) = job.derived_pair {
+                            Self::defer_pinned_bytes(master_b, deferred_drops);
+                        }
                         if let Some(acc) = ex.summary_acc {
                             summary_accs.insert(t.name.as_str(), (tid, acc));
                         }
+                    } else {
+                        Self::defer_pinned_bytes(job.data, deferred_drops);
+                        if let Some((master_b, _)) = job.derived_pair {
+                            Self::defer_pinned_bytes(master_b, deferred_drops);
+                        }
                     }
                 }
+                Self::defer_pinned_map(extracted, deferred_drops);
             }
 
             // Section 3: OPTIMIZER (M, V) in bounded parallel batches
@@ -1480,7 +1563,11 @@ impl SeriesStore {
                             ex.pred_mode,
                             ex.chain_depth,
                             ex.skip_cache,
+                            deferred_drops,
                         );
+                        if let Some((master_b, _)) = job.derived_pair {
+                            Self::defer_pinned_bytes(master_b, deferred_drops);
+                        }
                         if let Some((_, acc)) = summary_accs.get_mut(t.name.as_str()) {
                             if let Some(ref ms) = ex.m_stats {
                                 acc.apply_m_stats(ms);
@@ -1489,8 +1576,14 @@ impl SeriesStore {
                                 acc.apply_v_stats(vs);
                             }
                         }
+                    } else {
+                        Self::defer_pinned_bytes(job.data, deferred_drops);
+                        if let Some((master_b, _)) = job.derived_pair {
+                            Self::defer_pinned_bytes(master_b, deferred_drops);
+                        }
                     }
                 }
+                Self::defer_pinned_map(extracted, deferred_drops);
             }
         }
 
@@ -1693,6 +1786,115 @@ impl BatchTensorProvider for FileRangeBatchProvider {
                 let spec = &self.specs[idx];
                 let raw = crate::segment::read_exact_at(
                     &self.file,
+                    spec.file_offset,
+                    spec.meta.expected_bytes,
+                )?;
+                Ok(TensorBytes::from_vec(raw))
+            })
+            .collect()
+    }
+}
+
+/// File byte-range descriptor targeting one file in a multi-file sharded checkpoint.
+#[derive(Debug, Clone)]
+pub struct MultiFileRangeSpec {
+    pub meta: TensorBatchMeta,
+    pub file_idx: usize,
+    pub file_offset: u64,
+}
+
+/// Native Rust `pread`-backed provider streaming bounded `<= 96 MiB` batches across multiple files.
+pub(super) struct MultiFileRangeBatchProvider {
+    files: Vec<File>,
+    specs: Vec<MultiFileRangeSpec>,
+}
+
+impl MultiFileRangeBatchProvider {
+    pub(super) fn open(paths: &[std::path::PathBuf], specs: Vec<MultiFileRangeSpec>) -> Result<Self> {
+        let mut files = Vec::with_capacity(paths.len());
+        let mut file_lens = Vec::with_capacity(paths.len());
+        for p in paths {
+            let f = File::open(p)?;
+            let len = f.metadata()?.len();
+            files.push(f);
+            file_lens.push(len);
+        }
+        for spec in &specs {
+            if spec.file_idx >= files.len() {
+                return Err(ChronosError::InvalidState(format!(
+                    "tensor '{}' file_idx {} out of range ({} files)",
+                    spec.meta.name,
+                    spec.file_idx,
+                    files.len()
+                )));
+            }
+            let tmp_schema = TensorSchema {
+                tensor_id: 0,
+                tensor_class: spec.meta.tensor_class,
+                dtype: spec.meta.dtype,
+                shape: spec.meta.shape.clone(),
+                name: spec.meta.name.clone(),
+            };
+            let expected_bytes = tmp_schema.byte_len()?;
+            if spec.meta.expected_bytes != expected_bytes {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "tensor '{}' ({:?}) expected_bytes {} != schema len {expected_bytes}",
+                    spec.meta.name, spec.meta.tensor_class, spec.meta.expected_bytes
+                )));
+            }
+            let end = spec
+                .file_offset
+                .checked_add(expected_bytes as u64)
+                .ok_or_else(|| {
+                    ChronosError::CorruptBlock(format!(
+                        "file range overflow for tensor '{}'",
+                        spec.meta.name
+                    ))
+                })?;
+            let file_len = file_lens[spec.file_idx];
+            if end > file_len {
+                return Err(ChronosError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "tensor '{}' byte range [{}, {}) exceeds file[{}] length {}",
+                        spec.meta.name, spec.file_offset, end, spec.file_idx, file_len
+                    ),
+                )));
+            }
+        }
+        Ok(Self { files, specs })
+    }
+}
+
+impl BatchTensorProvider for MultiFileRangeBatchProvider {
+    fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    fn meta(&self, idx: usize) -> &TensorBatchMeta {
+        &self.specs[idx].meta
+    }
+
+    fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<TensorBytes>> {
+        if indices.len() <= 1 {
+            let mut out = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                let spec = &self.specs[idx];
+                let raw = crate::segment::read_exact_at(
+                    &self.files[spec.file_idx],
+                    spec.file_offset,
+                    spec.meta.expected_bytes,
+                )?;
+                out.push(TensorBytes::from_vec(raw));
+            }
+            return Ok(out);
+        }
+        indices
+            .par_iter()
+            .map(|&idx| {
+                let spec = &self.specs[idx];
+                let raw = crate::segment::read_exact_at(
+                    &self.files[spec.file_idx],
                     spec.file_offset,
                     spec.meta.expected_bytes,
                 )?;

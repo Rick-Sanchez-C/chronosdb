@@ -476,6 +476,62 @@ impl AsRef<[u8]> for PyBytesOwner {
     }
 }
 
+/// Zero-copy owner retaining a sealed Python pinned host buffer (`_FrozenPinnedTensor`) across threads.
+pub struct PyPinnedOwner {
+    _owner: Py<PyAny>,
+    ptr: usize,
+    len: usize,
+}
+
+// SAFETY: `Py<PyAny>` is `Send + Sync` in PyO3 and `_FrozenPinnedTensor` seals the underlying
+// pinned buffer read-only before passing ownership; `Drop` releases the slot only after encoding completes.
+unsafe impl Send for PyPinnedOwner {}
+// SAFETY: Shared access only reads immutable sealed buffer bytes while `_owner` keeps the pinned allocation alive.
+unsafe impl Sync for PyPinnedOwner {}
+
+impl PyPinnedOwner {
+    pub fn try_from_sealed(obj: &Bound<'_, PyAny>, expected_bytes: usize) -> PyResult<Option<Self>> {
+        let Ok(flag) = obj.getattr(pyo3::intern!(obj.py(), "_chronos_pinned_sealed")) else {
+            return Ok(None);
+        };
+        if !flag.is_truthy()? {
+            return Ok(None);
+        }
+        let mv = obj.getattr(pyo3::intern!(obj.py(), "_mv"))?;
+        let pinned = acquire_pinned_read_buffer(&mv)?;
+        if pinned.len() != expected_bytes {
+            return Err(PyValueError::new_err(format!(
+                "sealed pinned buffer expected {expected_bytes} bytes, got {}",
+                pinned.len()
+            )));
+        }
+        let ptr = if pinned.is_empty() {
+            NonNull::<u8>::dangling().as_ptr() as usize
+        } else {
+            pinned.as_ptr() as usize
+        };
+        let len = pinned.len();
+        drop(pinned);
+        Ok(Some(Self {
+            _owner: obj.clone().unbind(),
+            ptr,
+            len,
+        }))
+    }
+}
+
+impl AsRef<[u8]> for PyPinnedOwner {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: `_owner` retains the sealed pinned tensor backing `[self.ptr, self.ptr + self.len)`.
+            unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SendConstPtr(*const u8);
 

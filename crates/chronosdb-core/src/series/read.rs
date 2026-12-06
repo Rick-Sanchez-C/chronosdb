@@ -7,7 +7,7 @@ use rayon::prelude::*;
 
 use crate::block::{decode_block, decode_block_in_place};
 use crate::error::{ChronosError, Result};
-use crate::manifest::SeriesManifest;
+use crate::manifest::{SeriesManifest, TensorSchema};
 use crate::segment::{
     is_weights_section_class, SegBlockEntry, SegSmallEntry, SegSummaryEntry, SegViewEntry,
     SegmentReader, SEC_OPTIMIZER, SEC_SMALL, SEC_SUMMARY, SEC_VIEW, SEC_WEIGHTS,
@@ -739,6 +739,235 @@ impl SeriesState {
         }
     }
 
+    pub(super) fn decode_tensor_nd_slice_state(
+        &self,
+        step_id: u64,
+        tensor_name: &str,
+        tensor_class: TensorClass,
+        offsets: &[u64],
+        lengths: &[u64],
+    ) -> Result<(DType, Vec<u64>, Vec<u8>)> {
+        let (blocks, _loc) = self.step_blocks(step_id)?;
+        let mut target_entry: Option<SegBlockEntry> = None;
+        let mut master_entry: Option<SegBlockEntry> = None;
+        for b in blocks {
+            if self
+                .manifest
+                .tensor_by_id(b.tensor_id)
+                .is_some_and(|s| s.name == tensor_name)
+            {
+                if b.tensor_class == tensor_class && target_entry.is_none() {
+                    target_entry = Some(b.clone());
+                }
+                if b.tensor_class == TensorClass::Master && master_entry.is_none() {
+                    master_entry = Some(b);
+                }
+            }
+        }
+        let target_entry = target_entry.ok_or_else(|| {
+            ChronosError::InvalidState(format!(
+                "tensor ({tensor_name:?}, {tensor_class:?}) not found at step {step_id}"
+            ))
+        })?;
+        let schema = self
+            .manifest
+            .tensor_by_id(target_entry.tensor_id)
+            .ok_or_else(|| {
+                ChronosError::CorruptBlock(format!("unknown tensor_id {}", target_entry.tensor_id))
+            })?;
+        let ndim = schema.shape.len();
+        if offsets.len() != ndim || lengths.len() != ndim {
+            return Err(ChronosError::InvalidState(format!(
+                "N-D slice rank mismatch for tensor '{tensor_name}': shape={:?}, offsets={offsets:?}, lengths={lengths:?}",
+                schema.shape
+            )));
+        }
+        let mut out_elems_u64: u64 = 1;
+        for d in 0..ndim {
+            let end = offsets[d].checked_add(lengths[d]).ok_or_else(|| {
+                ChronosError::InvalidState(format!(
+                    "N-D slice overflow on dim {d} for tensor '{tensor_name}'"
+                ))
+            })?;
+            if end > schema.shape[d] {
+                return Err(ChronosError::InvalidState(format!(
+                    "N-D slice [{}, {}) out of bounds for tensor '{tensor_name}' dim {d} (size {})",
+                    offsets[d], end, schema.shape[d]
+                )));
+            }
+            out_elems_u64 = out_elems_u64.checked_mul(lengths[d]).ok_or_else(|| {
+                ChronosError::CorruptBlock("N-D slice element count overflow".to_string())
+            })?;
+        }
+        if out_elems_u64 == 0 {
+            return Ok((schema.dtype, lengths.to_vec(), Vec::new()));
+        }
+        let elem_size = schema.dtype.byte_size();
+        let out_elems = usize::try_from(out_elems_u64).map_err(|_| {
+            ChronosError::CorruptBlock("N-D slice element count overflows usize".to_string())
+        })?;
+        let out_bytes = out_elems
+            .checked_mul(elem_size)
+            .ok_or_else(|| ChronosError::CorruptBlock("N-D slice byte len overflows usize".to_string()))?;
+
+        // Fast-path: full tensor slice
+        if offsets.iter().all(|&o| o == 0) && lengths == schema.shape.as_slice() {
+            let full = self.decode_tensor_chain(step_id, target_entry.tensor_id, tensor_class)?;
+            return Ok((schema.dtype, lengths.to_vec(), full));
+        }
+
+        let intervals = compute_nd_flat_intervals(&schema.shape, offsets, lengths)?;
+
+        let mut single_hint: HashMap<u64, HashMap<(&str, TensorClass), SegBlockEntry>> =
+            HashMap::with_capacity(1);
+        let mut step_map: HashMap<(&str, TensorClass), SegBlockEntry> = HashMap::with_capacity(2);
+        step_map.insert((schema.name.as_str(), tensor_class), target_entry.clone());
+        if let Some(m_entry) = master_entry {
+            step_map.insert((schema.name.as_str(), TensorClass::Master), m_entry);
+        }
+        single_hint.insert(step_id, step_map);
+
+        let plan = self.build_tensor_forest_plan(
+            tensor_name,
+            tensor_class,
+            &[step_id],
+            Some(&single_hint),
+        )?;
+        match plan {
+            TensorForestPlan::Empty { dtype, .. } => Ok((dtype, lengths.to_vec(), Vec::new())),
+            TensorForestPlan::Fallback { dtype, .. } => {
+                let full = self.decode_tensor_chain(step_id, target_entry.tensor_id, tensor_class)?;
+                let mut out = Vec::with_capacity(out_bytes);
+                for (iv_start, iv_end) in intervals {
+                    let b0 = usize::try_from(iv_start)
+                        .ok()
+                        .and_then(|e| e.checked_mul(elem_size))
+                        .ok_or_else(|| ChronosError::CorruptBlock("N-D slice offset overflow".to_string()))?;
+                    let b1 = usize::try_from(iv_end)
+                        .ok()
+                        .and_then(|e| e.checked_mul(elem_size))
+                        .ok_or_else(|| ChronosError::CorruptBlock("N-D slice end overflow".to_string()))?;
+                    let slice = full.get(b0..b1).ok_or_else(|| {
+                        ChronosError::CorruptBlock("N-D slice out of bounds".to_string())
+                    })?;
+                    out.extend_from_slice(slice);
+                }
+                Ok((dtype, lengths.to_vec(), out))
+            }
+            chunked @ TensorForestPlan::Chunked { .. } => {
+                let TensorForestPlan::Chunked {
+                    dtype,
+                    ref chunk_elem_counts,
+                    ref chunk_elem_starts,
+                    ref nodes,
+                    ..
+                } = chunked
+                else {
+                    unreachable!();
+                };
+                // Precompute destination byte offset for each flat interval.
+                let mut iv_out_offsets: Vec<usize> = Vec::with_capacity(intervals.len());
+                let mut cur_out_byte = 0usize;
+                for &(s, e) in &intervals {
+                    iv_out_offsets.push(cur_out_byte);
+                    let cnt = usize::try_from(e - s).map_err(|_| {
+                        ChronosError::CorruptBlock("N-D interval overflows usize".to_string())
+                    })?;
+                    cur_out_byte = cur_out_byte
+                        .checked_add(cnt * elem_size)
+                        .ok_or_else(|| ChronosError::CorruptBlock("N-D output overflow".to_string()))?;
+                }
+
+                // Walk chunks and intervals simultaneously in O(n_chunks + n_intervals)
+                // to determine which chunks intersect at least one interval and which intervals overlap each.
+                let mut selected_chunks: Vec<(usize, u64, u64, usize, usize)> = Vec::new();
+                let mut iv_cursor = 0usize;
+                for (c_idx, (&cnt, &c_start)) in chunk_elem_counts
+                    .iter()
+                    .zip(chunk_elem_starts.iter())
+                    .enumerate()
+                {
+                    let c_end = c_start + u64::from(cnt);
+                    while iv_cursor < intervals.len() && intervals[iv_cursor].1 <= c_start {
+                        iv_cursor += 1;
+                    }
+                    if iv_cursor >= intervals.len() {
+                        break;
+                    }
+                    let first_iv = iv_cursor;
+                    let mut end_iv = first_iv;
+                    while end_iv < intervals.len() && intervals[end_iv].0 < c_end {
+                        end_iv += 1;
+                    }
+                    if end_iv > first_iv {
+                        selected_chunks.push((c_idx, c_start, c_end, first_iv, end_iv));
+                        // Advance iv_cursor only past intervals completely contained before c_end
+                        while iv_cursor < end_iv && intervals[iv_cursor].1 <= c_end {
+                            iv_cursor += 1;
+                        }
+                    }
+                }
+
+                let decode_chunk = |&(c_idx, c_start, c_end, first_iv, end_iv): &(
+                    usize,
+                    u64,
+                    u64,
+                    usize,
+                    usize,
+                )|
+                 -> Result<Vec<(usize, Vec<u8>)>> {
+                    let mut out_parts: Vec<(usize, Vec<u8>)> = Vec::with_capacity(end_iv - first_iv);
+                    chunked.decode_chunk_forest(c_idx, None, |tb, raw_buf| {
+                        for iv_idx in first_iv..end_iv {
+                            let (iv_s, iv_e) = intervals[iv_idx];
+                            let s0 = iv_s.max(c_start);
+                            let s1 = iv_e.min(c_end);
+                            if s0 >= s1 {
+                                continue;
+                            }
+                            let dst_byte_off =
+                                iv_out_offsets[iv_idx] + usize::try_from(s0 - iv_s).unwrap() * elem_size;
+                            let part = match tb {
+                                TargetBinding::Direct { .. } => {
+                                    let local_start = usize::try_from(s0 - c_start).unwrap() * elem_size;
+                                    let local_end = usize::try_from(s1 - c_start).unwrap() * elem_size;
+                                    raw_buf[local_start..local_end].to_vec()
+                                }
+                                TargetBinding::DerivedRne { parsed, .. } => {
+                                    materialize_derived_slice_bytes(raw_buf, c_start, s0, s1, parsed)
+                                }
+                            };
+                            out_parts.push((dst_byte_off, part));
+                        }
+                        Ok(())
+                    })?;
+                    Ok(out_parts)
+                };
+
+                let all_parts: Vec<Vec<(usize, Vec<u8>)>> = if selected_chunks.len() > 1 {
+                    selected_chunks
+                        .par_iter()
+                        .map(decode_chunk)
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    selected_chunks
+                        .iter()
+                        .map(decode_chunk)
+                        .collect::<Result<Vec<_>>>()?
+                };
+
+                let mut out = vec![0u8; out_bytes];
+                for chunk_parts in all_parts {
+                    for (dst_off, part) in chunk_parts {
+                        out[dst_off..dst_off + part.len()].copy_from_slice(&part);
+                    }
+                }
+                self.metrics.add_blocks_decoded(nodes.len() as u64);
+                Ok((dtype, lengths.to_vec(), out))
+            }
+        }
+    }
+
     pub(super) fn decode_blocks_sharing_masters(
         &self,
         step_id: u64,
@@ -814,21 +1043,19 @@ impl SeriesState {
                 let (_entry, raw_block, hdr, exp_bytes) =
                     self.read_and_validate_block(step_id, b.tensor_id, b.tensor_class)?;
                 let data = if hdr.derived_rule != DerivedRule::None {
-                    let master_bytes = master_refs.get(schema.name.as_str()).ok_or_else(|| {
-                        ChronosError::CorruptBlock(format!(
-                            "DERIVED_RNE block '{}' at step {step_id} missing matching Master",
-                            schema.name
-                        ))
-                    })?;
-                    let (_, dec) = decode_block(&raw_block, Some(master_bytes), None)?;
-                    self.metrics.add_blocks_decoded(1);
-                    if dec.len() != exp_bytes {
-                        return Err(ChronosError::CorruptBlock(format!(
-                            "decoded derived block len {} != expected {exp_bytes}",
-                            dec.len()
-                        )));
+                    if let Some(master_bytes) = master_refs.get(schema.name.as_str()) {
+                        let (_, dec) = decode_block(&raw_block, Some(master_bytes), None)?;
+                        self.metrics.add_blocks_decoded(1);
+                        if dec.len() != exp_bytes {
+                            return Err(ChronosError::CorruptBlock(format!(
+                                "decoded derived block len {} != expected {exp_bytes}",
+                                dec.len()
+                            )));
+                        }
+                        dec
+                    } else {
+                        self.decode_tensor_chain(step_id, b.tensor_id, b.tensor_class)?
                     }
-                    dec
                 } else {
                     self.decode_tensor_chain(step_id, b.tensor_id, b.tensor_class)?
                 };
@@ -1176,6 +1403,130 @@ impl SeriesStore {
         Ok(res)
     }
 
+    /// Reads ONLY `SmallRecord` (`CKSM`) entries for `step_id` without decoding tensor blocks.
+    pub fn read_small_records(&self, step_id: u64) -> Result<Vec<SmallRecord>> {
+        self.wait_async()?;
+        let st = self.state.read().map_err(|_| {
+            ChronosError::InvalidState("state lock poisoned".to_string())
+        })?;
+        let (small_entries, small_loc) = st.step_smalls(step_id)?;
+        let mut small_records = Vec::with_capacity(small_entries.len());
+        for se in small_entries {
+            let raw_small = st.read_entry_bytes(small_loc, se.file_offset, se.total_len)?;
+            let (rec, _) = SmallRecord::decode(&raw_small)?;
+            if rec.step_id != step_id || rec.name != se.name {
+                return Err(ChronosError::CorruptBlock(
+                    "SmallRecord metadata mismatch vs index".to_string(),
+                ));
+            }
+            small_records.push(rec);
+        }
+        Ok(small_records)
+    }
+
+    /// Lists schema metadata for all tensors stored at `step_id` without decoding any payloads.
+    pub fn list_step_tensors(&self, step_id: u64) -> Result<Vec<TensorSchema>> {
+        self.wait_async()?;
+        let st = self.state.read().map_err(|_| {
+            ChronosError::InvalidState("state lock poisoned".to_string())
+        })?;
+        let (blocks, _) = st.step_blocks(step_id)?;
+        let mut out = Vec::with_capacity(blocks.len());
+        for b in blocks {
+            let schema = st.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
+                ChronosError::CorruptBlock(format!("unknown tensor_id {}", b.tensor_id))
+            })?;
+            out.push(schema.clone());
+        }
+        Ok(out)
+    }
+
+    /// Selectively decodes a specific list of `(tensor_name, tensor_class)` entries at `step_id`
+    /// while sharing decoded `Master` blocks across any requested `Derived` entries.
+    pub fn read_tensors(
+        &self,
+        step_id: u64,
+        keys: &[(String, TensorClass)],
+    ) -> Result<Vec<TensorInput>> {
+        self.wait_async()?;
+        if keys.is_empty() {
+            let st = self.state.read().map_err(|_| {
+                ChronosError::InvalidState("state lock poisoned".to_string())
+            })?;
+            if !st.step_to_loc.contains_key(&step_id) {
+                return Err(ChronosError::InvalidState(format!(
+                    "step {step_id} not found in series"
+                )));
+            }
+            return Ok(Vec::new());
+        }
+        let st = self.state.read().map_err(|_| {
+            ChronosError::InvalidState("state lock poisoned".to_string())
+        })?;
+        let (blocks, _) = st.step_blocks(step_id)?;
+        let mut by_key: HashMap<(&str, TensorClass), &SegBlockEntry> =
+            HashMap::with_capacity(blocks.len());
+        for b in &blocks {
+            let schema = st.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
+                ChronosError::CorruptBlock(format!("unknown tensor_id {}", b.tensor_id))
+            })?;
+            by_key.insert((schema.name.as_str(), b.tensor_class), b);
+        }
+
+        let mut unique_blocks: Vec<SegBlockEntry> = Vec::with_capacity(keys.len());
+        let mut unique_pos: HashMap<(&str, TensorClass), usize> = HashMap::with_capacity(keys.len());
+        let mut order_indices: Vec<usize> = Vec::with_capacity(keys.len());
+
+        for (name, tc) in keys {
+            let key = (name.as_str(), *tc);
+            if let Some(&pos) = unique_pos.get(&key) {
+                order_indices.push(pos);
+            } else {
+                let entry = by_key.get(&key).ok_or_else(|| {
+                    ChronosError::InvalidState(format!(
+                        "tensor ({name:?}, {tc:?}) not found at step {step_id}"
+                    ))
+                })?;
+                let pos = unique_blocks.len();
+                unique_blocks.push((*entry).clone());
+                unique_pos.insert(key, pos);
+                order_indices.push(pos);
+            }
+        }
+
+        let decoded = st.decode_blocks_sharing_masters(step_id, &unique_blocks)?;
+        let mut out = Vec::with_capacity(keys.len());
+        for pos in order_indices {
+            out.push(decoded[pos].clone());
+        }
+        Ok(out)
+    }
+
+    /// Reads an arbitrary N-D row-major sub-box `[offsets[d] .. offsets[d] + lengths[d])` for
+    /// `(step_id, tensor_name, tensor_class)` in a single chunk-selective forest pass.
+    pub fn read_tensor_nd_slice(
+        &self,
+        step_id: u64,
+        tensor_name: &str,
+        tensor_class: TensorClass,
+        offsets: &[u64],
+        lengths: &[u64],
+    ) -> Result<(DType, Vec<u64>, Vec<u8>)> {
+        self.wait_async()?;
+        let st = self.state.read().map_err(|_| {
+            ChronosError::InvalidState("state lock poisoned".to_string())
+        })?;
+        let res = st.decode_tensor_nd_slice_state(
+            step_id,
+            tensor_name,
+            tensor_class,
+            offsets,
+            lengths,
+        )?;
+        self.metrics.inc_slices_read();
+        Ok(res)
+    }
+
     /// Reads exact bit-identical trajectory of a single `(tensor_name, tensor_class)` across `step_ids`.
     #[allow(clippy::type_complexity)]
     pub fn read_tensor_trajectory(
@@ -1494,4 +1845,92 @@ impl SeriesStore {
             .copied()
             .collect()
     }
+}
+
+/// Converts a non-empty row-major N-D sub-box `[offsets[d]..offsets[d]+lengths[d])` into
+/// sorted, coalesced 1D flat element intervals `[start, end)`.
+fn compute_nd_flat_intervals(
+    shape: &[u64],
+    offsets: &[u64],
+    lengths: &[u64],
+) -> Result<Vec<(u64, u64)>> {
+    let nd = shape.len();
+    let mut inner_run: u64 = 1;
+    let mut stride_dim = nd;
+    while stride_dim > 0
+        && offsets[stride_dim - 1] == 0
+        && lengths[stride_dim - 1] == shape[stride_dim - 1]
+    {
+        inner_run = inner_run
+            .checked_mul(shape[stride_dim - 1])
+            .ok_or_else(|| ChronosError::CorruptBlock("N-D stride overflow".to_string()))?;
+        stride_dim -= 1;
+    }
+
+    if stride_dim == 0 {
+        return Ok(vec![(0, inner_run)]);
+    }
+
+    let last_partial_dim = stride_dim - 1;
+    let run_elems = lengths[last_partial_dim]
+        .checked_mul(inner_run)
+        .ok_or_else(|| ChronosError::CorruptBlock("N-D run_elems overflow".to_string()))?;
+
+    // Compute row-major strides for dimensions 0..=last_partial_dim.
+    let mut dim_strides = vec![0u64; stride_dim];
+    dim_strides[last_partial_dim] = inner_run;
+    for d in (0..last_partial_dim).rev() {
+        dim_strides[d] = dim_strides[d + 1]
+            .checked_mul(shape[d + 1])
+            .ok_or_else(|| ChronosError::CorruptBlock("N-D dim stride overflow".to_string()))?;
+    }
+
+    let outer_dims = last_partial_dim;
+    let mut n_intervals: usize = 1;
+    for &len in lengths.iter().take(outer_dims) {
+        let len_u = usize::try_from(len).map_err(|_| {
+            ChronosError::CorruptBlock("N-D outer dim length overflows usize".to_string())
+        })?;
+        n_intervals = n_intervals.checked_mul(len_u).ok_or_else(|| {
+            ChronosError::CorruptBlock("N-D interval count overflows usize".to_string())
+        })?;
+    }
+
+    let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(n_intervals);
+    let mut outer_idx = vec![0u64; outer_dims];
+    let last_off_bytes = offsets[last_partial_dim]
+        .checked_mul(inner_run)
+        .ok_or_else(|| ChronosError::CorruptBlock("N-D offset overflow".to_string()))?;
+
+    for _ in 0..n_intervals {
+        let mut flat_start = last_off_bytes;
+        for d in 0..outer_dims {
+            let coord = offsets[d] + outer_idx[d];
+            flat_start = flat_start
+                .checked_add(coord * dim_strides[d])
+                .ok_or_else(|| ChronosError::CorruptBlock("N-D flat_start overflow".to_string()))?;
+        }
+        let flat_end = flat_start
+            .checked_add(run_elems)
+            .ok_or_else(|| ChronosError::CorruptBlock("N-D flat_end overflow".to_string()))?;
+        if let Some(prev) = intervals.last_mut() {
+            if prev.1 == flat_start {
+                prev.1 = flat_end;
+            } else {
+                intervals.push((flat_start, flat_end));
+            }
+        } else {
+            intervals.push((flat_start, flat_end));
+        }
+
+        for d in (0..outer_dims).rev() {
+            outer_idx[d] += 1;
+            if outer_idx[d] < lengths[d] {
+                break;
+            }
+            outer_idx[d] = 0;
+        }
+    }
+
+    Ok(intervals)
 }
