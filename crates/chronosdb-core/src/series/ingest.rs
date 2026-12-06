@@ -1,0 +1,1750 @@
+//! Synchronous, streaming, and two-phase async step ingestion plus segment flushing.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::sync::{Arc, Condvar, Mutex};
+
+use rayon::prelude::*;
+
+use crate::block::{
+    default_transform_mode, encode_block, encode_block_streaming_keyframe, sample_prefers_delta,
+    sample_prefers_disk_keyframe, EncodeConfig, ParsedDiskBlock, PredictorPolicy,
+};
+use crate::error::{ChronosError, Result};
+use crate::manifest::{SegmentMeta, SeriesManifest, TensorSchema};
+use crate::segment::{
+    is_weights_section_class, sync_dir, SegBlockEntry, SegSmallEntry, SegSummaryEntry, SegViewEntry,
+    SegmentWriter, StreamingSegmentWriter,
+};
+use crate::summary::{is_summary_eligible_dtype, MStats, SummaryAccumulator, VStats};
+use crate::types::{
+    Codec, DType, DerivedRule, PredMode, TensorClass, TransformMode, DEFAULT_CHUNK_ELEMS,
+};
+use crate::view::{encode_view_unit, ViewConfig};
+use crate::wal::{WalCommitRecord, WalCommittedStep, WalRecordEntry, WalRecordKind, WAL_FILENAME};
+use crate::wire::SmallRecord;
+
+use super::cache::{class_cache_priority, ExactCacheItem, ViewCacheItem};
+use super::{
+    AsyncFinishGuard, AsyncIngestJob, AsyncIngestWorker, AsyncStatus, SeriesState, SeriesStore,
+    StepLoc, TensorInput, WriteState, INGEST_BATCH_TARGET_BYTES,
+};
+
+impl SeriesStore {
+    /// Two-phase owned-snapshot asynchronous ingestion with strict `max_inflight = 1` backpressure (`PB-v2-07`).
+    pub fn ingest_step_async(
+        &self,
+        step_id: u64,
+        tensors: Vec<TensorInput>,
+        small_records: Vec<SmallRecord>,
+    ) -> Result<()> {
+        // Hold `async_worker` across `wait_async()` + `active = true` + `tx.send()` so
+        // concurrent callers are strictly serialized under `max_inflight = 1`.
+        let mut wk_guard = self.async_worker.lock().map_err(|_| {
+            ChronosError::InvalidState("async_worker mutex poisoned".to_string())
+        })?;
+        self.wait_async()?;
+
+        if wk_guard.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<AsyncIngestJob>(1);
+            let worker_store = SeriesStore {
+                dir: self.dir.clone(),
+                write_state: Arc::clone(&self.write_state),
+                state: Arc::clone(&self.state),
+                async_worker: Mutex::new(None),
+                async_status: Arc::new((
+                    Mutex::new(AsyncStatus {
+                        active: false,
+                        last_err: None,
+                    }),
+                    Condvar::new(),
+                )),
+            };
+            let status_shared = Arc::clone(&self.async_status);
+            let handle = std::thread::Builder::new()
+                .name("chronosdb-async-writer".to_string())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let guard = AsyncFinishGuard {
+                            status: &status_shared,
+                            finished: false,
+                        };
+                        let res = worker_store.ingest_step_owned_no_wait(
+                            job.step_id,
+                            job.tensors,
+                            job.small_records,
+                        );
+                        guard.complete(res);
+                    }
+                })
+                .map_err(ChronosError::Io)?;
+            *wk_guard = Some(AsyncIngestWorker {
+                tx: Some(tx),
+                handle: Some(handle),
+            });
+        }
+
+        let worker = wk_guard.as_ref().ok_or_else(|| {
+            ChronosError::InvalidState("missing async ingest worker".to_string())
+        })?;
+        let tx = worker.tx.as_ref().ok_or_else(|| {
+            ChronosError::InvalidState("async ingest channel closed".to_string())
+        })?;
+
+        {
+            let (lock, _) = &*self.async_status;
+            let mut st = lock.lock().map_err(|_| {
+                ChronosError::InvalidState("async_status mutex poisoned".to_string())
+            })?;
+            st.active = true;
+        }
+        if tx
+            .send(AsyncIngestJob {
+                step_id,
+                tensors,
+                small_records,
+            })
+            .is_err()
+        {
+            let (lock, cvar) = &*self.async_status;
+            if let Ok(mut st) = lock.lock() {
+                st.active = false;
+                cvar.notify_all();
+            }
+            return Err(ChronosError::InvalidState(
+                "async ingest worker disconnected".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ingests one full checkpoint step atomically into `wal.log` or directly to `sNNNNNN.seg`,
+    /// extracting tensor payloads in bounded `<= 96 MiB` batches (`PB-v2-05`).
+    pub fn ingest_step(
+        &self,
+        step_id: u64,
+        tensors: &[TensorInput],
+        small_records: &[SmallRecord],
+    ) -> Result<usize> {
+        self.wait_async()?;
+        let mut provider = SliceBatchProvider::new(tensors)?;
+        self.ingest_step_with_provider(step_id, &mut provider, small_records)
+    }
+
+    /// Zero-copy owned ingestion: moves each `TensorInput.data` buffer into `Arc<Vec<u8>>`
+    /// batch-by-batch, dropping uncached tensors before extracting subsequent batches.
+    pub fn ingest_step_owned(
+        &self,
+        step_id: u64,
+        tensors: Vec<TensorInput>,
+        small_records: Vec<SmallRecord>,
+    ) -> Result<usize> {
+        self.wait_async()?;
+        self.ingest_step_owned_no_wait(step_id, tensors, small_records)
+    }
+
+    /// Streams one checkpoint step lazily from a caller-provided [`BatchTensorProvider`] in `<= 96 MiB` batches (`PB-v2-05`).
+    pub fn ingest_step_streaming(
+        &self,
+        step_id: u64,
+        provider: &mut dyn BatchTensorProvider,
+        small_records: &[SmallRecord],
+    ) -> Result<usize> {
+        self.wait_async()?;
+        self.ingest_step_with_provider(step_id, provider, small_records)
+    }
+
+    pub(super) fn ingest_step_owned_no_wait(
+        &self,
+        step_id: u64,
+        tensors: Vec<TensorInput>,
+        small_records: Vec<SmallRecord>,
+    ) -> Result<usize> {
+        let (view_cfg, direct_threshold) = {
+            let ws = self.write_state.lock().map_err(|_| {
+                ChronosError::InvalidState("write_state mutex poisoned".to_string())
+            })?;
+            (ws.config.view, ws.config.direct_segment_threshold_bytes)
+        };
+        let mut provider = OwnedBatchProvider::new(tensors, &view_cfg, direct_threshold)?;
+        self.ingest_step_with_provider(step_id, &mut provider, &small_records)
+    }
+
+    fn ingest_step_with_provider(
+        &self,
+        step_id: u64,
+        provider: &mut dyn BatchTensorProvider,
+        small_records: &[SmallRecord],
+    ) -> Result<usize> {
+        let mut ws = self.write_state.lock().map_err(|_| {
+            ChronosError::InvalidState("write_state mutex poisoned".to_string())
+        })?;
+
+        let n_tensors = provider.len();
+        let mut metas: Vec<TensorBatchMeta> = Vec::with_capacity(n_tensors);
+        let mut seen_tensor_keys: HashSet<(String, TensorClass)> = HashSet::new();
+        for idx in 0..n_tensors {
+            let m = provider.meta(idx).clone();
+            if m.name.is_empty() {
+                return Err(ChronosError::InvalidState(
+                    "tensor name cannot be empty".to_string(),
+                ));
+            }
+            if !seen_tensor_keys.insert((m.name.clone(), m.tensor_class)) {
+                return Err(ChronosError::InvalidState(format!(
+                    "duplicate tensor ({}, {:?}) in step {step_id}",
+                    m.name, m.tensor_class
+                )));
+            }
+            let tmp_schema = TensorSchema {
+                tensor_id: 0,
+                tensor_class: m.tensor_class,
+                dtype: m.dtype,
+                shape: m.shape.clone(),
+                name: m.name.clone(),
+            };
+            let expected_len = tmp_schema.byte_len()?;
+            if m.expected_bytes != expected_len {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "tensor '{}' ({:?}) expected_bytes {} != schema len {expected_len}",
+                    m.name, m.tensor_class, m.expected_bytes
+                )));
+            }
+            metas.push(m);
+        }
+
+        let mut seen_small_names: HashSet<&str> = HashSet::new();
+        for s in small_records {
+            if s.name.is_empty() {
+                return Err(ChronosError::InvalidState(
+                    "SmallRecord name cannot be empty".to_string(),
+                ));
+            }
+            if s.name.len() > crate::segment::MAX_SMALL_NAME_BYTES {
+                return Err(ChronosError::InvalidState(format!(
+                    "SmallRecord '{}' name len {} exceeds max {}",
+                    s.name,
+                    s.name.len(),
+                    crate::segment::MAX_SMALL_NAME_BYTES
+                )));
+            }
+            if s.step_id != step_id {
+                return Err(ChronosError::InvalidState(format!(
+                    "SmallRecord '{}' step_id {} != step {step_id}",
+                    s.name, s.step_id
+                )));
+            }
+            if !seen_small_names.insert(s.name.as_str()) {
+                return Err(ChronosError::InvalidState(format!(
+                    "duplicate SmallRecord '{}' in step {step_id}",
+                    s.name
+                )));
+            }
+        }
+
+        let mut working_manifest = {
+            let st = self.state.read().map_err(|_| {
+                ChronosError::InvalidState("state lock poisoned".to_string())
+            })?;
+            if st.step_to_loc.contains_key(&step_id) {
+                return Err(ChronosError::InvalidState(format!(
+                    "step_id {step_id} already exists in series"
+                )));
+            }
+            st.manifest.clone()
+        };
+
+        let mut manifest_dirty = false;
+        let mut tensor_ids: Vec<u32> = Vec::with_capacity(metas.len());
+        for m in &metas {
+            let (tid, created) = working_manifest.register_or_resolve_tensor(
+                &m.name,
+                m.tensor_class,
+                m.dtype,
+                &m.shape,
+            )?;
+            if created {
+                manifest_dirty = true;
+            }
+            tensor_ids.push(tid);
+        }
+
+        let mut master_by_name: HashMap<&str, (usize, u32)> = HashMap::new();
+        for (idx, (m, &tid)) in metas.iter().zip(tensor_ids.iter()).enumerate() {
+            if m.tensor_class == TensorClass::Master {
+                master_by_name.insert(m.name.as_str(), (idx, tid));
+            }
+        }
+
+        if manifest_dirty {
+            working_manifest.save_atomic(&self.dir)?;
+            let mut st = self.state.write().map_err(|_| {
+                ChronosError::InvalidState("state write lock poisoned".to_string())
+            })?;
+            st.manifest = working_manifest.clone();
+        }
+
+        let active_tids: HashSet<u32> = tensor_ids.iter().copied().collect();
+        ws.exact_prev_cache.retain_keys(&active_tids);
+
+        let step_raw_bytes: u64 = metas.iter().map(|m| m.expected_bytes as u64).sum();
+        let mut master_v_bytes = 0u64;
+        let mut view_f32_bytes = 0u64;
+        let mut has_low_prec_view_master = false;
+        let view_cfg = ws.config.view;
+        for m in &metas {
+            if matches!(m.tensor_class, TensorClass::Master | TensorClass::V) {
+                master_v_bytes = master_v_bytes.saturating_add(m.expected_bytes as u64);
+            }
+            if m.tensor_class == TensorClass::Master && is_summary_eligible_dtype(m.dtype) {
+                if view_cfg.tau_for(m.dtype).is_some() {
+                    let n_elems = m.shape.iter().copied().product::<u64>();
+                    view_f32_bytes = view_f32_bytes.saturating_add(n_elems.saturating_mul(4));
+                    if matches!(m.dtype, DType::BF16 | DType::F16) {
+                        has_low_prec_view_master = true;
+                    }
+                }
+            }
+        }
+        let schema_epoch = working_manifest.tensors.len() as u64;
+        ws.evaluate_step_warnings(
+            schema_epoch,
+            master_v_bytes,
+            view_f32_bytes,
+            has_low_prec_view_master,
+        );
+
+        let res = if step_raw_bytes >= ws.config.direct_segment_threshold_bytes {
+            self.ingest_step_direct_to_segment(
+                &mut ws,
+                step_id,
+                &metas,
+                provider,
+                &tensor_ids,
+                small_records,
+                working_manifest,
+                &master_by_name,
+            )
+        } else {
+            self.ingest_step_to_wal(
+                &mut ws,
+                step_id,
+                &metas,
+                provider,
+                &tensor_ids,
+                small_records,
+                &master_by_name,
+            )
+        };
+        if res.is_err() {
+            if let Ok(st) = self.state.read() {
+                ws.reset_volatile_caches(&st);
+            }
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_batch_jobs<'a>(
+        ws: &mut WriteState,
+        st: &SeriesState,
+        batch_indices: &[usize],
+        metas: &'a [TensorBatchMeta],
+        extracted: &HashMap<usize, Arc<Vec<u8>>>,
+        tensor_ids: &[u32],
+        master_by_name: &HashMap<&str, (usize, u32)>,
+        compute_exact: bool,
+        compute_view: bool,
+    ) -> Result<Vec<BatchEncodeJob<'a>>> {
+        let mut jobs = Vec::with_capacity(batch_indices.len());
+        let view_cfg = ws.config.view;
+
+        for &idx in batch_indices {
+            let m = &metas[idx];
+            let data = Arc::clone(extracted.get(&idx).ok_or_else(|| {
+                ChronosError::InvalidState(format!("missing extracted tensor payload for idx {idx}"))
+            })?);
+            let tid = tensor_ids[idx];
+            let n_elems = m.shape.iter().copied().product::<u64>();
+            let name_key = (m.name.clone(), m.tensor_class);
+            let same_active_tid = ws
+                .last_saved
+                .get(&name_key)
+                .is_none_or(|&(_, prev_tid)| prev_tid == tid);
+
+            if compute_exact && !same_active_tid {
+                if let Some(&(_, old_tid)) = ws.last_saved.get(&name_key) {
+                    ws.exact_prev_cache.remove(&old_tid);
+                    ws.view_prev_cache.remove(&old_tid);
+                    ws.last_keyframe.remove(&old_tid);
+                }
+            }
+
+            let derived_pair = if compute_exact
+                && m.tensor_class == TensorClass::Derived
+                && matches!(m.dtype, DType::BF16 | DType::F16)
+            {
+                if let Some(&(m_idx, _)) = master_by_name.get(m.name.as_str()) {
+                    let m_meta = &metas[m_idx];
+                    let m_elems = m_meta.shape.iter().copied().product::<u64>();
+                    if m_meta.dtype == DType::F32 && m_elems == n_elems {
+                        let m_data = Arc::clone(extracted.get(&m_idx).ok_or_else(|| {
+                            ChronosError::InvalidState(format!(
+                                "missing extracted Master payload for Derived '{}'",
+                                m.name
+                            ))
+                        })?);
+                        Some((
+                            m_data,
+                            match m.dtype {
+                                DType::BF16 => DerivedRule::RneBf16,
+                                DType::F16 => DerivedRule::RneFp16,
+                                _ => unreachable!(),
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let class_max_depth = if m.tensor_class == TensorClass::M {
+                ws.config.m_max_chain_depth
+            } else {
+                ws.config.max_chain_depth
+            };
+
+            let (prev_exact, kf_disk) = if compute_exact && derived_pair.is_none() {
+                if let Some(prev) = if same_active_tid {
+                    ws.exact_prev_cache.get(&tid).cloned()
+                } else {
+                    None
+                } {
+                    (Some(prev), None)
+                } else {
+                    let kf_opt = if same_active_tid && class_max_depth >= 1 {
+                        ws.last_keyframe
+                            .get(&tid)
+                            .copied()
+                            .filter(|&(_, span)| span < ws.config.max_keyframe_span)
+                            .and_then(|(kf_step, _)| {
+                                st.get_block_entry(kf_step, tid, m.tensor_class)
+                                    .ok()
+                                    .map(|(entry, loc)| (kf_step, loc, entry.clone()))
+                            })
+                    } else {
+                        None
+                    };
+                    (None, kf_opt)
+                }
+            } else {
+                (None, None)
+            };
+
+            let prev_view = if compute_view
+                && m.tensor_class == TensorClass::Master
+                && is_summary_eligible_dtype(m.dtype)
+                && view_cfg.tau_for(m.dtype).is_some()
+            {
+                let pv = if same_active_tid {
+                    ws.view_prev_cache.get(&tid).cloned()
+                } else {
+                    None
+                };
+                Some(pv)
+            } else {
+                None
+            };
+
+            let master_elems = master_by_name.get(m.name.as_str()).map(|&(m_idx, _)| {
+                metas[m_idx].shape.iter().copied().product::<u64>()
+            });
+            let need_m_stats = compute_exact
+                && m.tensor_class == TensorClass::M
+                && is_summary_eligible_dtype(m.dtype)
+                && master_elems == Some(n_elems);
+            let need_v_stats = compute_exact
+                && m.tensor_class == TensorClass::V
+                && is_summary_eligible_dtype(m.dtype)
+                && master_elems == Some(n_elems);
+
+            jobs.push(BatchEncodeJob {
+                meta: m,
+                data,
+                tid,
+                n_elems,
+                derived_pair,
+                prev_exact,
+                kf_disk,
+                prev_view,
+                need_m_stats,
+                need_v_stats,
+                exact_zstd_level: i32::from(ws.config.exact_zstd_level),
+                fast_ingest: ws.config.fast_ingest,
+                policy: ws.config.predictor_policy,
+                min_savings_pct: ws.config.min_delta_savings_pct.min(100),
+                class_max_depth,
+                view_cfg,
+            });
+        }
+        Ok(jobs)
+    }
+
+    fn encode_tensor_job(
+        st: &SeriesState,
+        step_id: u64,
+        job: &BatchEncodeJob<'_>,
+        compute_exact: bool,
+    ) -> Result<BatchEncodedOutput> {
+        let t = job.meta;
+        let data_slice = job.data.as_slice();
+        let tid = job.tid;
+        let is_eligible_master =
+            t.tensor_class == TensorClass::Master && is_summary_eligible_dtype(t.dtype);
+
+        let exact = if compute_exact {
+            let mut summary_acc: Option<SummaryAccumulator> = None;
+            let (block_bytes, pred_mode, chain_depth, ref_step_id) =
+                if let Some((ref master_arc, rule)) = job.derived_pair {
+                    let cfg = EncodeConfig {
+                        tensor_id: tid,
+                        step_id,
+                        ref_step_id: 0,
+                        block_version: 1,
+                        tensor_class: TensorClass::Derived,
+                        dtype: t.dtype,
+                        pred_mode: PredMode::None,
+                        transform_mode: TransformMode::DerivedExceptions,
+                        derived_rule: rule,
+                        codec: Codec::None,
+                        chain_depth: 0,
+                        zstd_level: 0,
+                        chunk_elems: DEFAULT_CHUNK_ELEMS,
+                    };
+                    let bytes = encode_block(data_slice, Some(master_arc.as_slice()), &cfg, None)?;
+                    (bytes, PredMode::None, 0u8, 0u64)
+                } else if let Some(ref prev) = job.prev_exact {
+                    if is_eligible_master {
+                        summary_acc = Some(SummaryAccumulator::from_master(
+                            step_id,
+                            tid,
+                            data_slice,
+                            t.dtype,
+                            Some((prev.step_id, prev.raw_bytes.as_slice(), t.dtype)),
+                        )?);
+                    }
+                    if prev.chain_depth < job.class_max_depth {
+                        let next_depth = prev.chain_depth + 1;
+                        let mut sub_cfg = EncodeConfig::baseline(
+                            tid,
+                            step_id,
+                            t.tensor_class,
+                            t.dtype,
+                            job.exact_zstd_level,
+                        );
+                        sub_cfg.pred_mode = PredMode::SubPrev;
+                        sub_cfg.ref_step_id = prev.step_id;
+                        sub_cfg.transform_mode =
+                            default_transform_mode(t.dtype, PredMode::SubPrev);
+                        sub_cfg.chain_depth = next_depth;
+
+                        let skip_none_compare = job.fast_ingest
+                            && matches!(t.tensor_class, TensorClass::Master | TensorClass::V)
+                            && prev.chain_depth >= 1;
+
+                        let use_sub = if skip_none_compare {
+                            true
+                        } else {
+                            match job.policy {
+                                PredictorPolicy::Sampled => sample_prefers_delta(
+                                    data_slice,
+                                    prev.raw_bytes.as_slice(),
+                                    t.dtype,
+                                    job.exact_zstd_level,
+                                    DEFAULT_CHUNK_ELEMS,
+                                    job.min_savings_pct,
+                                )?,
+                                PredictorPolicy::ExactDual => false,
+                            }
+                        };
+
+                        if job.policy == PredictorPolicy::ExactDual && !skip_none_compare {
+                            let sub_bytes = encode_block(
+                                data_slice,
+                                Some(prev.raw_bytes.as_slice()),
+                                &sub_cfg,
+                                None,
+                            )?;
+                            let none_cfg = EncodeConfig::baseline(
+                                tid,
+                                step_id,
+                                t.tensor_class,
+                                t.dtype,
+                                job.exact_zstd_level,
+                            );
+                            let none_bytes = encode_block(data_slice, None, &none_cfg, None)?;
+                            let keep_pct = usize::from(100u8 - job.min_savings_pct);
+                            if sub_bytes.len().saturating_mul(100)
+                                <= none_bytes.len().saturating_mul(keep_pct)
+                            {
+                                (sub_bytes, PredMode::SubPrev, next_depth, prev.step_id)
+                            } else {
+                                (none_bytes, PredMode::None, 0u8, 0u64)
+                            }
+                        } else if use_sub {
+                            let sub_bytes = encode_block(
+                                data_slice,
+                                Some(prev.raw_bytes.as_slice()),
+                                &sub_cfg,
+                                None,
+                            )?;
+                            (sub_bytes, PredMode::SubPrev, next_depth, prev.step_id)
+                        } else {
+                            let none_cfg = EncodeConfig::baseline(
+                                tid,
+                                step_id,
+                                t.tensor_class,
+                                t.dtype,
+                                job.exact_zstd_level,
+                            );
+                            let none_bytes = encode_block(data_slice, None, &none_cfg, None)?;
+                            (none_bytes, PredMode::None, 0u8, 0u64)
+                        }
+                    } else {
+                        let none_cfg = EncodeConfig::baseline(
+                            tid,
+                            step_id,
+                            t.tensor_class,
+                            t.dtype,
+                            job.exact_zstd_level,
+                        );
+                        let none_bytes = encode_block(data_slice, None, &none_cfg, None)?;
+                        (none_bytes, PredMode::None, 0u8, 0u64)
+                    }
+                } else {
+                    let mut encoded_from_kf: Option<(Vec<u8>, PredMode, u8, u64)> = None;
+                    if let Some((kf_step, loc, ref entry)) = job.kf_disk {
+                        let file_opt: Option<&File> = match loc {
+                            StepLoc::Segment(seg_id) => st.segments.get(&seg_id).map(|s| s.file()),
+                            StepLoc::Wal => st.wal_file_ro.as_ref(),
+                        };
+                        if let Some(file) = file_opt {
+                            let disk_kf = match ParsedDiskBlock::open(
+                                file,
+                                entry.file_offset,
+                                entry.total_len,
+                            ) {
+                                Ok(kf) => Some(kf),
+                                Err(ChronosError::InvalidState(_)) => None,
+                                Err(e) => return Err(e),
+                            };
+                            if let Some(disk_kf) = disk_kf {
+                                if disk_kf.header.n_elems == job.n_elems
+                                    && disk_kf.header.dtype == t.dtype
+                                {
+                                    let mut sub_cfg = EncodeConfig::baseline(
+                                        tid,
+                                        step_id,
+                                        t.tensor_class,
+                                        t.dtype,
+                                        job.exact_zstd_level,
+                                    );
+                                    sub_cfg.pred_mode = PredMode::SubKeyframe;
+                                    sub_cfg.ref_step_id = kf_step;
+                                    sub_cfg.transform_mode =
+                                        default_transform_mode(t.dtype, PredMode::SubKeyframe);
+                                    sub_cfg.chain_depth = 1;
+
+                                    match job.policy {
+                                        PredictorPolicy::Sampled => {
+                                            if sample_prefers_disk_keyframe(
+                                                data_slice,
+                                                &disk_kf,
+                                                job.exact_zstd_level,
+                                                job.min_savings_pct,
+                                            )? {
+                                                let (sub_bytes, diff_sq_opt) =
+                                                    encode_block_streaming_keyframe(
+                                                        data_slice,
+                                                        &disk_kf,
+                                                        &sub_cfg,
+                                                        is_eligible_master,
+                                                    )?;
+                                                if is_eligible_master {
+                                                    summary_acc = Some(
+                                                        SummaryAccumulator::from_master_with_diff_sq(
+                                                            step_id,
+                                                            tid,
+                                                            data_slice,
+                                                            t.dtype,
+                                                            diff_sq_opt.map(|d| (kf_step, d)),
+                                                        )?,
+                                                    );
+                                                }
+                                                encoded_from_kf = Some((
+                                                    sub_bytes,
+                                                    PredMode::SubKeyframe,
+                                                    1u8,
+                                                    kf_step,
+                                                ));
+                                            }
+                                        }
+                                        PredictorPolicy::ExactDual => {
+                                            let (sub_bytes, diff_sq_opt) =
+                                                encode_block_streaming_keyframe(
+                                                    data_slice,
+                                                    &disk_kf,
+                                                    &sub_cfg,
+                                                    is_eligible_master,
+                                                )?;
+                                            let none_cfg = EncodeConfig::baseline(
+                                                tid,
+                                                step_id,
+                                                t.tensor_class,
+                                                t.dtype,
+                                                job.exact_zstd_level,
+                                            );
+                                            let none_bytes =
+                                                encode_block(data_slice, None, &none_cfg, None)?;
+                                            let keep_pct = usize::from(100u8 - job.min_savings_pct);
+                                            if sub_bytes.len().saturating_mul(100)
+                                                <= none_bytes.len().saturating_mul(keep_pct)
+                                            {
+                                                if is_eligible_master {
+                                                    summary_acc = Some(
+                                                        SummaryAccumulator::from_master_with_diff_sq(
+                                                            step_id,
+                                                            tid,
+                                                            data_slice,
+                                                            t.dtype,
+                                                            diff_sq_opt.map(|d| (kf_step, d)),
+                                                        )?,
+                                                    );
+                                                }
+                                                encoded_from_kf = Some((
+                                                    sub_bytes,
+                                                    PredMode::SubKeyframe,
+                                                    1u8,
+                                                    kf_step,
+                                                ));
+                                            } else {
+                                                encoded_from_kf = Some((
+                                                    none_bytes,
+                                                    PredMode::None,
+                                                    0u8,
+                                                    0u64,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(res) = encoded_from_kf {
+                        res
+                    } else {
+                        let none_cfg = EncodeConfig::baseline(
+                            tid,
+                            step_id,
+                            t.tensor_class,
+                            t.dtype,
+                            job.exact_zstd_level,
+                        );
+                        let none_bytes = encode_block(data_slice, None, &none_cfg, None)?;
+                        (none_bytes, PredMode::None, 0u8, 0u64)
+                    }
+                };
+
+            if is_eligible_master && summary_acc.is_none() {
+                summary_acc = Some(SummaryAccumulator::from_master(
+                    step_id, tid, data_slice, t.dtype, None,
+                )?);
+            }
+
+            let m_stats = if job.need_m_stats {
+                let exp_usize = usize::try_from(job.n_elems).map_err(|_| {
+                    ChronosError::CorruptBlock("m element count overflows usize".to_string())
+                })?;
+                Some(SummaryAccumulator::compute_m_stats(
+                    data_slice, t.dtype, exp_usize,
+                )?)
+            } else {
+                None
+            };
+            let v_stats = if job.need_v_stats {
+                let exp_usize = usize::try_from(job.n_elems).map_err(|_| {
+                    ChronosError::CorruptBlock("v element count overflows usize".to_string())
+                })?;
+                Some(SummaryAccumulator::compute_v_stats(
+                    data_slice, t.dtype, exp_usize,
+                )?)
+            } else {
+                None
+            };
+
+            Some(ExactEncodedItem {
+                block_bytes,
+                pred_mode,
+                chain_depth,
+                ref_step_id,
+                summary_acc,
+                m_stats,
+                v_stats,
+                skip_cache: job.derived_pair.is_some(),
+            })
+        } else {
+            None
+        };
+
+        let view = if let Some(ref pv_opt) = job.prev_view {
+            let (ref_arg, prev_slice, units_since_kf) = match pv_opt {
+                Some(pv) if pv.units_since_keyframe < job.view_cfg.view_keyframe => (
+                    Some(pv.step_id),
+                    Some(pv.w_hat.as_slice()),
+                    pv.units_since_keyframe + 1,
+                ),
+                _ => (None, None, 1u32),
+            };
+            let (view_bytes, w_hat) = encode_view_unit(
+                tid,
+                step_id,
+                ref_arg,
+                data_slice,
+                t.dtype,
+                prev_slice,
+                &job.view_cfg,
+            )?;
+            Some((
+                ref_arg.unwrap_or(u64::MAX),
+                units_since_kf,
+                view_bytes,
+                Arc::new(w_hat),
+            ))
+        } else {
+            None
+        };
+
+        Ok(BatchEncodedOutput { exact, view })
+    }
+
+    fn extract_batch_map(
+        provider: &mut dyn BatchTensorProvider,
+        batch: &[usize],
+        metas: &[TensorBatchMeta],
+        master_by_name: &HashMap<&str, (usize, u32)>,
+        include_derived_masters: bool,
+    ) -> Result<HashMap<usize, Arc<Vec<u8>>>> {
+        let mut extract_indices = batch.to_vec();
+        if include_derived_masters {
+            let in_batch: HashSet<usize> = batch.iter().copied().collect();
+            let mut extra_seen: HashSet<usize> = HashSet::new();
+            for &idx in batch {
+                let m = &metas[idx];
+                if m.tensor_class == TensorClass::Derived && matches!(m.dtype, DType::BF16 | DType::F16) {
+                    if let Some(&(m_idx, _)) = master_by_name.get(m.name.as_str()) {
+                        let m_meta = &metas[m_idx];
+                        let n_elems = m.shape.iter().copied().product::<u64>();
+                        let m_elems = m_meta.shape.iter().copied().product::<u64>();
+                        if m_meta.dtype == DType::F32
+                            && m_elems == n_elems
+                            && !in_batch.contains(&m_idx)
+                            && extra_seen.insert(m_idx)
+                        {
+                            extract_indices.push(m_idx);
+                        }
+                    }
+                }
+            }
+        }
+        let bufs = provider.extract_batch(&extract_indices)?;
+        if bufs.len() != extract_indices.len() {
+            return Err(ChronosError::InvalidState(format!(
+                "BatchTensorProvider returned {} buffers for {} requested indices",
+                bufs.len(),
+                extract_indices.len()
+            )));
+        }
+        let mut map = HashMap::with_capacity(extract_indices.len());
+        for (idx, buf) in extract_indices.into_iter().zip(bufs.into_iter()) {
+            map.insert(idx, buf);
+        }
+        Ok(map)
+    }
+
+    fn commit_exact_cache_update(
+        ws: &mut WriteState,
+        step_id: u64,
+        m: &TensorBatchMeta,
+        raw_arc: Arc<Vec<u8>>,
+        tid: u32,
+        pred_mode: PredMode,
+        chain_depth: u8,
+        skip_cache: bool,
+    ) {
+        if !skip_cache {
+            if pred_mode == PredMode::None {
+                ws.last_keyframe.insert(tid, (step_id, 0));
+            } else if let Some((_, span)) = ws.last_keyframe.get_mut(&tid) {
+                *span = span.saturating_add(1);
+            }
+            let should_cache =
+                m.tensor_class != TensorClass::M || ws.config.m_max_chain_depth > 0;
+            if should_cache {
+                let prio = class_cache_priority(m.tensor_class);
+                let byte_len = raw_arc.len();
+                ws.exact_prev_cache.insert_with_priority(
+                    tid,
+                    prio,
+                    byte_len,
+                    ExactCacheItem {
+                        step_id,
+                        chain_depth,
+                        raw_bytes: raw_arc,
+                    },
+                );
+            }
+        }
+        ws.last_saved
+            .insert((m.name.clone(), m.tensor_class), (step_id, tid));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_step_to_wal(
+        &self,
+        ws: &mut WriteState,
+        step_id: u64,
+        metas: &[TensorBatchMeta],
+        provider: &mut dyn BatchTensorProvider,
+        tensor_ids: &[u32],
+        small_records: &[SmallRecord],
+        master_by_name: &HashMap<&str, (usize, u32)>,
+    ) -> Result<usize> {
+        let exact_zstd_level = i32::from(ws.config.exact_zstd_level);
+
+        let mut wal_entries: Vec<WalRecordEntry> =
+            Vec::with_capacity(metas.len() * 2 + small_records.len());
+        let mut step_blocks_meta: Vec<SegBlockEntry> = Vec::with_capacity(metas.len());
+        let mut step_smalls_meta: Vec<SegSmallEntry> = Vec::with_capacity(small_records.len());
+        let mut step_views_meta: Vec<SegViewEntry> = Vec::new();
+        let mut step_summaries_meta: Vec<SegSummaryEntry> = Vec::new();
+
+        let mut summary_accs: HashMap<&str, (u32, SummaryAccumulator)> = HashMap::new();
+        let mut master_order: Vec<&str> = Vec::new();
+        let mut m_stats_by_name: HashMap<&str, MStats> = HashMap::new();
+        let mut v_stats_by_name: HashMap<&str, VStats> = HashMap::new();
+
+        let mut cursor = ws.wal_len;
+        let mut total_written = 0usize;
+
+        let all_indices: Vec<usize> = (0..metas.len()).collect();
+        let batches = partition_index_batches(&all_indices, metas, master_by_name, true);
+
+        {
+            let st = self.state.read().map_err(|_| {
+                ChronosError::InvalidState("state lock poisoned".to_string())
+            })?;
+            for batch in batches {
+                let extracted =
+                    Self::extract_batch_map(provider, &batch, metas, master_by_name, true)?;
+                let jobs = Self::prepare_batch_jobs(
+                    ws,
+                    &st,
+                    &batch,
+                    metas,
+                    &extracted,
+                    tensor_ids,
+                    master_by_name,
+                    true,
+                    true,
+                )?;
+                let encoded = jobs
+                    .par_iter()
+                    .map(|job| Self::encode_tensor_job(&st, step_id, job, true))
+                    .collect::<Result<Vec<BatchEncodedOutput>>>()?;
+
+                for (job, item) in jobs.into_iter().zip(encoded.into_iter()) {
+                    let t = job.meta;
+                    let tid = job.tid;
+                    if let Some(ex) = item.exact {
+                        let block_len = ex.block_bytes.len() as u64;
+                        ws.wal_file.write_all(&ex.block_bytes)?;
+                        total_written += ex.block_bytes.len();
+                        wal_entries.push(WalRecordEntry {
+                            kind: WalRecordKind::ExactBlock,
+                            tensor_class: t.tensor_class as u8,
+                            tensor_id: tid,
+                            file_offset: cursor,
+                            total_len: block_len,
+                        });
+                        step_blocks_meta.push(SegBlockEntry {
+                            step_id,
+                            tensor_id: tid,
+                            tensor_class: t.tensor_class,
+                            pred_mode: ex.pred_mode,
+                            chain_depth: ex.chain_depth,
+                            ref_step_id: ex.ref_step_id,
+                            file_offset: cursor,
+                            total_len: block_len,
+                        });
+                        cursor += block_len;
+
+                        Self::commit_exact_cache_update(
+                            ws,
+                            step_id,
+                            t,
+                            job.data,
+                            tid,
+                            ex.pred_mode,
+                            ex.chain_depth,
+                            ex.skip_cache,
+                        );
+
+                        if let Some(acc) = ex.summary_acc {
+                            master_order.push(t.name.as_str());
+                            summary_accs.insert(t.name.as_str(), (tid, acc));
+                        }
+                        if let Some(ms) = ex.m_stats {
+                            m_stats_by_name.insert(t.name.as_str(), ms);
+                        }
+                        if let Some(vs) = ex.v_stats {
+                            v_stats_by_name.insert(t.name.as_str(), vs);
+                        }
+                    }
+
+                    if let Some((ref_step_or_max, units_since_kf, view_bytes, w_hat)) = item.view
+                    {
+                        let view_len = view_bytes.len() as u64;
+                        ws.wal_file.write_all(&view_bytes)?;
+                        total_written += view_bytes.len();
+                        wal_entries.push(WalRecordEntry {
+                            kind: WalRecordKind::View,
+                            tensor_class: TensorClass::Master as u8,
+                            tensor_id: tid,
+                            file_offset: cursor,
+                            total_len: view_len,
+                        });
+                        step_views_meta.push(SegViewEntry {
+                            step_id,
+                            tensor_id: tid,
+                            ref_step_id: ref_step_or_max,
+                            file_offset: cursor,
+                            total_len: view_len,
+                        });
+                        cursor += view_len;
+
+                        let sz = w_hat.len() * 4;
+                        ws.view_prev_cache.insert(
+                            tid,
+                            sz,
+                            ViewCacheItem {
+                                step_id,
+                                units_since_keyframe: units_since_kf,
+                                w_hat,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        for name in master_order {
+            if let Some((tid, mut acc)) = summary_accs.remove(name) {
+                if let Some(ms) = m_stats_by_name.get(name) {
+                    acc.apply_m_stats(ms);
+                }
+                if let Some(vs) = v_stats_by_name.get(name) {
+                    acc.apply_v_stats(vs);
+                }
+                let sum_bytes = acc.finish().encode()?;
+                let sum_len = sum_bytes.len() as u64;
+                ws.wal_file.write_all(&sum_bytes)?;
+                total_written += sum_bytes.len();
+                wal_entries.push(WalRecordEntry {
+                    kind: WalRecordKind::Summary,
+                    tensor_class: TensorClass::Master as u8,
+                    tensor_id: tid,
+                    file_offset: cursor,
+                    total_len: sum_len,
+                });
+                step_summaries_meta.push(SegSummaryEntry {
+                    step_id,
+                    tensor_id: tid,
+                    file_offset: cursor,
+                    total_len: sum_len,
+                });
+                cursor += sum_len;
+            }
+        }
+
+        for s in small_records {
+            let s_bytes = s.encode(Codec::Zstd, exact_zstd_level)?;
+            let s_len = s_bytes.len() as u64;
+            ws.wal_file.write_all(&s_bytes)?;
+            total_written += s_bytes.len();
+            wal_entries.push(WalRecordEntry {
+                kind: WalRecordKind::Small,
+                tensor_class: 0,
+                tensor_id: 0,
+                file_offset: cursor,
+                total_len: s_len,
+            });
+            step_smalls_meta.push(SegSmallEntry {
+                step_id,
+                name: s.name.clone(),
+                file_offset: cursor,
+                total_len: s_len,
+            });
+            cursor += s_len;
+        }
+
+        let commit_bytes = WalCommitRecord {
+            step_id,
+            entries: wal_entries,
+        }
+        .encode()?;
+        cursor += commit_bytes.len() as u64;
+        ws.wal_file.write_all(&commit_bytes)?;
+        total_written += commit_bytes.len();
+        ws.wal_file.flush()?;
+        ws.wal_file.sync_all()?;
+        ws.wal_len = cursor;
+
+        let should_flush = {
+            let mut st = self.state.write().map_err(|_| {
+                ChronosError::InvalidState("state write lock poisoned".to_string())
+            })?;
+            st.wal_steps.insert(
+                step_id,
+                WalCommittedStep {
+                    step_id,
+                    blocks: step_blocks_meta,
+                    smalls: step_smalls_meta,
+                    views: step_views_meta,
+                    summaries: step_summaries_meta,
+                },
+            );
+            st.step_to_loc.insert(step_id, StepLoc::Wal);
+            st.wal_steps.len() >= ws.config.segment_steps as usize
+                || ws.wal_len >= ws.config.segment_max_bytes
+        };
+
+        if should_flush {
+            self.flush_with_write_state(ws)?;
+        }
+
+        Ok(total_written)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_step_direct_to_segment(
+        &self,
+        ws: &mut WriteState,
+        step_id: u64,
+        metas: &[TensorBatchMeta],
+        provider: &mut dyn BatchTensorProvider,
+        tensor_ids: &[u32],
+        small_records: &[SmallRecord],
+        mut next_manifest: SeriesManifest,
+        master_by_name: &HashMap<&str, (usize, u32)>,
+    ) -> Result<usize> {
+        let has_wal_steps = {
+            let st = self.state.read().map_err(|_| {
+                ChronosError::InvalidState("state lock poisoned".to_string())
+            })?;
+            !st.wal_steps.is_empty()
+        };
+        if has_wal_steps {
+            self.flush_with_write_state(ws)?;
+            let st = self.state.read().map_err(|_| {
+                ChronosError::InvalidState("state lock poisoned".to_string())
+            })?;
+            next_manifest = st.manifest.clone();
+        }
+
+        let next_seg_id = next_manifest.next_segment_id();
+        let n_summary_slots = metas
+            .iter()
+            .filter(|m| m.tensor_class == TensorClass::Master && is_summary_eligible_dtype(m.dtype))
+            .count();
+
+        let exact_zstd_level = i32::from(ws.config.exact_zstd_level);
+        let view_cfg = ws.config.view;
+
+        let mut writer =
+            StreamingSegmentWriter::create(&self.dir, next_seg_id, step_id, n_summary_slots)?;
+        let mut summary_accs: HashMap<&str, (u32, SummaryAccumulator)> = HashMap::new();
+
+        {
+            let st = self.state.read().map_err(|_| {
+                ChronosError::InvalidState("state lock poisoned".to_string())
+            })?;
+
+            // Section 1: VIEW (eligible Master tensors) in bounded parallel batches
+            let view_indices: Vec<usize> = metas
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    m.tensor_class == TensorClass::Master
+                        && is_summary_eligible_dtype(m.dtype)
+                        && view_cfg.tau_for(m.dtype).is_some()
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for batch in partition_index_batches(&view_indices, metas, master_by_name, false) {
+                let extracted =
+                    Self::extract_batch_map(provider, &batch, metas, master_by_name, false)?;
+                let jobs = Self::prepare_batch_jobs(
+                    ws,
+                    &st,
+                    &batch,
+                    metas,
+                    &extracted,
+                    tensor_ids,
+                    master_by_name,
+                    false,
+                    true,
+                )?;
+                let encoded = jobs
+                    .par_iter()
+                    .map(|job| Self::encode_tensor_job(&st, step_id, job, false))
+                    .collect::<Result<Vec<BatchEncodedOutput>>>()?;
+                for (job, item) in jobs.into_iter().zip(encoded.into_iter()) {
+                    if let Some((ref_step_or_max, units_since_kf, view_bytes, w_hat)) = item.view
+                    {
+                        writer.write_view(job.tid, ref_step_or_max, &view_bytes)?;
+                        let sz = w_hat.len() * 4;
+                        ws.view_prev_cache.insert(
+                            job.tid,
+                            sz,
+                            ViewCacheItem {
+                                step_id,
+                                units_since_keyframe: units_since_kf,
+                                w_hat,
+                            },
+                        );
+                    }
+                }
+            }
+
+            // Section 2: WEIGHTS (Master, Derived, Buffer) in bounded parallel batches
+            let weight_indices: Vec<usize> = metas
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| is_weights_section_class(m.tensor_class))
+                .map(|(i, _)| i)
+                .collect();
+            for batch in partition_index_batches(&weight_indices, metas, master_by_name, true) {
+                let extracted =
+                    Self::extract_batch_map(provider, &batch, metas, master_by_name, true)?;
+                let jobs = Self::prepare_batch_jobs(
+                    ws,
+                    &st,
+                    &batch,
+                    metas,
+                    &extracted,
+                    tensor_ids,
+                    master_by_name,
+                    true,
+                    false,
+                )?;
+                let encoded = jobs
+                    .par_iter()
+                    .map(|job| Self::encode_tensor_job(&st, step_id, job, true))
+                    .collect::<Result<Vec<BatchEncodedOutput>>>()?;
+                for (job, item) in jobs.into_iter().zip(encoded.into_iter()) {
+                    if let Some(ex) = item.exact {
+                        let t = job.meta;
+                        let tid = job.tid;
+                        writer.write_weight_block(
+                            tid,
+                            t.tensor_class,
+                            ex.pred_mode,
+                            ex.chain_depth,
+                            ex.ref_step_id,
+                            &ex.block_bytes,
+                        )?;
+                        Self::commit_exact_cache_update(
+                            ws,
+                            step_id,
+                            t,
+                            job.data,
+                            tid,
+                            ex.pred_mode,
+                            ex.chain_depth,
+                            ex.skip_cache,
+                        );
+                        if let Some(acc) = ex.summary_acc {
+                            summary_accs.insert(t.name.as_str(), (tid, acc));
+                        }
+                    }
+                }
+            }
+
+            // Section 3: OPTIMIZER (M, V) in bounded parallel batches
+            let opt_indices: Vec<usize> = metas
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !is_weights_section_class(m.tensor_class))
+                .map(|(i, _)| i)
+                .collect();
+            for batch in partition_index_batches(&opt_indices, metas, master_by_name, false) {
+                let extracted =
+                    Self::extract_batch_map(provider, &batch, metas, master_by_name, false)?;
+                let jobs = Self::prepare_batch_jobs(
+                    ws,
+                    &st,
+                    &batch,
+                    metas,
+                    &extracted,
+                    tensor_ids,
+                    master_by_name,
+                    true,
+                    false,
+                )?;
+                let encoded = jobs
+                    .par_iter()
+                    .map(|job| Self::encode_tensor_job(&st, step_id, job, true))
+                    .collect::<Result<Vec<BatchEncodedOutput>>>()?;
+                for (job, item) in jobs.into_iter().zip(encoded.into_iter()) {
+                    if let Some(ex) = item.exact {
+                        let t = job.meta;
+                        let tid = job.tid;
+                        writer.write_optimizer_block(
+                            tid,
+                            t.tensor_class,
+                            ex.pred_mode,
+                            ex.chain_depth,
+                            ex.ref_step_id,
+                            &ex.block_bytes,
+                        )?;
+                        Self::commit_exact_cache_update(
+                            ws,
+                            step_id,
+                            t,
+                            job.data,
+                            tid,
+                            ex.pred_mode,
+                            ex.chain_depth,
+                            ex.skip_cache,
+                        );
+                        if let Some((_, acc)) = summary_accs.get_mut(t.name.as_str()) {
+                            if let Some(ref ms) = ex.m_stats {
+                                acc.apply_m_stats(ms);
+                            }
+                            if let Some(ref vs) = ex.v_stats {
+                                acc.apply_v_stats(vs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Section 4: SMALL
+        for s in small_records {
+            let s_bytes = s.encode(Codec::Zstd, exact_zstd_level)?;
+            writer.write_small(s.name.clone(), &s_bytes)?;
+        }
+
+        // Section 0 backfill + sync + atomic rename + manifest commit
+        let mut encoded_summaries = Vec::with_capacity(summary_accs.len());
+        for (_, (tid, acc)) in summary_accs {
+            let sum_bytes = acc.finish().encode()?;
+            encoded_summaries.push((tid, sum_bytes));
+        }
+        let (meta, reader) = writer.finish(encoded_summaries)?;
+
+        next_manifest.segments.push(meta.clone());
+        next_manifest.save_atomic(&self.dir)?;
+
+        {
+            let mut st = self.state.write().map_err(|_| {
+                ChronosError::InvalidState("state write lock poisoned".to_string())
+            })?;
+            st.manifest = next_manifest;
+            st.segments.insert(meta.segment_id, Arc::new(reader));
+            st.step_to_loc
+                .insert(step_id, StepLoc::Segment(meta.segment_id));
+        }
+
+        Ok(meta.file_len as usize)
+    }
+
+    /// Explicitly flushes all committed WAL steps into a new unified `sNNNNNN.seg` (`US-03`).
+    pub fn flush(&self) -> Result<Option<SegmentMeta>> {
+        self.wait_async()?;
+        let mut ws = self.write_state.lock().map_err(|_| {
+            ChronosError::InvalidState("write_state mutex poisoned".to_string())
+        })?;
+        self.flush_with_write_state(&mut ws)
+    }
+
+    pub(super) fn flush_with_write_state(&self, ws: &mut WriteState) -> Result<Option<SegmentMeta>> {
+        let (next_seg_id, wal_steps_vec, mut next_manifest) = {
+            let st = self.state.read().map_err(|_| {
+                ChronosError::InvalidState("state lock poisoned".to_string())
+            })?;
+            if st.wal_steps.is_empty() {
+                return Ok(None);
+            }
+            let steps: Vec<WalCommittedStep> = st.wal_steps.values().cloned().collect();
+            (st.manifest.next_segment_id(), steps, st.manifest.clone())
+        };
+
+        let wal_refs: Vec<&WalCommittedStep> = wal_steps_vec.iter().collect();
+        let wal_ro = File::open(self.dir.join(WAL_FILENAME))?;
+        let (meta, reader) =
+            SegmentWriter::write_segment_from_wal(&self.dir, next_seg_id, &wal_ro, &wal_refs)?;
+
+        next_manifest.segments.push(meta.clone());
+        next_manifest.save_atomic(&self.dir)?;
+
+        // Update state mapping to the flushed segment BEFORE truncating wal.log so concurrent
+        // readers holding `state.read()` never see `StepLoc::Wal` against a zero-length WAL.
+        let wal_path = self.dir.join(WAL_FILENAME);
+        {
+            let mut st = self.state.write().map_err(|_| {
+                ChronosError::InvalidState("state write lock poisoned".to_string())
+            })?;
+            st.manifest = next_manifest;
+            st.segments.insert(meta.segment_id, Arc::new(reader));
+            st.wal_steps.clear();
+            for step in &wal_steps_vec {
+                st.step_to_loc
+                    .insert(step.step_id, StepLoc::Segment(meta.segment_id));
+            }
+
+            let trunc = OpenOptions::new().write(true).open(&wal_path)?;
+            trunc.set_len(0)?;
+            trunc.sync_all()?;
+            drop(trunc);
+            sync_dir(&self.dir);
+            ws.wal_file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(&wal_path)?;
+            ws.wal_len = 0;
+            st.wal_file_ro = Some(File::open(&wal_path)?);
+        }
+
+        Ok(Some(meta))
+    }
+}
+
+/// Metadata for a single tensor supplied via [`BatchTensorProvider`].
+#[derive(Debug, Clone)]
+pub struct TensorBatchMeta {
+    pub name: String,
+    pub tensor_class: TensorClass,
+    pub dtype: DType,
+    pub shape: Vec<u64>,
+    pub expected_bytes: usize,
+}
+
+/// Streaming tensor payload provider extracting bounded `<= 96 MiB` batches lazily (`PB-v2-05`).
+pub trait BatchTensorProvider: Send {
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn meta(&self, idx: usize) -> &TensorBatchMeta;
+    fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<Arc<Vec<u8>>>>;
+}
+
+/// Helper adapter wrapping borrowed `&[TensorInput]` for batched ingestion.
+pub(super) struct SliceBatchProvider<'a> {
+    tensors: &'a [TensorInput],
+    metas: Vec<TensorBatchMeta>,
+}
+
+impl<'a> SliceBatchProvider<'a> {
+    pub(super) fn new(tensors: &'a [TensorInput]) -> Result<Self> {
+        let mut metas = Vec::with_capacity(tensors.len());
+        for t in tensors {
+            let tmp_schema = TensorSchema {
+                tensor_id: 0,
+                tensor_class: t.tensor_class,
+                dtype: t.dtype,
+                shape: t.shape.clone(),
+                name: t.name.clone(),
+            };
+            let expected_bytes = tmp_schema.byte_len()?;
+            if t.data.len() != expected_bytes {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "tensor '{}' ({:?}) data len {} != expected schema len {}",
+                    t.name,
+                    t.tensor_class,
+                    t.data.len(),
+                    expected_bytes
+                )));
+            }
+            metas.push(TensorBatchMeta {
+                name: t.name.clone(),
+                tensor_class: t.tensor_class,
+                dtype: t.dtype,
+                shape: t.shape.clone(),
+                expected_bytes,
+            });
+        }
+        Ok(Self { tensors, metas })
+    }
+}
+
+impl BatchTensorProvider for SliceBatchProvider<'_> {
+    fn len(&self) -> usize {
+        self.metas.len()
+    }
+    fn meta(&self, idx: usize) -> &TensorBatchMeta {
+        &self.metas[idx]
+    }
+    fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<Arc<Vec<u8>>>> {
+        Ok(indices
+            .iter()
+            .map(|&idx| Arc::new(self.tensors[idx].data.clone()))
+            .collect())
+    }
+}
+
+/// Zero-copy adapter moving owned `Vec<TensorInput>` buffers out batch-by-batch.
+pub(super) struct OwnedBatchProvider {
+    tensors: Vec<TensorInput>,
+    metas: Vec<TensorBatchMeta>,
+    retained: Vec<Option<Arc<Vec<u8>>>>,
+    remaining_uses: Vec<u8>,
+}
+
+impl OwnedBatchProvider {
+    pub(super) fn new(tensors: Vec<TensorInput>, view_cfg: &ViewConfig, direct_threshold: u64) -> Result<Self> {
+        let mut metas = Vec::with_capacity(tensors.len());
+        let mut step_bytes = 0u64;
+        let mut derived_pairs: std::collections::HashSet<(String, u64)> =
+            std::collections::HashSet::new();
+        for t in &tensors {
+            let tmp_schema = TensorSchema {
+                tensor_id: 0,
+                tensor_class: t.tensor_class,
+                dtype: t.dtype,
+                shape: t.shape.clone(),
+                name: t.name.clone(),
+            };
+            let expected_bytes = tmp_schema.byte_len()?;
+            if t.data.len() != expected_bytes {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "tensor '{}' ({:?}) data len {} != expected schema len {}",
+                    t.name,
+                    t.tensor_class,
+                    t.data.len(),
+                    expected_bytes
+                )));
+            }
+            if t.tensor_class == TensorClass::Derived {
+                let n_elems: u64 = t.shape.iter().copied().product();
+                derived_pairs.insert((t.name.clone(), n_elems));
+            }
+            step_bytes = step_bytes.saturating_add(expected_bytes as u64);
+            metas.push(TensorBatchMeta {
+                name: t.name.clone(),
+                tensor_class: t.tensor_class,
+                dtype: t.dtype,
+                shape: t.shape.clone(),
+                expected_bytes,
+            });
+        }
+        let is_direct = step_bytes >= direct_threshold;
+        let remaining_uses: Vec<u8> = metas
+            .iter()
+            .map(|m| {
+                let n_elems: u64 = m.shape.iter().copied().product();
+                let used_by_view = is_direct
+                    && m.tensor_class == TensorClass::Master
+                    && is_summary_eligible_dtype(m.dtype)
+                    && view_cfg.tau_for(m.dtype).is_some();
+                let used_by_derived = m.tensor_class == TensorClass::Master
+                    && m.dtype == DType::F32
+                    && derived_pairs.contains(&(m.name.clone(), n_elems));
+                1u8 + u8::from(used_by_view) + u8::from(used_by_derived)
+            })
+            .collect();
+        let n = metas.len();
+        Ok(Self {
+            tensors,
+            metas,
+            retained: vec![None; n],
+            remaining_uses,
+        })
+    }
+}
+
+impl BatchTensorProvider for OwnedBatchProvider {
+    fn len(&self) -> usize {
+        self.metas.len()
+    }
+    fn meta(&self, idx: usize) -> &TensorBatchMeta {
+        &self.metas[idx]
+    }
+    fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<Arc<Vec<u8>>>> {
+        let mut out = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let rem = self.remaining_uses[idx];
+            if rem > 1 {
+                self.remaining_uses[idx] = rem - 1;
+                if let Some(arc) = &self.retained[idx] {
+                    out.push(Arc::clone(arc));
+                } else {
+                    let raw = std::mem::take(&mut self.tensors[idx].data);
+                    let arc = Arc::new(raw);
+                    self.retained[idx] = Some(Arc::clone(&arc));
+                    out.push(arc);
+                }
+            } else {
+                self.remaining_uses[idx] = 0;
+                if let Some(arc) = self.retained[idx].take() {
+                    out.push(arc);
+                } else {
+                    let raw = std::mem::take(&mut self.tensors[idx].data);
+                    out.push(Arc::new(raw));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct BatchEncodeJob<'a> {
+    meta: &'a TensorBatchMeta,
+    data: Arc<Vec<u8>>,
+    tid: u32,
+    n_elems: u64,
+    derived_pair: Option<(Arc<Vec<u8>>, DerivedRule)>,
+    prev_exact: Option<ExactCacheItem>,
+    kf_disk: Option<(u64, StepLoc, SegBlockEntry)>,
+    prev_view: Option<Option<ViewCacheItem>>,
+    need_m_stats: bool,
+    need_v_stats: bool,
+    exact_zstd_level: i32,
+    fast_ingest: bool,
+    policy: PredictorPolicy,
+    min_savings_pct: u8,
+    class_max_depth: u8,
+    view_cfg: ViewConfig,
+}
+
+struct ExactEncodedItem {
+    block_bytes: Vec<u8>,
+    pred_mode: PredMode,
+    chain_depth: u8,
+    ref_step_id: u64,
+    summary_acc: Option<SummaryAccumulator>,
+    m_stats: Option<MStats>,
+    v_stats: Option<VStats>,
+    skip_cache: bool,
+}
+
+struct BatchEncodedOutput {
+    exact: Option<ExactEncodedItem>,
+    view: Option<(u64, u32, Vec<u8>, Arc<Vec<f32>>)>,
+}
+
+pub(super) fn partition_index_batches(
+    indices: &[usize],
+    metas: &[TensorBatchMeta],
+    master_by_name: &HashMap<&str, (usize, u32)>,
+    pair_derived_with_master: bool,
+) -> Vec<Vec<usize>> {
+    partition_index_batches_with_target(
+        indices,
+        metas,
+        master_by_name,
+        pair_derived_with_master,
+        INGEST_BATCH_TARGET_BYTES,
+    )
+}
+
+pub(super) fn partition_index_batches_with_target(
+    indices: &[usize],
+    metas: &[TensorBatchMeta],
+    master_by_name: &HashMap<&str, (usize, u32)>,
+    pair_derived_with_master: bool,
+    target_bytes: usize,
+) -> Vec<Vec<usize>> {
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+
+    if !pair_derived_with_master {
+        for &idx in indices {
+            let len = metas[idx].expected_bytes;
+            if !current.is_empty() && current_bytes.saturating_add(len) > target_bytes {
+                batches.push(std::mem::take(&mut current));
+                current_bytes = 0;
+            }
+            current.push(idx);
+            current_bytes = current_bytes.saturating_add(len);
+        }
+        if !current.is_empty() {
+            batches.push(current);
+        }
+        return batches;
+    }
+
+    let in_scope: HashSet<usize> = indices.iter().copied().collect();
+    let mut derived_for_master: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut paired_derived: HashSet<usize> = HashSet::new();
+    for &idx in indices {
+        let m = &metas[idx];
+        if m.tensor_class == TensorClass::Derived && matches!(m.dtype, DType::BF16 | DType::F16) {
+            if let Some(&(m_idx, _)) = master_by_name.get(m.name.as_str()) {
+                let m_meta = &metas[m_idx];
+                let d_elems: u64 = m.shape.iter().copied().product();
+                let m_elems: u64 = m_meta.shape.iter().copied().product();
+                if m_meta.dtype == DType::F32 && m_elems == d_elems && in_scope.contains(&m_idx) {
+                    derived_for_master.entry(m_idx).or_default().push(idx);
+                    paired_derived.insert(idx);
+                }
+            }
+        }
+    }
+
+    let mut units: Vec<Vec<usize>> = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        if paired_derived.contains(&idx) {
+            continue;
+        }
+        let mut unit = vec![idx];
+        if let Some(ds) = derived_for_master.get(&idx) {
+            unit.extend(ds.iter().copied());
+        }
+        units.push(unit);
+    }
+
+    units.sort_by(|a, b| {
+        let ma = &metas[a[0]];
+        let mb = &metas[b[0]];
+        (ma.name.as_str(), ma.tensor_class as u8, a[0]).cmp(&(
+            mb.name.as_str(),
+            mb.tensor_class as u8,
+            b[0],
+        ))
+    });
+
+    for unit in units {
+        let unit_bytes: usize = unit.iter().map(|&i| metas[i].expected_bytes).sum();
+        if !current.is_empty() && current_bytes.saturating_add(unit_bytes) > target_bytes {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current.extend(unit);
+        current_bytes = current_bytes.saturating_add(unit_bytes);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}

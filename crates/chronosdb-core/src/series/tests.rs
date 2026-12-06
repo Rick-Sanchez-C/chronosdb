@@ -1,0 +1,1441 @@
+use std::sync::atomic::AtomicUsize;
+
+use crate::derived::rne_f64_to_bf16;
+use crate::math::bf16_to_f32;
+
+use super::cache::PriorityByteLruCache;
+use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
+    use super::*;
+    use crate::derived::rne_f32_to_bf16;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "chronosdb_series_v2_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn make_f32_bytes(vals: &[f32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn byte_lru_cache_enforces_budget_and_evicts_oldest() {
+        let mut cache = PriorityByteLruCache::new(20);
+        assert!(cache.insert_with_priority(1u32, 0, 10, vec![1u8; 10]));
+        assert!(cache.insert_with_priority(2u32, 0, 10, vec![2u8; 10]));
+        assert_eq!(cache.used_bytes(), 20);
+
+        // Touch key 1 so key 2 becomes LRU
+        assert!(cache.get(&1).is_some());
+        assert!(cache.insert_with_priority(3u32, 0, 10, vec![3u8; 10]));
+        assert_eq!(cache.used_bytes(), 20);
+        assert!(cache.get(&1).is_some());
+        assert!(cache.get(&2).is_none());
+        assert!(cache.get(&3).is_some());
+
+        // Lower-priority item (priority 1 = V) must NOT evict higher-priority (priority 0 = Master)
+        assert!(!cache.insert_with_priority(5u32, 1, 10, vec![5u8; 10]));
+        assert!(cache.get(&1).is_some());
+        assert!(cache.get(&3).is_some());
+
+        // Oversized item is skipped without exceeding budget
+        assert!(!cache.insert_with_priority(4u32, 0, 25, vec![4u8; 25]));
+        assert!(cache.used_bytes() <= 20);
+        assert!(cache.get(&4).is_none());
+    }
+
+    #[test]
+    fn series_v2_wal_flush_reopen_append_view_and_summary_end_to_end() {
+        let dir = temp_dir("e2e");
+        let mut cfg = SeriesConfig::default();
+        cfg.segment_steps = 4;
+        cfg.view.block_elems = 64;
+        cfg.view.view_keyframe = 3;
+
+        {
+            let store = SeriesStore::create(&dir, cfg.clone()).unwrap();
+            for step in 0u64..6 {
+                let w_vals: Vec<f32> = (0..128)
+                    .map(|i| 1.5 + 0.05 * ((i as f32).sin()) + (step as f32) * 0.0002)
+                    .collect();
+                let m_vals: Vec<f32> = (0..128).map(|i| (i as f32) * 1e-4).collect();
+                let v_vals: Vec<f32> = (0..128).map(|i| ((i + 1) as f32) * 1e-5).collect();
+                let w_bytes = make_f32_bytes(&w_vals);
+                let derived_bytes: Vec<u8> = w_vals
+                    .iter()
+                    .flat_map(|v| rne_f32_to_bf16(v.to_bits()).to_le_bytes())
+                    .collect();
+
+                store
+                    .ingest_step(
+                        step,
+                        &[
+                            TensorInput {
+                                name: "layer.weight".to_string(),
+                                tensor_class: TensorClass::Master,
+                                dtype: DType::F32,
+                                shape: vec![128],
+                                data: w_bytes,
+                            },
+                            TensorInput {
+                                name: "layer.weight".to_string(),
+                                tensor_class: TensorClass::Derived,
+                                dtype: DType::BF16,
+                                shape: vec![128],
+                                data: derived_bytes,
+                            },
+                            TensorInput {
+                                name: "layer.weight".to_string(),
+                                tensor_class: TensorClass::M,
+                                dtype: DType::F32,
+                                shape: vec![128],
+                                data: make_f32_bytes(&m_vals),
+                            },
+                            TensorInput {
+                                name: "layer.weight".to_string(),
+                                tensor_class: TensorClass::V,
+                                dtype: DType::F32,
+                                shape: vec![128],
+                                data: make_f32_bytes(&v_vals),
+                            },
+                        ],
+                        &[SmallRecord {
+                            step_id: step,
+                            name: "meta".to_string(),
+                            data: format!("step={step}").into_bytes(),
+                        }],
+                    )
+                    .unwrap();
+            }
+            // Steps 0..3 auto-flushed to s000000.seg; steps 4..5 remain in WAL
+            assert_eq!(store.segment_ids(), vec![0]);
+            assert_eq!(store.wal_step_ids(), vec![4, 5]);
+        }
+
+        // Drop and reopen from disk, then append step 100 (sparse!)
+        let store = SeriesStore::open(&dir, None).unwrap();
+        assert_eq!(store.step_ids(), vec![0, 1, 2, 3, 4, 5]);
+
+        let w100: Vec<f32> = (0..128)
+            .map(|i| 1.5 + 0.05 * ((i as f32).sin()) + 6.0 * 0.0002)
+            .collect();
+        store
+            .ingest_step(
+                100,
+                &[TensorInput {
+                    name: "layer.weight".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![128],
+                    data: make_f32_bytes(&w100),
+                }],
+                &[],
+            )
+            .unwrap();
+
+        // Step 100 is first unit after reopen -> MUST be View keyframe, and under Option A streaming
+        // SUB_KEYFRAME fallback, Summary upd_ref_step MUST equal keyframe step 0!
+        let views_meta = store.inspect_views();
+        let v100 = views_meta.iter().find(|v| v.0 == 100).unwrap();
+        assert_eq!(v100.2, u64::MAX, "first view unit after reopen must be keyframe");
+
+        let sums = store.read_summary(Some(&[5, 100]), None).unwrap();
+        assert_eq!(sums[0].1[0].1.upd_ref_step, 4);
+        assert_eq!(sums[1].1[0].1.upd_ref_step, 0);
+        assert!(sums[1].1[0].1.upd_norm.is_finite());
+
+        // Read back view & exact step
+        let views = store.read_view(None, None).unwrap();
+        assert_eq!(views.len(), 7);
+        let step100 = store.read_step(100).unwrap();
+        assert_eq!(step100.tensors[0].data, make_f32_bytes(&w100));
+
+        let rep = store.verify().unwrap();
+        assert_eq!(rep.n_steps, 7);
+        assert_eq!(rep.verified_views, 7);
+        assert_eq!(rep.verified_summaries, 7);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_with_schema_persists_across_reopen() {
+        let dir = temp_dir("schema");
+        let schema = vec![
+            ("w".to_string(), TensorClass::Master, DType::F32, vec![4, 8]),
+            ("b".to_string(), TensorClass::Buffer, DType::I64, vec![8]),
+        ];
+        let store = SeriesStore::create_with_schema(&dir, SeriesConfig::default(), &schema).unwrap();
+        assert_eq!(store.manifest_snapshot().tensors.len(), 2);
+        drop(store);
+
+        let reopened = SeriesStore::open(&dir, None).unwrap();
+        assert_eq!(reopened.manifest_snapshot().tensors.len(), 2);
+        assert_eq!(reopened.manifest_snapshot().tensors[0].name, "w");
+        assert_eq!(reopened.manifest_snapshot().tensors[1].name, "b");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_recover_persists_prev_manifest_and_verify_catches_manifest_bitrot() {
+        let dir = temp_dir("recover_manifest");
+        let mut cfg = SeriesConfig::default();
+        cfg.segment_steps = 2;
+        {
+            let store = SeriesStore::create(&dir, cfg).unwrap();
+            for step in 0..4u64 {
+                store
+                    .ingest_step(
+                        step,
+                        &[TensorInput {
+                            name: "w".to_string(),
+                            tensor_class: TensorClass::Master,
+                            dtype: DType::F32,
+                            shape: vec![16],
+                            data: make_f32_bytes(&vec![1.0 + step as f32 * 0.1; 16]),
+                        }],
+                        &[],
+                    )
+                    .unwrap();
+            }
+        }
+
+        // Corrupt manifest.bin while leaving valid manifest.bin.prev (created during flush)
+        let mf_path = dir.join("manifest.bin");
+        let mut mf_bytes = fs::read(&mf_path).unwrap();
+        mf_bytes[24] ^= 0x01;
+        fs::write(&mf_path, &mf_bytes).unwrap();
+
+        assert!(matches!(
+            SeriesStore::open(&dir, None),
+            Err(ChronosError::CrcMismatch { .. })
+        ));
+
+        // open_recover restores via .prev and atomically heals manifest.bin on disk
+        let (recovered, rep) = SeriesStore::open_recover(&dir, None).unwrap();
+        assert!(rep.used_prev_manifest);
+        drop(recovered);
+
+        // Subsequent strict open now succeeds without fallback
+        let reopened = SeriesStore::open(&dir, None).unwrap();
+        assert_eq!(reopened.verify().unwrap().n_steps, 2);
+
+        // Now corrupt manifest.bin while store is open -> verify() must catch on-disk corruption
+        let mut bad = fs::read(&mf_path).unwrap();
+        bad[24] ^= 0x01;
+        fs::write(&mf_path, &bad).unwrap();
+        assert!(matches!(
+            reopened.verify().unwrap_err(),
+            ChronosError::CrcMismatch { .. }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_float_or_mismatched_optimizer_and_shape_revert_emit_valid_summary_and_keyframes() {
+        let dir = temp_dir("mixed_opt_shape_revert");
+        let store = SeriesStore::create(&dir, SeriesConfig::default()).unwrap();
+
+        // Step 0: Master F32 [16] + M I8 [16] + V F64 [16] (neither M nor V eligible for float32/bf16/f16 summary)
+        store
+            .ingest_step(
+                0,
+                &[
+                    TensorInput {
+                        name: "w".to_string(),
+                        tensor_class: TensorClass::Master,
+                        dtype: DType::F32,
+                        shape: vec![16],
+                        data: make_f32_bytes(&vec![1.0; 16]),
+                    },
+                    TensorInput {
+                        name: "w".to_string(),
+                        tensor_class: TensorClass::M,
+                        dtype: DType::I8,
+                        shape: vec![16],
+                        data: vec![7u8; 16],
+                    },
+                    TensorInput {
+                        name: "w".to_string(),
+                        tensor_class: TensorClass::V,
+                        dtype: DType::F64,
+                        shape: vec![16],
+                        data: vec![0u8; 16 * 8],
+                    },
+                ],
+                &[],
+            )
+            .unwrap();
+        let s0 = &store.read_summary(Some(&[0]), None).unwrap()[0].1[0].1;
+        assert_eq!(s0.flags & crate::summary::SUMMARY_FLAG_HAS_M, 0);
+        assert_eq!(s0.flags & crate::summary::SUMMARY_FLAG_HAS_V, 0);
+
+        // Step 1: shape change [32] -> View keyframe (new tid)
+        store
+            .ingest_step(
+                1,
+                &[TensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![32],
+                    data: make_f32_bytes(&vec![2.0; 32]),
+                }],
+                &[],
+            )
+            .unwrap();
+
+        // Step 2: revert back to shape [16] -> MUST emit View keyframe even though tid=0 existed at step 0
+        store
+            .ingest_step(
+                2,
+                &[TensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![16],
+                    data: make_f32_bytes(&vec![3.0; 16]),
+                }],
+                &[],
+            )
+            .unwrap();
+
+        let views_meta = store.inspect_views();
+        assert_eq!(views_meta.len(), 3);
+        assert!(views_meta.iter().all(|v| v.2 == u64::MAX), "all 3 shape-evolving steps must be keyframes: {views_meta:?}");
+        assert_eq!(store.read_view(Some(&[2]), None).unwrap()[0].1[0].shape, vec![16]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_to_segment_hybrid_wal_flush_and_contiguous_summary() {
+        let dir = temp_dir("direct_seg");
+        let mut cfg = SeriesConfig::default();
+        cfg.segment_steps = 16;
+        cfg.direct_segment_threshold_bytes = 2048; // trigger on step >= 2 KiB
+        cfg.view.block_elems = 64;
+
+        let make_tensors = |step: u64, n: usize| {
+            let w: Vec<f32> = (0..n).map(|i| (i as f32) * 0.01 + step as f32 * 1e-4).collect();
+            let m: Vec<f32> = (0..n).map(|i| (i as f32) * 1e-4).collect();
+            let v: Vec<f32> = (0..n).map(|i| ((i + 1) as f32) * 1e-5).collect();
+            vec![
+                TensorInput {
+                    name: "layer.weight".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![n as u64],
+                    data: make_f32_bytes(&w),
+                },
+                TensorInput {
+                    name: "layer.weight".to_string(),
+                    tensor_class: TensorClass::M,
+                    dtype: DType::F32,
+                    shape: vec![n as u64],
+                    data: make_f32_bytes(&m),
+                },
+                TensorInput {
+                    name: "layer.weight".to_string(),
+                    tensor_class: TensorClass::V,
+                    dtype: DType::F32,
+                    shape: vec![n as u64],
+                    data: make_f32_bytes(&v),
+                },
+            ]
+        };
+
+        let t0 = make_tensors(0, 64); // 768 B < 2048 B -> goes to WAL
+        let t1 = make_tensors(1, 256); // 3072 B >= 2048 B -> flushes WAL to seg 0, writes step 1 directly to seg 1!
+        let t2 = make_tensors(2, 256); // 3072 B >= 2048 B -> writes step 2 directly to seg 2!
+        {
+            let store = SeriesStore::create(&dir, cfg).unwrap();
+            store.ingest_step(0, &t0, &[]).unwrap();
+            assert_eq!(store.wal_step_ids(), vec![0]);
+            assert!(store.segment_ids().is_empty());
+
+            store
+                .ingest_step(
+                    1,
+                    &t1,
+                    &[SmallRecord {
+                        step_id: 1,
+                        name: "meta".to_string(),
+                        data: b"direct1".to_vec(),
+                    }],
+                )
+                .unwrap();
+            assert_eq!(store.segment_ids(), vec![0, 1]);
+            assert!(store.wal_step_ids().is_empty());
+            assert_eq!(store.storage_breakdown().unwrap().wal_bytes, 0);
+
+            store.ingest_step(2, &t2, &[]).unwrap();
+            assert_eq!(store.segment_ids(), vec![0, 1, 2]);
+            assert_eq!(store.storage_breakdown().unwrap().wal_bytes, 0);
+        }
+
+        // Drop & reopen from disk
+        let reopened = SeriesStore::open(&dir, None).unwrap();
+        assert_eq!(reopened.step_ids(), vec![0, 1, 2]);
+        assert_eq!(reopened.read_step(0).unwrap().tensors, t0);
+        let s1 = reopened.read_step(1).unwrap();
+        assert_eq!(s1.tensors, t1);
+        assert_eq!(s1.small_records.len(), 1);
+        assert_eq!(reopened.read_step(2).unwrap().tensors, t2);
+        let sums = reopened.read_summary(None, None).unwrap();
+        assert_eq!(sums.len(), 3);
+        assert_eq!(sums[2].1[0].1.upd_ref_step, 1);
+        assert_ne!(sums[2].1[0].1.flags & crate::summary::SUMMARY_FLAG_HAS_M, 0);
+        assert_ne!(sums[2].1[0].1.flags & crate::summary::SUMMARY_FLAG_HAS_V, 0);
+        assert_eq!(reopened.verify().unwrap().n_steps, 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_warnings_deduplicate_per_schema_epoch_and_priority_evicts_v_before_master() {
+        let dir = temp_dir("warnings_dedup");
+        let mut cfg = SeriesConfig::default();
+        cfg.exact_cache_budget = CacheBudget::Bytes(48); // 48 bytes -> fits 1 Master (32B), spills V (32B)!
+        cfg.view.dtype_mask = crate::view::VIEW_DTYPE_MASK_BF16;
+        cfg.max_view_cache_bytes = 32; // undersized for 16 * 4 = 64B view!
+
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+        for step in 0..3u64 {
+            let w_bf16: Vec<u8> = (0..16u16)
+                .flat_map(|i| (0x3f80u16 + i + step as u16).to_le_bytes())
+                .collect();
+            let v_bf16 = w_bf16.clone();
+            store
+                .ingest_step(
+                    step,
+                    &[
+                        TensorInput {
+                            name: "w".to_string(),
+                            tensor_class: TensorClass::Master,
+                            dtype: DType::BF16,
+                            shape: vec![16],
+                            data: w_bf16,
+                        },
+                        TensorInput {
+                            name: "w".to_string(),
+                            tensor_class: TensorClass::V,
+                            dtype: DType::BF16,
+                            shape: vec![16],
+                            data: v_bf16,
+                        },
+                    ],
+                    &[],
+                )
+                .unwrap();
+        }
+        // Only 1 warning of each triggered kind for schema_epoch=2 (across 3 steps)
+        let diags = store.diagnostics();
+        let kinds: Vec<ConfigWarningKind> = diags.iter().map(|d| d.kind).collect();
+        assert_eq!(
+            kinds.iter().filter(|&&k| k == ConfigWarningKind::CacheUndersizedForModel).count(),
+            1
+        );
+        assert_eq!(
+            kinds.iter().filter(|&&k| k == ConfigWarningKind::ViewEnabledForLowPrecision).count(),
+            1
+        );
+        assert_eq!(
+            kinds.iter().filter(|&&k| k == ConfigWarningKind::ViewCacheUndersized).count(),
+            1
+        );
+        assert_eq!(store.drain_pending_warnings().len(), diags.len());
+        assert!(store.drain_pending_warnings().is_empty());
+
+        // Master stayed in cache (SUB_PREV) while spilled V used SUB_KEYFRAME!
+        let blocks = store.inspect_blocks();
+        let m_step1 = blocks.iter().find(|b| b.0 == 1 && b.2 == TensorClass::Master).unwrap();
+        let v_step1 = blocks.iter().find(|b| b.0 == 1 && b.2 == TensorClass::V).unwrap();
+        assert_eq!(m_step1.3, PredMode::SubPrev);
+        assert_eq!(v_step1.3, PredMode::SubKeyframe);
+        assert_eq!(v_step1.4, 1);
+
+        // Shape evolution changes schema_epoch -> warnings re-fire once for new epoch
+        let w_big: Vec<u8> = vec![0u8; 32 * 2];
+        store
+            .ingest_step(
+                3,
+                &[TensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::BF16,
+                    shape: vec![32],
+                    data: w_big,
+                }],
+                &[],
+            )
+            .unwrap();
+        assert!(!store.drain_pending_warnings().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_chain_depth_8_owned_ingest_and_parallel_multi_step_read_weights() {
+        let cfg = SeriesConfig::default();
+        assert_eq!(cfg.max_chain_depth, DEFAULT_MAX_CHAIN_DEPTH);
+        assert_eq!(DEFAULT_MAX_CHAIN_DEPTH, 8);
+
+        let dir = temp_dir("owned_par");
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        let mut expected_steps = Vec::new();
+        for step in 0u64..12 {
+            let w_bytes: Vec<u8> = (0..256)
+                .flat_map(|i| {
+                    let v = 1.5f32 + 0.01 * (i as f32).sin() + (step as f32) * 0.0001;
+                    v.to_bits().to_le_bytes()
+                })
+                .collect();
+            let v_bytes: Vec<u8> = (0..256)
+                .flat_map(|i| {
+                    let v = 1e-4f32 * ((i + 1) as f32) + (step as f32) * 1e-7;
+                    v.to_bits().to_le_bytes()
+                })
+                .collect();
+            let tensors = vec![
+                TensorInput {
+                    name: "proj.weight".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![16, 16],
+                    data: w_bytes,
+                },
+                TensorInput {
+                    name: "proj.weight".to_string(),
+                    tensor_class: TensorClass::V,
+                    dtype: DType::F32,
+                    shape: vec![16, 16],
+                    data: v_bytes,
+                },
+            ];
+            expected_steps.push(tensors.clone());
+            store.ingest_step_owned(step, tensors, vec![]).unwrap();
+        }
+
+        // Depth cap defaults to 8 (resets at step 9)
+        let blocks = store.inspect_blocks();
+        let max_depth = blocks.iter().map(|b| b.4).max().unwrap();
+        assert!(max_depth <= DEFAULT_MAX_CHAIN_DEPTH);
+
+        // Single step parallel read_step & multi-step parallel read_weights
+        for step in [0u64, 8, 11] {
+            let s = store.read_step(step).unwrap();
+            assert_eq!(s.tensors, expected_steps[step as usize]);
+        }
+        let weights_only = store.read_weights(&[2, 5, 8, 11]).unwrap();
+        assert_eq!(weights_only.len(), 4);
+        for (idx, &(sid, ref items)) in weights_only.iter().enumerate() {
+            let target_step = [2u64, 5, 8, 11][idx];
+            assert_eq!(sid, target_step);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0], expected_steps[target_step as usize][0]);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_ingest_owned_snapshot_backpressure_reopen_and_error_propagation() {
+        let dir = temp_dir("async_ingest");
+        let expected0 = vec![
+            TensorInput {
+                name: "w".to_string(),
+                tensor_class: TensorClass::Master,
+                dtype: DType::F32,
+                shape: vec![128],
+                data: (0..128)
+                    .flat_map(|i| (1.0f32 + i as f32 * 1e-3).to_bits().to_le_bytes())
+                    .collect(),
+            },
+        ];
+        let expected1 = vec![
+            TensorInput {
+                name: "w".to_string(),
+                tensor_class: TensorClass::Master,
+                dtype: DType::F32,
+                shape: vec![128],
+                data: (0..128)
+                    .flat_map(|i| (1.001f32 + i as f32 * 1e-3).to_bits().to_le_bytes())
+                    .collect(),
+            },
+        ];
+
+        {
+            let store = SeriesStore::create(&dir, SeriesConfig::default()).unwrap();
+            store.ingest_step_async(0, expected0.clone(), vec![]).unwrap();
+            store.ingest_step_async(1, expected1.clone(), vec![]).unwrap();
+            // Submitting duplicate step_id=1 must surface error on wait_async()
+            store.ingest_step_async(1, expected1.clone(), vec![]).unwrap();
+            let err = store.wait_async().unwrap_err();
+            assert!(matches!(err, ChronosError::InvalidState(_)));
+            // Wait cleared error; clean flush & drop join
+            store.wait_async().unwrap();
+            store.flush().unwrap();
+        }
+
+        let reopened = SeriesStore::open(&dir, None).unwrap();
+        assert_eq!(reopened.step_ids(), vec![0, 1]);
+        assert_eq!(reopened.read_step(0).unwrap().tensors, expected0);
+        assert_eq!(reopened.read_step(1).unwrap().tensors, expected1);
+        assert_eq!(reopened.verify().unwrap().n_steps, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m_max_chain_depth_validation_and_auto_hybrid_spill_warning() {
+        let dir = temp_dir("m_depth_auto");
+        let mut bad_cfg = SeriesConfig::default();
+        bad_cfg.m_max_chain_depth = MAX_CHAIN_DEPTH + 1;
+        assert!(matches!(
+            SeriesStore::create(&dir, bad_cfg).err().unwrap(),
+            ChronosError::InvalidState(_)
+        ));
+
+        let store = SeriesStore::create(&dir, SeriesConfig::default()).unwrap();
+        assert!(matches!(
+            store
+                .configure_runtime_v2(None, None, None, None, None, None, Some(MAX_CHAIN_DEPTH + 1), None)
+                .unwrap_err(),
+            ChronosError::InvalidState(_)
+        ));
+
+        // Deterministic AutoCacheHybridSpill + deduplication check without multi-GiB test allocation
+        {
+            let mut ws = store.write_state.lock().unwrap();
+            ws.resolved_exact_budget_mode = CacheBudget::Auto;
+            ws.resolved_exact_cache_bytes = 64;
+            ws.evaluate_step_warnings(1, 128, 0, false);
+            ws.evaluate_step_warnings(1, 128, 0, false);
+        }
+        let diags = store.diagnostics();
+        let spill_cnt = diags
+            .iter()
+            .filter(|d| d.kind == ConfigWarningKind::AutoCacheHybridSpill)
+            .count();
+        assert_eq!(spill_cnt, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tensor_slice_multichunk_wal_and_oob_errors() {
+        let dir = temp_dir("v22_slice");
+        let mut cfg = SeriesConfig::default();
+        cfg.segment_steps = 2;
+        cfg.view.enabled = false;
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        let n_elems = 70_000usize; // crosses DEFAULT_CHUNK_ELEMS (65_536)
+        let mk_f32_bytes = |offset: f32| -> Vec<u8> {
+            (0..n_elems)
+                .flat_map(|i| (offset + i as f32 * 0.25).to_bits().to_le_bytes())
+                .collect()
+        };
+        let b0 = mk_f32_bytes(0.0);
+        let b1 = mk_f32_bytes(1.0);
+        let b2 = mk_f32_bytes(2.0); // stays in WAL
+
+        for (sid, bytes) in [(0u64, &b0), (1u64, &b1), (2u64, &b2)] {
+            store
+                .ingest_step_owned(
+                    sid,
+                    vec![TensorInput {
+                        name: "w".to_string(),
+                        tensor_class: TensorClass::Master,
+                        dtype: DType::F32,
+                        shape: vec![n_elems as u64],
+                        data: bytes.clone(),
+                    }],
+                    vec![],
+                )
+                .unwrap();
+        }
+        assert_eq!(store.segment_ids(), vec![0]);
+        assert_eq!(store.wal_step_ids(), vec![2]);
+
+        let (dt, shape, seg_slice) = store
+            .read_tensor_slice(1, "w", TensorClass::Master, 65_500, 65_600)
+            .unwrap();
+        assert_eq!(dt, DType::F32);
+        assert_eq!(shape, vec![n_elems as u64]);
+        assert_eq!(seg_slice, b1[65_500 * 4..65_600 * 4]);
+
+        let (_, _, wal_slice) = store
+            .read_tensor_slice(2, "w", TensorClass::Master, 10, 42)
+            .unwrap();
+        assert_eq!(wal_slice, b2[10 * 4..42 * 4]);
+
+        assert!(matches!(
+            store.read_tensor_slice(0, "w", TensorClass::Master, 10, 5),
+            Err(ChronosError::InvalidState(_))
+        ));
+        assert!(matches!(
+            store.read_tensor_slice(0, "w", TensorClass::Master, 0, n_elems as u64 + 1),
+            Err(ChronosError::InvalidState(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_steps_rebases_wal_and_rejects_invalid_inputs() {
+        let dir = temp_dir("v22_prune");
+        let mut cfg = SeriesConfig::default();
+        cfg.segment_steps = 2;
+        cfg.max_chain_depth = 8;
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        let mk = |sid: u64| -> Vec<u8> {
+            (0..256)
+                .flat_map(|i| (1.0f32 + sid as f32 * 0.01 + i as f32 * 1e-4).to_bits().to_le_bytes())
+                .collect()
+        };
+        for sid in 0u64..5 {
+            store
+                .ingest_step_owned(
+                    sid,
+                    vec![TensorInput {
+                        name: "w".to_string(),
+                        tensor_class: TensorClass::Master,
+                        dtype: DType::F32,
+                        shape: vec![256],
+                        data: mk(sid),
+                    }],
+                    vec![],
+                )
+                .unwrap();
+        }
+        assert!(matches!(store.prune_steps(&[]), Err(ChronosError::InvalidState(_))));
+        assert!(matches!(
+            store.prune_steps(&[0, 99]),
+            Err(ChronosError::InvalidState(_))
+        ));
+
+        let rep = store.prune_steps(&[0, 4]).unwrap();
+        assert_eq!(rep.kept_steps, 2);
+        assert_eq!(rep.removed_steps, 3);
+        assert_eq!(store.step_ids(), vec![0, 4]);
+        assert_eq!(store.read_step(4).unwrap().tensors[0].data, mk(4));
+        assert_eq!(store.verify().unwrap().n_steps, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn average_steps_uniform_weighted_multichunk_dtypes_and_errors() {
+        let dir = temp_dir("v22_avg");
+        let mut cfg = SeriesConfig::default();
+        cfg.segment_steps = 2;
+        cfg.view.enabled = false;
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        let n_elems = 270_000usize; // > AVG_CHUNK_ELEMS (262_144)
+        for sid in 0u64..3 {
+            let f16_bytes: Vec<u8> = (0..n_elems)
+                .flat_map(|i| {
+                    let v = ((i % 17) as f32 - 8.0) * 0.1 + sid as f32 * 0.5;
+                    crate::derived::rne_f32_to_fp16(v.to_bits()).to_le_bytes()
+                })
+                .collect();
+            let f64_bytes: Vec<u8> = (0..16)
+                .flat_map(|i| ((i as f64) + sid as f64 * 2.0).to_bits().to_le_bytes())
+                .collect();
+            let i32_bytes: Vec<u8> = (0..4)
+                .flat_map(|i| ((i + sid as i32 * 10) as i32).to_le_bytes())
+                .collect();
+            store
+                .ingest_step_owned(
+                    sid,
+                    vec![
+                        TensorInput {
+                            name: "t_f16".to_string(),
+                            tensor_class: TensorClass::Derived,
+                            dtype: DType::F16,
+                            shape: vec![n_elems as u64],
+                            data: f16_bytes,
+                        },
+                        TensorInput {
+                            name: "t_f64".to_string(),
+                            tensor_class: TensorClass::Derived,
+                            dtype: DType::F64,
+                            shape: vec![16],
+                            data: f64_bytes,
+                        },
+                        TensorInput {
+                            name: "t_i32".to_string(),
+                            tensor_class: TensorClass::Derived,
+                            dtype: DType::I32,
+                            shape: vec![4],
+                            data: i32_bytes,
+                        },
+                    ],
+                    vec![],
+                )
+                .unwrap();
+        }
+
+        let out_uniform = dir.join("uniform.safetensors");
+        let rep_u = store
+            .average_steps_to_safetensors(&[0, 1, 2], None, TensorClass::Derived, &out_uniform)
+            .unwrap();
+        assert_eq!(rep_u.n_steps, 3);
+        assert_eq!(rep_u.n_tensors, 3);
+        assert!(rep_u.output_bytes > 0 && out_uniform.exists());
+
+        let out_weighted = dir.join("weighted.safetensors");
+        let rep_w = store
+            .average_steps_to_safetensors(
+                &[0, 1, 2],
+                Some(&[0.2, 0.3, 0.5]),
+                TensorClass::Derived,
+                &out_weighted,
+            )
+            .unwrap();
+        assert_eq!(rep_w.n_steps, 3);
+        assert_eq!(rep_w.n_tensors, 3);
+
+        // Verify error guards
+        let err_out = dir.join("err.safetensors");
+        assert!(matches!(
+            store.average_steps_to_safetensors(&[], None, TensorClass::Derived, &err_out),
+            Err(ChronosError::InvalidState(_))
+        ));
+        assert!(matches!(
+            store.average_steps_to_safetensors(&[0, 1], Some(&[1.0]), TensorClass::Derived, &err_out),
+            Err(ChronosError::InvalidState(_))
+        ));
+        assert!(matches!(
+            store.average_steps_to_safetensors(&[0, 1], Some(&[0.0, 0.0]), TensorClass::Derived, &err_out),
+            Err(ChronosError::InvalidState(_))
+        ));
+        assert!(matches!(
+            store.average_steps_to_safetensors(&[0, 1], Some(&[1.0, f64::NAN]), TensorClass::Derived, &err_out),
+            Err(ChronosError::InvalidState(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn parse_safetensors_single_tensor(path: &Path, name: &str) -> Vec<u8> {
+        let bytes = fs::read(path).unwrap();
+        let hlen = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let hdr = std::str::from_utf8(&bytes[8..8 + hlen]).unwrap();
+        let key = format!("\"{name}\":");
+        let start_k = hdr.find(&key).unwrap();
+        let off_key = "\"data_offsets\":[";
+        let start_off = hdr[start_k..].find(off_key).unwrap() + start_k + off_key.len();
+        let end_off = hdr[start_off..].find(']').unwrap() + start_off;
+        let parts: Vec<&str> = hdr[start_off..end_off].split(',').collect();
+        let s: usize = parts[0].trim().parse().unwrap();
+        let e: usize = parts[1].trim().parse().unwrap();
+        bytes[8 + hlen + s..8 + hlen + e].to_vec()
+    }
+
+    #[test]
+    fn forest_average_sub_prev_chain_depth8_single_decode_per_block() {
+        let dir = temp_dir("forest_sub_prev_d8");
+        let mut cfg = SeriesConfig::default();
+        cfg.segment_steps = 16;
+        cfg.max_chain_depth = 8;
+        cfg.min_delta_savings_pct = 0;
+        cfg.view.enabled = false;
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        let n_elems = 150_000usize; // 3 chunks (65_536 + 65_536 + 18_928)
+        let mut step_derived: Vec<Vec<u8>> = Vec::new();
+        for sid in 0u64..10 {
+            let mut m_bytes = Vec::with_capacity(n_elems * 4);
+            let mut d_bytes = Vec::with_capacity(n_elems * 2);
+            for i in 0..n_elems {
+                let v = (((i % 512) as f32) - 256.0) * 1e-3 + (sid as f32) * 1e-4;
+                m_bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+                let mut db = crate::derived::rne_f32_to_bf16(v.to_bits());
+                if i == 5 || i == 65_536 || i == 149_990 {
+                    db ^= 0x0001; // exceptions spanning all 3 chunks
+                }
+                d_bytes.extend_from_slice(&db.to_le_bytes());
+            }
+            step_derived.push(d_bytes.clone());
+            store
+                .ingest_step_owned(
+                    sid,
+                    vec![
+                        TensorInput {
+                            name: "w".to_string(),
+                            tensor_class: TensorClass::Master,
+                            dtype: DType::F32,
+                            shape: vec![n_elems as u64],
+                            data: m_bytes,
+                        },
+                        TensorInput {
+                            name: "w".to_string(),
+                            tensor_class: TensorClass::Derived,
+                            dtype: DType::BF16,
+                            shape: vec![n_elems as u64],
+                            data: d_bytes,
+                        },
+                    ],
+                    vec![],
+                )
+                .unwrap();
+        }
+        store.flush().unwrap();
+
+        let target_steps = [1u64, 2, 3, 4, 5, 6, 7, 8];
+        let out_st = dir.join("avg_d8.safetensors");
+        let counter = AtomicUsize::new(0);
+        store
+            .average_steps_to_safetensors_impl(
+                &target_steps,
+                None,
+                TensorClass::Derived,
+                &out_st,
+                Some(&counter),
+            )
+            .unwrap();
+
+        // Steps 0..=8 form a single chain of 9 unique Master nodes across 3 chunks => exactly 27 decodes!
+        assert_eq!(counter.load(Ordering::Relaxed), 9 * 3);
+
+        let got = parse_safetensors_single_tensor(&out_st, "w");
+        let mut expected = Vec::with_capacity(n_elems * 2);
+        for i in 0..n_elems {
+            let mut sum = 0.0_f64;
+            for &sid in &target_steps {
+                let b = u16::from_le_bytes([
+                    step_derived[sid as usize][i * 2],
+                    step_derived[sid as usize][i * 2 + 1],
+                ]);
+                sum += bf16_to_f32(b) as f64;
+            }
+            let avg = sum / target_steps.len() as f64;
+            expected.extend_from_slice(&rne_f64_to_bf16(avg.to_bits()).to_le_bytes());
+        }
+        assert_eq!(got, expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forest_average_sub_keyframe_star_and_duplicate_unsorted_steps() {
+        let dir = temp_dir("forest_kf_star");
+        let mut cfg = SeriesConfig::default();
+        cfg.segment_steps = 16;
+        cfg.max_chain_depth = 8;
+        cfg.min_delta_savings_pct = 0;
+        cfg.exact_cache_budget = CacheBudget::Bytes(0); // forces streaming SUB_KEYFRAME star onto step 0
+        cfg.view.enabled = false;
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        let n_elems = 140_000usize; // 3 chunks
+        let mut step_bytes: Vec<Vec<u8>> = Vec::new();
+        for sid in 0u64..7 {
+            let mut m_bytes = Vec::with_capacity(n_elems * 4);
+            for i in 0..n_elems {
+                let v = (((i % 256) as f32) - 128.0) * 1e-3 + (sid as f32) * 2e-4;
+                m_bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+            step_bytes.push(m_bytes.clone());
+            store
+                .ingest_step_owned(
+                    sid,
+                    vec![TensorInput {
+                        name: "w".to_string(),
+                        tensor_class: TensorClass::Master,
+                        dtype: DType::F32,
+                        shape: vec![n_elems as u64],
+                        data: m_bytes,
+                    }],
+                    vec![],
+                )
+                .unwrap();
+        }
+        store.flush().unwrap();
+
+        let target_steps = [5u64, 2, 5, 3, 0, 2];
+        let weights = [0.15_f64, 0.25, 0.1, 0.2, 0.1, 0.2];
+        let out_st = dir.join("avg_star.safetensors");
+        let counter = AtomicUsize::new(0);
+        store
+            .average_steps_to_safetensors_impl(
+                &target_steps,
+                Some(&weights),
+                TensorClass::Master,
+                &out_st,
+                Some(&counter),
+            )
+            .unwrap();
+
+        // Unique nodes needed: {0, 2, 3, 5} = 4 nodes across 3 chunks => 12 decodes despite 6 targets!
+        assert_eq!(counter.load(Ordering::Relaxed), 4 * 3);
+
+        let got = parse_safetensors_single_tensor(&out_st, "w");
+        let w_sum: f64 = weights.iter().sum();
+        let mut expected = Vec::with_capacity(n_elems * 4);
+        for i in 0..n_elems {
+            let mut sum = 0.0_f64;
+            for (&sid, &w) in target_steps.iter().zip(weights.iter()) {
+                let v = f32::from_le_bytes(
+                    step_bytes[sid as usize][i * 4..i * 4 + 4].try_into().unwrap(),
+                ) as f64;
+                sum += w * v;
+            }
+            let avg = (sum / w_sum) as f32;
+            expected.extend_from_slice(&avg.to_bits().to_le_bytes());
+        }
+        assert_eq!(got, expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forest_average_mixed_wal_segment_and_derived_rne_standalone() {
+        let dir = temp_dir("forest_mixed_wal_derived");
+        let mut cfg = SeriesConfig::default();
+        cfg.segment_steps = 2; // steps 0,1 flush to segment 0; step 2 stays in WAL
+        cfg.view.enabled = false;
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        let n_elems = 70_000usize; // 2 chunks
+        let mut step_derived: Vec<Vec<u8>> = Vec::new();
+        for sid in 0u64..3 {
+            let mut m_bytes = Vec::with_capacity(n_elems * 4);
+            let mut d_bytes = Vec::with_capacity(n_elems * 2);
+            for i in 0..n_elems {
+                let v = (((i % 128) as f32) - 64.0) * 1e-3 + (sid as f32) * 1e-3;
+                m_bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+                d_bytes.extend_from_slice(&crate::derived::rne_f32_to_bf16(v.to_bits()).to_le_bytes());
+            }
+            step_derived.push(d_bytes.clone());
+            // Step 0 & 2 include Master + Derived (DERIVED_RNE); Step 1 is standalone Derived (no Master)
+            let mut inputs = Vec::new();
+            if sid != 1 {
+                inputs.push(TensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![n_elems as u64],
+                    data: m_bytes,
+                });
+            }
+            inputs.push(TensorInput {
+                name: "w".to_string(),
+                tensor_class: TensorClass::Derived,
+                dtype: DType::BF16,
+                shape: vec![n_elems as u64],
+                data: d_bytes,
+            });
+            store.ingest_step_owned(sid, inputs, vec![]).unwrap();
+        }
+        assert_eq!(store.segment_ids(), vec![0]);
+        assert_eq!(store.wal_step_ids(), vec![2]);
+
+        let out_st = dir.join("avg_mixed.safetensors");
+        store
+            .average_steps_to_safetensors(&[0, 1, 2], None, TensorClass::Derived, &out_st)
+            .unwrap();
+        let got = parse_safetensors_single_tensor(&out_st, "w");
+        let mut expected = Vec::with_capacity(n_elems * 2);
+        for i in 0..n_elems {
+            let mut sum = 0.0_f64;
+            for sid in 0..3 {
+                let b = u16::from_le_bytes([step_derived[sid][i * 2], step_derived[sid][i * 2 + 1]]);
+                sum += bf16_to_f32(b) as f64;
+            }
+            let avg = sum / 3.0;
+            expected.extend_from_slice(&rne_f64_to_bf16(avg.to_bits()).to_le_bytes());
+        }
+        assert_eq!(got, expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tensor_trajectory_shared_forest_matches_read_step() {
+        let dir = temp_dir("forest_traj");
+        let mut cfg = SeriesConfig::default();
+        cfg.segment_steps = 4;
+        cfg.max_chain_depth = 8;
+        cfg.min_delta_savings_pct = 0;
+        cfg.view.enabled = false;
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        let n_elems = 80_000usize; // 2 chunks
+        for sid in 0u64..6 {
+            let mut m_bytes = Vec::with_capacity(n_elems * 4);
+            let mut d_bytes = Vec::with_capacity(n_elems * 2);
+            for i in 0..n_elems {
+                let v = (((i % 300) as f32) - 150.0) * 1e-3 + (sid as f32) * 1e-4;
+                m_bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+                let mut db = crate::derived::rne_f32_to_bf16(v.to_bits());
+                if i == 70_000 {
+                    db ^= 0x0001;
+                }
+                d_bytes.extend_from_slice(&db.to_le_bytes());
+            }
+            store
+                .ingest_step_owned(
+                    sid,
+                    vec![
+                        TensorInput {
+                            name: "w".to_string(),
+                            tensor_class: TensorClass::Master,
+                            dtype: DType::F32,
+                            shape: vec![n_elems as u64],
+                            data: m_bytes,
+                        },
+                        TensorInput {
+                            name: "w".to_string(),
+                            tensor_class: TensorClass::Derived,
+                            dtype: DType::BF16,
+                            shape: vec![n_elems as u64],
+                            data: d_bytes,
+                        },
+                    ],
+                    vec![],
+                )
+                .unwrap();
+        }
+        // Steps 0..4 in segment 0; steps 4..6 in WAL
+        let query_steps = [5u64, 1, 3, 5, 0, 4];
+        let traj_m = store
+            .read_tensor_trajectory("w", TensorClass::Master, Some(&query_steps))
+            .unwrap();
+        let traj_d = store
+            .read_tensor_trajectory("w", TensorClass::Derived, Some(&query_steps))
+            .unwrap();
+        assert_eq!(traj_m.len(), query_steps.len());
+        assert_eq!(traj_d.len(), query_steps.len());
+
+        for (idx, &sid) in query_steps.iter().enumerate() {
+            let step = store.read_step(sid).unwrap();
+            let expected_m = step
+                .tensors
+                .iter()
+                .find(|t| t.name == "w" && t.tensor_class == TensorClass::Master)
+                .unwrap();
+            let expected_d = step
+                .tensors
+                .iter()
+                .find(|t| t.name == "w" && t.tensor_class == TensorClass::Derived)
+                .unwrap();
+            assert_eq!(traj_m[idx].0, sid);
+            assert_eq!(traj_m[idx].3, expected_m.data);
+            assert_eq!(traj_d[idx].0, sid);
+            assert_eq!(traj_d[idx].3, expected_d.data);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partition_batches_pairs_master_and_derived_indivisibly() {
+        let metas = vec![
+            TensorBatchMeta {
+                name: "layer1".to_string(),
+                tensor_class: TensorClass::Master,
+                dtype: DType::F32,
+                shape: vec![16],
+                expected_bytes: 64,
+            },
+            TensorBatchMeta {
+                name: "layer0".to_string(),
+                tensor_class: TensorClass::Master,
+                dtype: DType::F32,
+                shape: vec![16],
+                expected_bytes: 64,
+            },
+            TensorBatchMeta {
+                name: "layer2".to_string(),
+                tensor_class: TensorClass::Master,
+                dtype: DType::F32,
+                shape: vec![16],
+                expected_bytes: 64,
+            },
+            TensorBatchMeta {
+                name: "layer1".to_string(),
+                tensor_class: TensorClass::Derived,
+                dtype: DType::BF16,
+                shape: vec![16],
+                expected_bytes: 32,
+            },
+            TensorBatchMeta {
+                name: "layer0".to_string(),
+                tensor_class: TensorClass::Derived,
+                dtype: DType::BF16,
+                shape: vec![16],
+                expected_bytes: 32,
+            },
+            TensorBatchMeta {
+                name: "layer2".to_string(),
+                tensor_class: TensorClass::Derived,
+                dtype: DType::BF16,
+                shape: vec![16],
+                expected_bytes: 32,
+            },
+        ];
+        let mut master_by_name = HashMap::new();
+        master_by_name.insert("layer1", (0, 0));
+        master_by_name.insert("layer0", (1, 1));
+        master_by_name.insert("layer2", (2, 2));
+
+        let indices: Vec<usize> = (0..metas.len()).collect();
+        let batches = partition_index_batches_with_target(&indices, &metas, &master_by_name, true, 100);
+        // Deterministic sort puts layer0 -> layer1 -> layer2, each (Master, Derived) = 96B <= 100B
+        assert_eq!(batches, vec![vec![1, 4], vec![0, 3], vec![2, 5]]);
+    }
+
+    #[test]
+    fn ingest_master_plus_derived_extracts_each_master_once() {
+        struct CountingProvider {
+            metas: Vec<TensorBatchMeta>,
+            payloads: Vec<Arc<Vec<u8>>>,
+            extract_counts: Vec<usize>,
+        }
+        impl BatchTensorProvider for CountingProvider {
+            fn len(&self) -> usize {
+                self.metas.len()
+            }
+            fn meta(&self, idx: usize) -> &TensorBatchMeta {
+                &self.metas[idx]
+            }
+            fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<Arc<Vec<u8>>>> {
+                let mut out = Vec::with_capacity(indices.len());
+                for &idx in indices {
+                    self.extract_counts[idx] += 1;
+                    out.push(Arc::clone(&self.payloads[idx]));
+                }
+                Ok(out)
+            }
+        }
+
+        // 28 tensors * (4 MiB Master F32 + 2 MiB Derived BF16) = 168 MiB > INGEST_BATCH_TARGET_BYTES (96 MiB)
+        let n_tensors = 28usize;
+        let n_elems = 1024 * 1024usize;
+        let mut master_payloads = Vec::with_capacity(n_tensors);
+        let mut derived_payloads = Vec::with_capacity(n_tensors);
+        for t in 0..n_tensors {
+            let val = 0.25f32 + (t as f32) * 0.01;
+            let mb: Vec<u8> = std::iter::repeat_n(val.to_bits().to_le_bytes(), n_elems)
+                .flatten()
+                .collect();
+            let db: Vec<u8> = std::iter::repeat_n(rne_f32_to_bf16(val.to_bits()).to_le_bytes(), n_elems)
+                .flatten()
+                .collect();
+            master_payloads.push(Arc::new(mb));
+            derived_payloads.push(Arc::new(db));
+        }
+
+        // Worst-case input order: all Masters first, then all Deriveds
+        let mut metas = Vec::with_capacity(n_tensors * 2);
+        let mut payloads = Vec::with_capacity(n_tensors * 2);
+        for t in 0..n_tensors {
+            metas.push(TensorBatchMeta {
+                name: format!("layer.{t:02}.weight"),
+                tensor_class: TensorClass::Master,
+                dtype: DType::F32,
+                shape: vec![n_elems as u64],
+                expected_bytes: n_elems * 4,
+            });
+            payloads.push(Arc::clone(&master_payloads[t]));
+        }
+        for t in 0..n_tensors {
+            metas.push(TensorBatchMeta {
+                name: format!("layer.{t:02}.weight"),
+                tensor_class: TensorClass::Derived,
+                dtype: DType::BF16,
+                shape: vec![n_elems as u64],
+                expected_bytes: n_elems * 2,
+            });
+            payloads.push(Arc::clone(&derived_payloads[t]));
+        }
+
+        for (label, direct_threshold) in [("wal", u64::MAX), ("direct", 0u64)] {
+            let dir = temp_dir(&format!("pair_{label}"));
+            let mut cfg = SeriesConfig::default();
+            cfg.view.enabled = false;
+            cfg.exact_zstd_level = 1;
+            cfg.direct_segment_threshold_bytes = direct_threshold;
+            let store = SeriesStore::create(&dir, cfg).unwrap();
+
+            let mut provider = CountingProvider {
+                metas: metas.clone(),
+                payloads: payloads.clone(),
+                extract_counts: vec![0; metas.len()],
+            };
+            store.ingest_step_streaming(0, &mut provider, &[]).unwrap();
+
+            for idx in 0..metas.len() {
+                assert_eq!(
+                    provider.extract_counts[idx], 1,
+                    "mode={label} tensor idx {idx} ({:?} {}) extracted {} times != 1",
+                    metas[idx].tensor_class, metas[idx].name, provider.extract_counts[idx]
+                );
+            }
+
+            let step0 = store.read_step(0).unwrap();
+            assert_eq!(step0.tensors.len(), n_tensors * 2);
+            for t in 0..n_tensors {
+                let name = format!("layer.{t:02}.weight");
+                let m = step0
+                    .tensors
+                    .iter()
+                    .find(|x| x.name == name && x.tensor_class == TensorClass::Master)
+                    .unwrap();
+                let d = step0
+                    .tensors
+                    .iter()
+                    .find(|x| x.name == name && x.tensor_class == TensorClass::Derived)
+                    .unwrap();
+                assert_eq!(m.data, *master_payloads[t]);
+                assert_eq!(d.data, *derived_payloads[t]);
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn exact_prev_cache_scan_resistant_sequential_scan_100pct_pinned_hit_rate() {
+        let dir = temp_dir("scan_resistant");
+        let mut cfg = SeriesConfig::default();
+        cfg.segment_steps = 16;
+        cfg.max_chain_depth = 8;
+        cfg.min_delta_savings_pct = 0;
+        cfg.view.enabled = false;
+        // Budget = 1024B; 8 Masters * 256B = 2048B = 2 * max_bytes -> pins 4, spills 4
+        cfg.exact_cache_budget = CacheBudget::Bytes(1024);
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        let n_elems = 64usize; // 256B F32
+        let mut step_payloads: Vec<Vec<Vec<u8>>> = Vec::new();
+        for step in 0u64..5 {
+            let mut inputs = Vec::new();
+            let mut per_step = Vec::new();
+            for t in 0..8usize {
+                let data: Vec<u8> = (0..n_elems)
+                    .flat_map(|i| (((i + t * 10) as f32) * 1e-3 + (step as f32) * 1e-4).to_bits().to_le_bytes())
+                    .collect();
+                per_step.push(data.clone());
+                inputs.push(TensorInput {
+                    name: format!("w{t}"),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![n_elems as u64],
+                    data,
+                });
+            }
+            step_payloads.push(per_step);
+            store.ingest_step_owned(step, inputs, vec![]).unwrap();
+        }
+        store.flush().unwrap();
+
+        let blocks = store.inspect_blocks();
+        for step in 1u64..=4 {
+            // Pinned first 4 tensors (tids 0..4) achieve 100% SUB_PREV hit rate!
+            for tid in 0u32..4 {
+                let b = blocks
+                    .iter()
+                    .find(|x| x.0 == step && x.1 == tid && x.2 == TensorClass::Master)
+                    .unwrap();
+                assert_eq!(b.3, PredMode::SubPrev, "pinned tid={tid} step={step}");
+                assert_eq!(b.4, step as u8);
+            }
+            // Spilled 4 tensors (tids 4..8) stay on SUB_KEYFRAME (depth=1) without thrashing pinned entries
+            for tid in 4u32..8 {
+                let b = blocks
+                    .iter()
+                    .find(|x| x.0 == step && x.1 == tid && x.2 == TensorClass::Master)
+                    .unwrap();
+                assert_eq!(b.3, PredMode::SubKeyframe, "spilled tid={tid} step={step}");
+                assert_eq!(b.4, 1);
+            }
+        }
+        for step in 0u64..5 {
+            let rd = store.read_step(step).unwrap();
+            for t in 0..8usize {
+                let name = format!("w{t}");
+                let got = rd.tensors.iter().find(|x| x.name == name).unwrap();
+                assert_eq!(got.data, step_payloads[step as usize][t]);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_prev_cache_sweeps_stale_names_and_enforces_priority() {
+        let mut cache = PriorityByteLruCache::new_scan_resistant(20);
+        // Pin two Master (priority 0) items filling 20/20 bytes
+        assert!(cache.insert_with_priority(1u32, 0, 10, vec![1u8; 10]));
+        assert!(cache.insert_with_priority(2u32, 0, 10, vec![2u8; 10]));
+        // Third Master must NOT evict pinned Master (scan-resistant)
+        assert!(!cache.insert_with_priority(3u32, 0, 10, vec![3u8; 10]));
+        assert!(cache.get(&1).is_some());
+        assert!(cache.get(&2).is_some());
+        assert_eq!(cache.used_bytes(), 20);
+
+        // Lower priority V (1) does not evict Master (0), but Master (0) DOES evict V (1)
+        cache.clear();
+        assert!(cache.insert_with_priority(10u32, 0, 10, vec![10u8; 10]));
+        assert!(cache.insert_with_priority(11u32, 1, 10, vec![11u8; 10]));
+        assert!(!cache.insert_with_priority(12u32, 1, 10, vec![12u8; 10])); // V cannot evict Master or pinned V
+        assert!(cache.insert_with_priority(13u32, 0, 10, vec![13u8; 10])); // Master evicts V (11)
+        assert!(cache.get(&10).is_some());
+        assert!(cache.get(&11).is_none());
+        assert!(cache.get(&13).is_some());
+        assert!(cache.used_bytes() <= 20);
+
+        // retain_keys sweeps unseen keys
+        let keep: HashSet<u32> = [13u32].into_iter().collect();
+        cache.retain_keys(&keep);
+        assert_eq!(cache.used_bytes(), 10);
+        assert!(cache.get(&10).is_none());
+        assert!(cache.insert_with_priority(14u32, 0, 10, vec![14u8; 10]));
+
+        // End-to-end LoRA adapter swap: step 0 fills cache with lora_a_*, step 1 swaps to lora_b_*,
+        // stale sweep evicts lora_a_* so lora_b_* gets admitted and hits SUB_PREV at step 2!
+        let dir = temp_dir("lora_sweep");
+        let mut cfg = SeriesConfig::default();
+        cfg.segment_steps = 8;
+        cfg.min_delta_savings_pct = 0;
+        cfg.view.enabled = false;
+        cfg.exact_cache_budget = CacheBudget::Bytes(1024); // fits exactly 4 * 256B
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        let mk_tensors = |prefix: &str, step: u64| -> Vec<TensorInput> {
+            (0..4usize)
+                .map(|i| TensorInput {
+                    name: format!("{prefix}_{i}"),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![64],
+                    data: (0..64)
+                        .flat_map(|j| (((j + i) as f32) * 1e-3 + (step as f32) * 1e-4).to_bits().to_le_bytes())
+                        .collect(),
+                })
+                .collect()
+        };
+
+        store.ingest_step_owned(0, mk_tensors("lora_a", 0), vec![]).unwrap();
+        store.ingest_step_owned(1, mk_tensors("lora_b", 1), vec![]).unwrap();
+        store.ingest_step_owned(2, mk_tensors("lora_b", 2), vec![]).unwrap();
+
+        let step2_blocks: Vec<_> = store
+            .inspect_blocks()
+            .into_iter()
+            .filter(|b| b.0 == 2)
+            .collect();
+        assert_eq!(step2_blocks.len(), 4);
+        for b in step2_blocks {
+            assert_eq!(b.3, PredMode::SubPrev);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }

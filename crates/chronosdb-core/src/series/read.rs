@@ -1,0 +1,1430 @@
+//! Step, weight, view, summary, slice, trajectory, and verification read paths.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+
+use rayon::prelude::*;
+
+use crate::block::{decode_block, decode_block_in_place};
+use crate::error::{ChronosError, Result};
+use crate::manifest::SeriesManifest;
+use crate::segment::{
+    is_weights_section_class, SegBlockEntry, SegSmallEntry, SegSummaryEntry, SegViewEntry,
+    SegmentReader, SEC_OPTIMIZER, SEC_SMALL, SEC_SUMMARY, SEC_VIEW, SEC_WEIGHTS,
+};
+use crate::summary::TensorSummary;
+use crate::types::{DType, DerivedRule, PredMode, TensorClass};
+use crate::view::decode_view_unit;
+use crate::wal::{scan_wal, WAL_FILENAME};
+use crate::wire::SmallRecord;
+
+use super::forest::{
+    materialize_derived_chunk_bytes, materialize_derived_slice_bytes, TargetBinding,
+    TensorForestPlan,
+};
+use super::{
+    SeriesState, SeriesStore, StepData, StepLoc, StorageBreakdown, TensorInput, VerifyReport,
+    ViewOutput,
+};
+
+impl SeriesState {
+    pub(super) fn read_wal_slice(&self, offset: u64, total_len: u64) -> Result<Vec<u8>> {
+        let file = self.wal_file_ro.as_ref().ok_or_else(|| {
+            ChronosError::InvalidState("WAL file handle not initialized".to_string())
+        })?;
+        let len_usize = usize::try_from(total_len)
+            .map_err(|_| ChronosError::CorruptBlock("WAL slice len overflows usize".to_string()))?;
+        crate::segment::read_exact_at(file, offset, len_usize)
+    }
+
+    pub(super) fn get_block_entry(
+        &self,
+        step_id: u64,
+        tensor_id: u32,
+        tensor_class: TensorClass,
+    ) -> Result<(&SegBlockEntry, StepLoc)> {
+        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
+            ChronosError::InvalidState(format!("step {step_id} not found in series"))
+        })?;
+        match loc {
+            StepLoc::Segment(seg_id) => {
+                let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                    ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                })?;
+                let entry = seg
+                    .find_block(step_id, tensor_id, tensor_class)
+                    .ok_or_else(|| {
+                        ChronosError::InvalidState(format!(
+                            "block (step={step_id}, tensor_id={tensor_id}, {tensor_class:?}) not found in segment {seg_id}"
+                        ))
+                    })?;
+                Ok((entry, loc))
+            }
+            StepLoc::Wal => {
+                let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
+                    ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
+                })?;
+                let entry = wstep
+                    .blocks
+                    .iter()
+                    .find(|b| {
+                        b.step_id == step_id
+                            && b.tensor_id == tensor_id
+                            && b.tensor_class == tensor_class
+                    })
+                    .ok_or_else(|| {
+                        ChronosError::InvalidState(format!(
+                            "block (step={step_id}, tensor_id={tensor_id}, {tensor_class:?}) not found in WAL"
+                        ))
+                    })?;
+                Ok((entry, loc))
+            }
+        }
+    }
+
+    pub(super) fn read_entry_bytes(&self, loc: StepLoc, offset: u64, total_len: u64) -> Result<Vec<u8>> {
+        match loc {
+            StepLoc::Segment(seg_id) => {
+                let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                    ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                })?;
+                seg.read_slice(offset, total_len)
+            }
+            StepLoc::Wal => self.read_wal_slice(offset, total_len),
+        }
+    }
+
+    pub(super) fn step_blocks(&self, step_id: u64) -> Result<(Vec<SegBlockEntry>, StepLoc)> {
+        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
+            ChronosError::InvalidState(format!("step {step_id} not found in series"))
+        })?;
+        match loc {
+            StepLoc::Segment(seg_id) => {
+                let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                    ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                })?;
+                Ok((seg.step_blocks(step_id).into_iter().cloned().collect(), loc))
+            }
+            StepLoc::Wal => {
+                let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
+                    ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
+                })?;
+                Ok((wstep.blocks.clone(), loc))
+            }
+        }
+    }
+
+    pub(super) fn step_smalls(&self, step_id: u64) -> Result<(Vec<SegSmallEntry>, StepLoc)> {
+        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
+            ChronosError::InvalidState(format!("step {step_id} not found in series"))
+        })?;
+        match loc {
+            StepLoc::Segment(seg_id) => {
+                let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                    ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                })?;
+                Ok((seg.step_smalls(step_id).into_iter().cloned().collect(), loc))
+            }
+            StepLoc::Wal => {
+                let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
+                    ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
+                })?;
+                Ok((wstep.smalls.clone(), loc))
+            }
+        }
+    }
+
+    pub(super) fn step_summaries(&self, step_id: u64) -> Result<(Vec<SegSummaryEntry>, StepLoc)> {
+        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
+            ChronosError::InvalidState(format!("step {step_id} not found in series"))
+        })?;
+        match loc {
+            StepLoc::Segment(seg_id) => {
+                let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                    ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                })?;
+                Ok((seg.step_summaries(step_id).into_iter().cloned().collect(), loc))
+            }
+            StepLoc::Wal => {
+                let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
+                    ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
+                })?;
+                Ok((wstep.summaries.clone(), loc))
+            }
+        }
+    }
+
+    pub(super) fn step_views(&self, step_id: u64) -> Result<(Vec<SegViewEntry>, StepLoc)> {
+        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
+            ChronosError::InvalidState(format!("step {step_id} not found in series"))
+        })?;
+        match loc {
+            StepLoc::Segment(seg_id) => {
+                let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                    ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                })?;
+                Ok((seg.step_views(step_id).into_iter().cloned().collect(), loc))
+            }
+            StepLoc::Wal => {
+                let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
+                    ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
+                })?;
+                Ok((wstep.views.clone(), loc))
+            }
+        }
+    }
+
+    pub(super) fn get_view_entry(&self, step_id: u64, tensor_id: u32) -> Result<(&SegViewEntry, StepLoc)> {
+        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
+            ChronosError::InvalidState(format!("step {step_id} not found in series"))
+        })?;
+        match loc {
+            StepLoc::Segment(seg_id) => {
+                let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                    ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                })?;
+                let entry = seg.find_view(step_id, tensor_id).ok_or_else(|| {
+                    ChronosError::CorruptBlock(format!(
+                        "ViewUnit (step={step_id}, tensor_id={tensor_id}) missing in segment {seg_id}"
+                    ))
+                })?;
+                Ok((entry, loc))
+            }
+            StepLoc::Wal => {
+                let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
+                    ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
+                })?;
+                let entry = wstep
+                    .views
+                    .iter()
+                    .find(|v| v.step_id == step_id && v.tensor_id == tensor_id)
+                    .ok_or_else(|| {
+                        ChronosError::CorruptBlock(format!(
+                            "ViewUnit (step={step_id}, tensor_id={tensor_id}) missing in WAL"
+                        ))
+                    })?;
+                Ok((entry, loc))
+            }
+        }
+    }
+
+    pub(super) fn read_and_validate_block(
+        &self,
+        cur_step: u64,
+        cur_tid: u32,
+        cur_class: TensorClass,
+    ) -> Result<(SegBlockEntry, Vec<u8>, crate::wire::BlockHeader, usize)> {
+        let (entry_ref, loc) = self.get_block_entry(cur_step, cur_tid, cur_class)?;
+        let entry = entry_ref.clone();
+        let raw_block = self.read_entry_bytes(loc, entry.file_offset, entry.total_len)?;
+
+        let (hdr, _) = crate::wire::BlockHeader::decode(&raw_block)?;
+        if hdr.step_id != cur_step || hdr.tensor_id != cur_tid || hdr.tensor_class != cur_class {
+            return Err(ChronosError::CorruptBlock(
+                "BlockHeader identity mismatch vs index entry".to_string(),
+            ));
+        }
+        let cur_schema = self.manifest.tensor_by_id(cur_tid).ok_or_else(|| {
+            ChronosError::CorruptBlock(format!("unknown tensor_id {cur_tid}"))
+        })?;
+        let expected_cur_elems = cur_schema.n_elems()?;
+        if hdr.dtype != cur_schema.dtype || hdr.n_elems != expected_cur_elems {
+            return Err(ChronosError::CorruptBlock(format!(
+                "BlockHeader schema mismatch for tensor_id {cur_tid}: hdr=({:?}, {}) vs manifest=({:?}, {})",
+                hdr.dtype, hdr.n_elems, cur_schema.dtype, expected_cur_elems
+            )));
+        }
+        let expected_cur_bytes = cur_schema.byte_len()?;
+        Ok((entry, raw_block, hdr, expected_cur_bytes))
+    }
+
+    pub(super) fn find_derived_master_entry(
+        &self,
+        step_id: u64,
+        derived_schema_name: &str,
+    ) -> Result<u32> {
+        let (step_blks, _) = self.step_blocks(step_id)?;
+        step_blks
+            .into_iter()
+            .find(|b| {
+                b.tensor_class == TensorClass::Master
+                    && self
+                        .manifest
+                        .tensor_by_id(b.tensor_id)
+                        .is_some_and(|s| s.name == derived_schema_name)
+            })
+            .map(|b| b.tensor_id)
+            .ok_or_else(|| {
+                ChronosError::CorruptBlock(format!(
+                    "DERIVED_RNE block '{derived_schema_name}' at step {step_id} missing matching Master",
+                ))
+            })
+    }
+
+    /// Decodes a single exact tensor block (`SUB_PREV`/`SUB_KEYFRAME`/`DERIVED_RNE`) strictly
+    /// in place along its chain (`0 -> ... -> k`) using a single allocation (no intermediate memo clones).
+    pub(super) fn decode_tensor_chain(
+        &self,
+        step_id: u64,
+        tensor_id: u32,
+        tensor_class: TensorClass,
+    ) -> Result<Vec<u8>> {
+        let schema = self.manifest.tensor_by_id(tensor_id).ok_or_else(|| {
+            ChronosError::CorruptBlock(format!("unknown tensor_id {tensor_id} in manifest"))
+        })?;
+        let expected_bytes = schema.byte_len()?;
+
+        let mut chain: Vec<(u64, u32, usize, Vec<u8>)> = Vec::new();
+        let mut visited: HashSet<(u64, u32, TensorClass)> = HashSet::new();
+        let mut cur_step = step_id;
+        let cur_tid = tensor_id;
+        let cur_class = tensor_class;
+
+        let mut acc_buf: Option<Vec<u8>> = loop {
+            if !visited.insert((cur_step, cur_tid, cur_class)) {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "cycle in exact block dependency chain at step={cur_step}, tensor_id={cur_tid}"
+                )));
+            }
+            if chain.len() > (self.manifest.max_chain_depth as usize) + 2 {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "exact block chain exceeded max_chain_depth {}",
+                    self.manifest.max_chain_depth
+                )));
+            }
+
+            let (entry, raw_block, hdr, expected_cur_bytes) =
+                self.read_and_validate_block(cur_step, cur_tid, cur_class)?;
+
+            if hdr.derived_rule != DerivedRule::None {
+                let cur_name = self
+                    .manifest
+                    .tensor_by_id(cur_tid)
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("");
+                let master_tid = self.find_derived_master_entry(cur_step, cur_name)?;
+                let master_bytes =
+                    self.decode_tensor_chain(cur_step, master_tid, TensorClass::Master)?;
+                let (_, decoded) = decode_block(&raw_block, Some(&master_bytes), None)?;
+                if decoded.len() != expected_cur_bytes {
+                    return Err(ChronosError::CorruptBlock(format!(
+                        "decoded derived block len {} != expected {expected_cur_bytes}",
+                        decoded.len()
+                    )));
+                }
+                break Some(decoded);
+            }
+
+            match entry.pred_mode {
+                PredMode::None => {
+                    chain.push((cur_step, cur_tid, expected_cur_bytes, raw_block));
+                    break None;
+                }
+                PredMode::SubPrev | PredMode::SubKeyframe => {
+                    let ref_step = entry.ref_step_id;
+                    chain.push((cur_step, cur_tid, expected_cur_bytes, raw_block));
+                    cur_step = ref_step;
+                }
+            }
+        };
+
+        let mut iter = chain.into_iter().rev();
+        if acc_buf.is_none() {
+            if let Some((s_id, t_id, exp_bytes, raw0)) = iter.next() {
+                let (hdr, decoded) = decode_block(&raw0, None, None)?;
+                if decoded.len() != exp_bytes {
+                    return Err(ChronosError::CorruptBlock(format!(
+                        "decoded block len {} != manifest schema len {exp_bytes}",
+                        decoded.len()
+                    )));
+                }
+                if hdr.step_id != s_id || hdr.tensor_id != t_id {
+                    return Err(ChronosError::CorruptBlock(
+                        "decoded BlockHeader identity mismatch".to_string(),
+                    ));
+                }
+                acc_buf = Some(decoded);
+            }
+        }
+
+        let mut buf = acc_buf.ok_or_else(|| {
+            ChronosError::CorruptBlock("empty decode chain".to_string())
+        })?;
+        for (s_id, t_id, exp_bytes, raw_link) in iter {
+            let hdr = decode_block_in_place(&raw_link, &mut buf, None)?;
+            if buf.len() != exp_bytes {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "decoded block len {} != manifest schema len {exp_bytes}",
+                    buf.len()
+                )));
+            }
+            if hdr.step_id != s_id || hdr.tensor_id != t_id {
+                return Err(ChronosError::CorruptBlock(
+                    "decoded BlockHeader identity mismatch".to_string(),
+                ));
+            }
+        }
+
+        if buf.len() != expected_bytes {
+            return Err(ChronosError::CorruptBlock(format!(
+                "decoded byte len {} != expected {expected_bytes}",
+                buf.len()
+            )));
+        }
+        Ok(buf)
+    }
+
+    /// Decodes a single exact tensor block (resolving `SUB_PREV`/`SUB_KEYFRAME` or `DERIVED_RNE`)
+    /// using iterative chain walking and caller `memo` without retaining intermediate ancestor steps (`US-10`).
+    pub(super) fn decode_block_cached(
+        &self,
+        step_id: u64,
+        tensor_id: u32,
+        tensor_class: TensorClass,
+        memo: &mut HashMap<(u64, u32, TensorClass), Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        if let Some(cached) = memo.get(&(step_id, tensor_id, tensor_class)) {
+            return Ok(cached.clone());
+        }
+
+        let schema = self.manifest.tensor_by_id(tensor_id).ok_or_else(|| {
+            ChronosError::CorruptBlock(format!("unknown tensor_id {tensor_id} in manifest"))
+        })?;
+        let expected_bytes = schema.byte_len()?;
+
+        // Walk dependency chain iteratively to prevent deep-recursion stack overflow
+        let mut chain: Vec<(u64, u32, usize, Vec<u8>)> = Vec::new();
+        let mut visited: HashSet<(u64, u32, TensorClass)> = HashSet::new();
+        let mut cur_step = step_id;
+        let cur_tid = tensor_id;
+        let cur_class = tensor_class;
+
+        let mut acc_buf: Option<Vec<u8>> = loop {
+            if let Some(hit) = memo.get(&(cur_step, cur_tid, cur_class)) {
+                break Some(hit.clone());
+            }
+            if !visited.insert((cur_step, cur_tid, cur_class)) {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "cycle in exact block dependency chain at step={cur_step}, tensor_id={cur_tid}"
+                )));
+            }
+            if chain.len() > (self.manifest.max_chain_depth as usize) + 2 {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "exact block chain exceeded max_chain_depth {}",
+                    self.manifest.max_chain_depth
+                )));
+            }
+
+            let (entry, raw_block, hdr, expected_cur_bytes) =
+                self.read_and_validate_block(cur_step, cur_tid, cur_class)?;
+
+            if hdr.derived_rule != DerivedRule::None {
+                let cur_name = self
+                    .manifest
+                    .tensor_by_id(cur_tid)
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("");
+                let master_tid = self.find_derived_master_entry(cur_step, cur_name)?;
+                let master_bytes =
+                    self.decode_block_cached(cur_step, master_tid, TensorClass::Master, memo)?;
+                let (_, decoded) = decode_block(&raw_block, Some(&master_bytes), None)?;
+                if decoded.len() != expected_cur_bytes {
+                    return Err(ChronosError::CorruptBlock(format!(
+                        "decoded derived block len {} != expected {expected_cur_bytes}",
+                        decoded.len()
+                    )));
+                }
+                memo.insert((cur_step, cur_tid, cur_class), decoded.clone());
+                break Some(decoded);
+            }
+
+            match entry.pred_mode {
+                PredMode::None => {
+                    chain.push((cur_step, cur_tid, expected_cur_bytes, raw_block));
+                    break None;
+                }
+                PredMode::SubPrev | PredMode::SubKeyframe => {
+                    let ref_step = entry.ref_step_id;
+                    chain.push((cur_step, cur_tid, expected_cur_bytes, raw_block));
+                    cur_step = ref_step;
+                }
+            }
+        };
+
+        let mut iter = chain.into_iter().rev();
+        if acc_buf.is_none() {
+            if let Some((s_id, t_id, exp_bytes, raw0)) = iter.next() {
+                let (hdr, decoded) = decode_block(&raw0, None, None)?;
+                if decoded.len() != exp_bytes {
+                    return Err(ChronosError::CorruptBlock(format!(
+                        "decoded block len {} != manifest schema len {exp_bytes}",
+                        decoded.len()
+                    )));
+                }
+                if hdr.step_id != s_id || hdr.tensor_id != t_id {
+                    return Err(ChronosError::CorruptBlock(
+                        "decoded BlockHeader identity mismatch".to_string(),
+                    ));
+                }
+                acc_buf = Some(decoded);
+            }
+        }
+
+        let mut buf = acc_buf.ok_or_else(|| {
+            ChronosError::CorruptBlock("empty decode chain".to_string())
+        })?;
+        for (s_id, t_id, exp_bytes, raw_link) in iter {
+            let hdr = decode_block_in_place(&raw_link, &mut buf, None)?;
+            if buf.len() != exp_bytes {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "decoded block len {} != manifest schema len {exp_bytes}",
+                    buf.len()
+                )));
+            }
+            if hdr.step_id != s_id || hdr.tensor_id != t_id {
+                return Err(ChronosError::CorruptBlock(
+                    "decoded BlockHeader identity mismatch".to_string(),
+                ));
+            }
+        }
+
+        if buf.len() != expected_bytes {
+            return Err(ChronosError::CorruptBlock(format!(
+                "decoded byte len {} != expected {expected_bytes}",
+                buf.len()
+            )));
+        }
+        memo.insert((step_id, tensor_id, tensor_class), buf.clone());
+        Ok(buf)
+    }
+
+    /// Decodes a single `ViewUnit` (`CKVW`) resolving its `ref_step_id` keyframe chain iteratively.
+    pub(super) fn decode_view_cached(
+        &self,
+        step_id: u64,
+        tensor_id: u32,
+        memo: &mut HashMap<(u64, u32), Vec<f32>>,
+    ) -> Result<Vec<f32>> {
+        if let Some(cached) = memo.get(&(step_id, tensor_id)) {
+            return Ok(cached.clone());
+        }
+
+        let max_chain = (self.manifest.view_config.view_keyframe as usize).max(1024);
+        let mut chain: Vec<(u64, u32, SegViewEntry, Vec<u8>)> = Vec::new();
+        let mut visited: HashSet<(u64, u32)> = HashSet::new();
+        let mut cur_step = step_id;
+
+        let base_w_hat: Option<Vec<f32>> = loop {
+            if let Some(hit) = memo.get(&(cur_step, tensor_id)) {
+                break Some(hit.clone());
+            }
+            if !visited.insert((cur_step, tensor_id)) {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "cycle in ViewUnit chain at step={cur_step}, tensor_id={tensor_id}"
+                )));
+            }
+            if chain.len() > max_chain {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "ViewUnit chain exceeded safety limit {max_chain}"
+                )));
+            }
+            let (entry_ref, loc) = self.get_view_entry(cur_step, tensor_id)?;
+            let entry = entry_ref.clone();
+            let raw_unit = self.read_entry_bytes(loc, entry.file_offset, entry.total_len)?;
+            let next_ref = entry.ref_step_id;
+            chain.push((cur_step, tensor_id, entry, raw_unit));
+            if next_ref == u64::MAX {
+                break None;
+            }
+            cur_step = next_ref;
+        };
+
+        let schema = self.manifest.tensor_by_id(tensor_id).ok_or_else(|| {
+            ChronosError::CorruptBlock(format!("unknown view tensor_id {tensor_id}"))
+        })?;
+        let expected_elems = usize::try_from(schema.n_elems()?)
+            .map_err(|_| ChronosError::CorruptBlock("view n_elems overflows usize".to_string()))?;
+
+        let mut acc_prev = base_w_hat;
+        for (s_id, t_id, entry, raw_unit) in chain.into_iter().rev() {
+            let (vhdr, w_hat) = decode_view_unit(&raw_unit, acc_prev.as_deref())?;
+            if vhdr.step_id != s_id
+                || vhdr.tensor_id != t_id
+                || vhdr.ref_step_id != entry.ref_step_id
+            {
+                return Err(ChronosError::CorruptBlock(
+                    "ViewHeader does not match segment/WAL view index entry".to_string(),
+                ));
+            }
+            if w_hat.len() != expected_elems {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "ViewUnit decoded {} elems != schema {expected_elems}",
+                    w_hat.len()
+                )));
+            }
+            memo.insert((s_id, t_id), w_hat.clone());
+            acc_prev = Some(w_hat);
+        }
+
+        acc_prev.ok_or_else(|| ChronosError::CorruptBlock("empty view decode chain".to_string()))
+    }
+
+    pub(super) fn decode_tensor_slice_state(
+        &self,
+        step_id: u64,
+        tensor_name: &str,
+        tensor_class: TensorClass,
+        elem_start: u64,
+        elem_end: u64,
+    ) -> Result<(DType, Vec<u64>, Vec<u8>)> {
+        let (blocks, _loc) = self.step_blocks(step_id)?;
+        let mut target_entry: Option<SegBlockEntry> = None;
+        let mut master_entry: Option<SegBlockEntry> = None;
+        for b in blocks {
+            if self
+                .manifest
+                .tensor_by_id(b.tensor_id)
+                .is_some_and(|s| s.name == tensor_name)
+            {
+                if b.tensor_class == tensor_class && target_entry.is_none() {
+                    target_entry = Some(b.clone());
+                }
+                if b.tensor_class == TensorClass::Master && master_entry.is_none() {
+                    master_entry = Some(b);
+                }
+            }
+        }
+        let target_entry = target_entry.ok_or_else(|| {
+            ChronosError::InvalidState(format!(
+                "tensor ({tensor_name:?}, {tensor_class:?}) not found at step {step_id}"
+            ))
+        })?;
+        let schema = self
+            .manifest
+            .tensor_by_id(target_entry.tensor_id)
+            .ok_or_else(|| {
+                ChronosError::CorruptBlock(format!("unknown tensor_id {}", target_entry.tensor_id))
+            })?;
+        let total_elems = schema.n_elems()?;
+        if elem_start > elem_end || elem_end > total_elems {
+            return Err(ChronosError::InvalidState(format!(
+                "slice [{elem_start}..{elem_end}) out of bounds for tensor '{tensor_name}' ({total_elems} elems)"
+            )));
+        }
+        let elem_size = schema.dtype.byte_size();
+        let slice_elems = usize::try_from(elem_end - elem_start)
+            .map_err(|_| ChronosError::CorruptBlock("slice element count overflows usize".to_string()))?;
+        let slice_bytes = slice_elems
+            .checked_mul(elem_size)
+            .ok_or_else(|| ChronosError::CorruptBlock("slice byte len overflows usize".to_string()))?;
+        if slice_elems == 0 {
+            return Ok((schema.dtype, schema.shape.clone(), Vec::new()));
+        }
+
+        let mut single_hint: HashMap<u64, HashMap<(&str, TensorClass), SegBlockEntry>> =
+            HashMap::with_capacity(1);
+        let mut step_map: HashMap<(&str, TensorClass), SegBlockEntry> = HashMap::with_capacity(2);
+        step_map.insert((schema.name.as_str(), tensor_class), target_entry.clone());
+        if let Some(m_entry) = master_entry {
+            step_map.insert((schema.name.as_str(), TensorClass::Master), m_entry);
+        }
+        single_hint.insert(step_id, step_map);
+
+        let plan = self.build_tensor_forest_plan(
+            tensor_name,
+            tensor_class,
+            &[step_id],
+            Some(&single_hint),
+        )?;
+        match plan {
+            TensorForestPlan::Empty { dtype, shape } => Ok((dtype, shape, Vec::new())),
+            TensorForestPlan::Fallback { dtype, shape, .. } => {
+                let full = self.decode_tensor_chain(step_id, target_entry.tensor_id, tensor_class)?;
+                let byte_start = usize::try_from(elem_start)
+                    .ok()
+                    .and_then(|e| e.checked_mul(elem_size))
+                    .ok_or_else(|| ChronosError::CorruptBlock("slice start overflow".to_string()))?;
+                let byte_end = byte_start
+                    .checked_add(slice_bytes)
+                    .ok_or_else(|| ChronosError::CorruptBlock("slice end overflow".to_string()))?;
+                let sliced = full
+                    .get(byte_start..byte_end)
+                    .ok_or_else(|| ChronosError::CorruptBlock("slice out of bounds".to_string()))?
+                    .to_vec();
+                Ok((dtype, shape, sliced))
+            }
+            chunked @ TensorForestPlan::Chunked { .. } => {
+                let TensorForestPlan::Chunked {
+                    dtype,
+                    ref shape,
+                    ref chunk_elem_counts,
+                    ref chunk_elem_starts,
+                    ..
+                } = chunked
+                else {
+                    unreachable!();
+                };
+                let mut selected_chunks: Vec<(usize, u64, u64)> = Vec::new();
+                for (c_idx, (&cnt, &c_start)) in chunk_elem_counts
+                    .iter()
+                    .zip(chunk_elem_starts.iter())
+                    .enumerate()
+                {
+                    let c_end = c_start + u64::from(cnt);
+                    if c_end > elem_start && c_start < elem_end {
+                        selected_chunks.push((c_idx, c_start, c_end));
+                    }
+                    if c_start >= elem_end {
+                        break;
+                    }
+                }
+
+                let decode_one = |&(c_idx, c_start, c_end): &(usize, u64, u64)| -> Result<Vec<u8>> {
+                    let slice_start = elem_start.max(c_start);
+                    let slice_end = elem_end.min(c_end);
+                    let mut piece: Option<Vec<u8>> = None;
+                    chunked.decode_chunk_forest(c_idx, None, |tb, raw_buf| {
+                        let part = match tb {
+                            TargetBinding::Direct { .. } => {
+                                let local_start =
+                                    usize::try_from(slice_start - c_start).unwrap() * elem_size;
+                                let local_end =
+                                    usize::try_from(slice_end - c_start).unwrap() * elem_size;
+                                raw_buf[local_start..local_end].to_vec()
+                            }
+                            TargetBinding::DerivedRne { parsed, .. } => {
+                                materialize_derived_slice_bytes(
+                                    raw_buf,
+                                    c_start,
+                                    slice_start,
+                                    slice_end,
+                                    parsed,
+                                )
+                            }
+                        };
+                        piece = Some(part);
+                        Ok(())
+                    })?;
+                    piece.ok_or_else(|| {
+                        ChronosError::CorruptBlock("missing target binding in forest slice".to_string())
+                    })
+                };
+
+                let pieces: Vec<Vec<u8>> = if selected_chunks.len() > 1 {
+                    selected_chunks
+                        .par_iter()
+                        .map(decode_one)
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    selected_chunks
+                        .iter()
+                        .map(decode_one)
+                        .collect::<Result<Vec<_>>>()?
+                };
+
+                let mut out = Vec::with_capacity(slice_bytes);
+                for part in pieces {
+                    out.extend_from_slice(&part);
+                }
+                Ok((dtype, shape.clone(), out))
+            }
+        }
+    }
+}
+
+
+impl SeriesStore {
+    /// Reads and bit-exactly reconstructs a complete checkpoint step (`Master`, `Derived`, `M`, `V`, `Buffer`, `SmallRecord`s).
+    pub fn read_step(&self, step_id: u64) -> Result<StepData> {
+        self.wait_async()?;
+        let st = self.state.read().map_err(|_| {
+            ChronosError::InvalidState("state lock poisoned".to_string())
+        })?;
+        let (blocks, _) = st.step_blocks(step_id)?;
+        let (small_entries, small_loc) = st.step_smalls(step_id)?;
+
+        let has_derived = blocks.iter().any(|b| b.tensor_class == TensorClass::Derived);
+        let tensors = if !has_derived {
+            blocks
+                .par_iter()
+                .map(|b| {
+                    let schema = st.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
+                        ChronosError::CorruptBlock(format!("unknown tensor_id {}", b.tensor_id))
+                    })?;
+                    let data = st.decode_tensor_chain(step_id, b.tensor_id, b.tensor_class)?;
+                    Ok(TensorInput {
+                        name: schema.name.clone(),
+                        tensor_class: schema.tensor_class,
+                        dtype: schema.dtype,
+                        shape: schema.shape.clone(),
+                        data,
+                    })
+                })
+                .collect::<Result<Vec<TensorInput>>>()?
+        } else {
+            let non_derived: Vec<(usize, &SegBlockEntry)> = blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.tensor_class != TensorClass::Derived)
+                .collect();
+            let decoded_non = non_derived
+                .par_iter()
+                .map(|&(idx, b)| {
+                    let schema = st.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
+                        ChronosError::CorruptBlock(format!("unknown tensor_id {}", b.tensor_id))
+                    })?;
+                    let data = st.decode_tensor_chain(step_id, b.tensor_id, b.tensor_class)?;
+                    Ok((
+                        idx,
+                        TensorInput {
+                            name: schema.name.clone(),
+                            tensor_class: schema.tensor_class,
+                            dtype: schema.dtype,
+                            shape: schema.shape.clone(),
+                            data,
+                        },
+                    ))
+                })
+                .collect::<Result<Vec<(usize, TensorInput)>>>()?;
+
+            let mut slots: Vec<Option<TensorInput>> = (0..blocks.len()).map(|_| None).collect();
+            for (idx, ti) in decoded_non {
+                slots[idx] = Some(ti);
+            }
+            let master_refs: HashMap<&str, &[u8]> = slots
+                .iter()
+                .filter_map(|s| s.as_ref())
+                .filter(|t| t.tensor_class == TensorClass::Master)
+                .map(|t| (t.name.as_str(), t.data.as_slice()))
+                .collect();
+
+            let derived_list: Vec<(usize, &SegBlockEntry)> = blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.tensor_class == TensorClass::Derived)
+                .collect();
+            let decoded_der = derived_list
+                .par_iter()
+                .map(|&(idx, b)| {
+                    let schema = st.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
+                        ChronosError::CorruptBlock(format!("unknown tensor_id {}", b.tensor_id))
+                    })?;
+                    let (_entry, raw_block, hdr, exp_bytes) =
+                        st.read_and_validate_block(step_id, b.tensor_id, b.tensor_class)?;
+                    let data = if hdr.derived_rule != DerivedRule::None {
+                        let master_bytes = master_refs.get(schema.name.as_str()).ok_or_else(|| {
+                            ChronosError::CorruptBlock(format!(
+                                "DERIVED_RNE block '{}' at step {step_id} missing matching Master",
+                                schema.name
+                            ))
+                        })?;
+                        let (_, dec) = decode_block(&raw_block, Some(master_bytes), None)?;
+                        if dec.len() != exp_bytes {
+                            return Err(ChronosError::CorruptBlock(format!(
+                                "decoded derived block len {} != expected {exp_bytes}",
+                                dec.len()
+                            )));
+                        }
+                        dec
+                    } else {
+                        st.decode_tensor_chain(step_id, b.tensor_id, b.tensor_class)?
+                    };
+                    Ok((
+                        idx,
+                        TensorInput {
+                            name: schema.name.clone(),
+                            tensor_class: schema.tensor_class,
+                            dtype: schema.dtype,
+                            shape: schema.shape.clone(),
+                            data,
+                        },
+                    ))
+                })
+                .collect::<Result<Vec<(usize, TensorInput)>>>()?;
+            for (idx, ti) in decoded_der {
+                slots[idx] = Some(ti);
+            }
+            slots
+                .into_iter()
+                .map(|s| {
+                    s.ok_or_else(|| {
+                        ChronosError::InvalidState("missing decoded tensor slot".to_string())
+                    })
+                })
+                .collect::<Result<Vec<TensorInput>>>()?
+        };
+
+        let mut small_records = Vec::with_capacity(small_entries.len());
+        for se in small_entries {
+            let raw_small = st.read_entry_bytes(small_loc, se.file_offset, se.total_len)?;
+            let (rec, _) = SmallRecord::decode(&raw_small)?;
+            if rec.step_id != step_id || rec.name != se.name {
+                return Err(ChronosError::CorruptBlock(
+                    "SmallRecord metadata mismatch vs index".to_string(),
+                ));
+            }
+            small_records.push(rec);
+        }
+
+        Ok(StepData {
+            step_id,
+            tensors,
+            small_records,
+        })
+    }
+
+    /// Reads ONLY weight-section tensors (`Master`, `Derived`, `Buffer`) across `step_ids` without touching `M` or `V` (`US-04`).
+    pub fn read_weights(&self, step_ids: &[u64]) -> Result<Vec<(u64, Vec<TensorInput>)>> {
+        self.wait_async()?;
+        let st = self.state.read().map_err(|_| {
+            ChronosError::InvalidState("state lock poisoned".to_string())
+        })?;
+        if step_ids.len() <= 1 {
+            let mut out = Vec::with_capacity(step_ids.len());
+            for &sid in step_ids {
+                let (blocks, _) = st.step_blocks(sid)?;
+                let weight_blocks: Vec<SegBlockEntry> = blocks
+                    .into_iter()
+                    .filter(|b| is_weights_section_class(b.tensor_class))
+                    .collect();
+                let items = weight_blocks
+                    .par_iter()
+                    .map(|b| {
+                        let schema = st.manifest.tensor_by_id(b.tensor_id).ok_or_else(|| {
+                            ChronosError::CorruptBlock(format!("unknown tensor_id {}", b.tensor_id))
+                        })?;
+                        let data = st.decode_tensor_chain(sid, b.tensor_id, b.tensor_class)?;
+                        Ok(TensorInput {
+                            name: schema.name.clone(),
+                            tensor_class: schema.tensor_class,
+                            dtype: schema.dtype,
+                            shape: schema.shape.clone(),
+                            data,
+                        })
+                    })
+                    .collect::<Result<Vec<TensorInput>>>()?;
+                out.push((sid, items));
+            }
+            return Ok(out);
+        }
+
+        let mut step_skeletons: Vec<(u64, Vec<Option<TensorInput>>)> =
+            Vec::with_capacity(step_ids.len());
+        let mut by_tensor: BTreeMap<(u32, TensorClass), Vec<(usize, u64, usize)>> = BTreeMap::new();
+        for (step_idx, &sid) in step_ids.iter().enumerate() {
+            let (blocks, _) = st.step_blocks(sid)?;
+            let mut w_count = 0usize;
+            for b in blocks {
+                if !is_weights_section_class(b.tensor_class) {
+                    continue;
+                }
+                let blk_idx = w_count;
+                w_count += 1;
+                by_tensor
+                    .entry((b.tensor_id, b.tensor_class))
+                    .or_default()
+                    .push((step_idx, sid, blk_idx));
+            }
+            step_skeletons.push((sid, (0..w_count).map(|_| None).collect()));
+        }
+
+        let groups: Vec<((u32, TensorClass), Vec<(usize, u64, usize)>)> =
+            by_tensor.into_iter().collect();
+        let decoded_groups = groups
+            .into_par_iter()
+            .map(|((tid, tclass), mut targets)| {
+                let schema = st.manifest.tensor_by_id(tid).ok_or_else(|| {
+                    ChronosError::CorruptBlock(format!("unknown tensor_id {tid}"))
+                })?;
+                targets.sort_by_key(|&(_, sid, _)| sid);
+                let mut local_memo: HashMap<(u64, u32, TensorClass), Vec<u8>> = HashMap::new();
+                let mut out_items = Vec::with_capacity(targets.len());
+                for (step_idx, sid, blk_idx) in targets {
+                    let data = st.decode_block_cached(sid, tid, tclass, &mut local_memo)?;
+                    local_memo.retain(|&(cached_sid, _, _), _| cached_sid == sid);
+                    out_items.push((
+                        step_idx,
+                        blk_idx,
+                        TensorInput {
+                            name: schema.name.clone(),
+                            tensor_class: schema.tensor_class,
+                            dtype: schema.dtype,
+                            shape: schema.shape.clone(),
+                            data,
+                        },
+                    ));
+                }
+                Ok(out_items)
+            })
+            .collect::<Result<Vec<Vec<(usize, usize, TensorInput)>>>>()?;
+
+        for grp in decoded_groups {
+            for (step_idx, blk_idx, item) in grp {
+                step_skeletons[step_idx].1[blk_idx] = Some(item);
+            }
+        }
+
+        let mut out = Vec::with_capacity(step_skeletons.len());
+        for (sid, slots) in step_skeletons {
+            let items = slots
+                .into_iter()
+                .map(|s| {
+                    s.ok_or_else(|| {
+                        ChronosError::InvalidState("missing decoded weight tensor slot".to_string())
+                    })
+                })
+                .collect::<Result<Vec<TensorInput>>>()?;
+            out.push((sid, items));
+        }
+        Ok(out)
+    }
+
+    /// Reads ONLY `ViewUnit` (`CKVW`) Section 1 data as `f32` arrays without touching `M`, `V`, or exact chains (`US-04`).
+    pub fn read_view(
+        &self,
+        step_ids: Option<&[u64]>,
+        tensor_names: Option<&[String]>,
+    ) -> Result<Vec<(u64, Vec<ViewOutput>)>> {
+        self.wait_async()?;
+        let st = self.state.read().map_err(|_| {
+            ChronosError::InvalidState("state lock poisoned".to_string())
+        })?;
+        let target_steps: Vec<u64> = match step_ids {
+            Some(s) => s.to_vec(),
+            None => st.step_ids(),
+        };
+        let filter_set: Option<HashSet<&str>> =
+            tensor_names.map(|names| names.iter().map(String::as_str).collect());
+
+        let mut memo: HashMap<(u64, u32), Vec<f32>> = HashMap::new();
+        let mut out = Vec::with_capacity(target_steps.len());
+
+        for sid in target_steps {
+            let (views, _) = st.step_views(sid)?;
+            let mut step_out = Vec::new();
+            for v in views {
+                let schema = st.manifest.tensor_by_id(v.tensor_id).ok_or_else(|| {
+                    ChronosError::CorruptBlock(format!("unknown view tensor_id {}", v.tensor_id))
+                })?;
+                if let Some(ref fset) = filter_set {
+                    if !fset.contains(schema.name.as_str()) {
+                        continue;
+                    }
+                }
+                let data = st.decode_view_cached(sid, v.tensor_id, &mut memo)?;
+                step_out.push(ViewOutput {
+                    name: schema.name.clone(),
+                    tensor_id: v.tensor_id,
+                    shape: schema.shape.clone(),
+                    data,
+                });
+            }
+            out.push((sid, step_out));
+        }
+        Ok(out)
+    }
+
+    /// Reads ONLY `TensorSummary` (`CKSU`) Section 0 records without decompressing any tensor weights or optimizer states (`US-04`).
+    pub fn read_summary(
+        &self,
+        step_ids: Option<&[u64]>,
+        tensor_names: Option<&[String]>,
+    ) -> Result<Vec<(u64, Vec<(String, TensorSummary)>)>> {
+        self.wait_async()?;
+        let st = self.state.read().map_err(|_| {
+            ChronosError::InvalidState("state lock poisoned".to_string())
+        })?;
+        let target_steps: Vec<u64> = match step_ids {
+            Some(s) => s.to_vec(),
+            None => st.step_ids(),
+        };
+        let filter_set: Option<HashSet<&str>> =
+            tensor_names.map(|names| names.iter().map(String::as_str).collect());
+
+        let mut seg_summary_cache: HashMap<u32, (u64, Vec<u8>)> = HashMap::new();
+        let mut out = Vec::with_capacity(target_steps.len());
+        for sid in target_steps {
+            let (entries, loc) = st.step_summaries(sid)?;
+            let mut step_out = Vec::new();
+            for se in entries {
+                let schema = st.manifest.tensor_by_id(se.tensor_id).ok_or_else(|| {
+                    ChronosError::CorruptBlock(format!("unknown summary tensor_id {}", se.tensor_id))
+                })?;
+                if let Some(ref fset) = filter_set {
+                    if !fset.contains(schema.name.as_str()) {
+                        continue;
+                    }
+                }
+                let sum = match loc {
+                    StepLoc::Segment(seg_id) => {
+                        if !seg_summary_cache.contains_key(&seg_id) {
+                            let seg = st.segments.get(&seg_id).ok_or_else(|| {
+                                ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                            })?;
+                            seg_summary_cache.insert(seg_id, seg.read_summary_section()?);
+                        }
+                        let (sec_off, sec_bytes) = &seg_summary_cache[&seg_id];
+                        let rel_off_u64 = se.file_offset.checked_sub(*sec_off).ok_or_else(|| {
+                            ChronosError::CorruptBlock("summary offset precedes Section 0".to_string())
+                        })?;
+                        let rel_off = usize::try_from(rel_off_u64)
+                            .map_err(|_| ChronosError::CorruptBlock("summary offset overflow".to_string()))?;
+                        let len = usize::try_from(se.total_len)
+                            .map_err(|_| ChronosError::CorruptBlock("summary len overflow".to_string()))?;
+                        let end = rel_off.checked_add(len).ok_or_else(|| {
+                            ChronosError::CorruptBlock("summary slice end overflow".to_string())
+                        })?;
+                        let slice = sec_bytes.get(rel_off..end).ok_or_else(|| {
+                            ChronosError::CorruptBlock("summary entry outside Section 0".to_string())
+                        })?;
+                        TensorSummary::decode(slice)?
+                    }
+                    StepLoc::Wal => {
+                        let raw = st.read_entry_bytes(loc, se.file_offset, se.total_len)?;
+                        TensorSummary::decode(&raw)?
+                    }
+                };
+                if sum.step_id != sid || sum.tensor_id != se.tensor_id {
+                    return Err(ChronosError::CorruptBlock(
+                        "TensorSummary identity mismatch vs index".to_string(),
+                    ));
+                }
+                step_out.push((schema.name.clone(), sum));
+            }
+            out.push((sid, step_out));
+        }
+        Ok(out)
+    }
+
+    /// Reads exact tensor bytes for `(step_id, tensor_name, tensor_class)` over element span `[elem_start, elem_end)`.
+    pub fn read_tensor_slice(
+        &self,
+        step_id: u64,
+        tensor_name: &str,
+        tensor_class: TensorClass,
+        elem_start: u64,
+        elem_end: u64,
+    ) -> Result<(DType, Vec<u64>, Vec<u8>)> {
+        self.wait_async()?;
+        let st = self.state.read().map_err(|_| {
+            ChronosError::InvalidState("state lock poisoned".to_string())
+        })?;
+        st.decode_tensor_slice_state(step_id, tensor_name, tensor_class, elem_start, elem_end)
+    }
+
+    /// Reads exact bit-identical trajectory of a single `(tensor_name, tensor_class)` across `step_ids`.
+    pub fn read_tensor_trajectory(
+        &self,
+        tensor_name: &str,
+        tensor_class: TensorClass,
+        step_ids: Option<&[u64]>,
+    ) -> Result<Vec<(u64, DType, Vec<u64>, Vec<u8>)>> {
+        self.wait_async()?;
+        let st = self.state.read().map_err(|_| {
+            ChronosError::InvalidState("state lock poisoned".to_string())
+        })?;
+        let target_steps: Vec<u64> = match step_ids {
+            Some(s) => s.to_vec(),
+            None => st.step_ids(),
+        };
+
+        let mut present: Vec<(u64, u32, DType, Vec<u64>)> = Vec::new();
+        for sid in target_steps {
+            let (blocks, _) = st.step_blocks(sid)?;
+            for b in blocks {
+                if b.tensor_class != tensor_class {
+                    continue;
+                }
+                let Some(schema) = st.manifest.tensor_by_id(b.tensor_id) else {
+                    continue;
+                };
+                if schema.name != tensor_name {
+                    continue;
+                }
+                present.push((sid, b.tensor_id, schema.dtype, schema.shape.clone()));
+                break;
+            }
+        }
+        if present.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        const TRAJ_PAR_BATCH_CHUNKS: usize = 32;
+        let mut out = Vec::with_capacity(present.len());
+        let mut idx = 0usize;
+        while idx < present.len() {
+            let dt = present[idx].2;
+            let sh = &present[idx].3;
+            let mut end = idx + 1;
+            while end < present.len() && present[end].2 == dt && &present[end].3 == sh {
+                end += 1;
+            }
+            let run = &present[idx..end];
+            let run_sids: Vec<u64> = run.iter().map(|r| r.0).collect();
+            let plan = st.build_tensor_forest_plan(tensor_name, tensor_class, &run_sids, None)?;
+            match plan {
+                TensorForestPlan::Empty { dtype, shape } => {
+                    for (sid, _, _, _) in run {
+                        out.push((*sid, dtype, shape.clone(), Vec::new()));
+                    }
+                }
+                TensorForestPlan::Fallback { dtype, shape, targets } => {
+                    let mut memo = HashMap::new();
+                    for ((sid, _, _, _), &(_, tid, tc)) in run.iter().zip(targets.iter()) {
+                        let bytes = st.decode_block_cached(*sid, tid, tc, &mut memo)?;
+                        out.push((*sid, dtype, shape.clone(), bytes));
+                    }
+                }
+                chunked @ TensorForestPlan::Chunked { .. } => {
+                    let TensorForestPlan::Chunked {
+                        dtype,
+                        ref shape,
+                        ref chunk_elem_counts,
+                        ref chunk_elem_starts,
+                        n_targets,
+                        ..
+                    } = chunked
+                    else {
+                        unreachable!();
+                    };
+                    let total_bytes: usize = chunk_elem_counts
+                        .iter()
+                        .map(|&c| c as usize * dtype.byte_size())
+                        .sum();
+                    let mut run_bufs: Vec<Vec<u8>> =
+                        (0..n_targets).map(|_| Vec::with_capacity(total_bytes)).collect();
+                    let n_chunks = chunk_elem_counts.len();
+
+                    for batch_start in (0..n_chunks).step_by(TRAJ_PAR_BATCH_CHUNKS) {
+                        let batch_end = (batch_start + TRAJ_PAR_BATCH_CHUNKS).min(n_chunks);
+                        let decode_chunk_targets = |c_idx: usize| -> Result<Vec<Vec<u8>>> {
+                            let c_start = chunk_elem_starts[c_idx];
+                            let mut slots: Vec<Option<Vec<u8>>> = vec![None; n_targets];
+                            chunked.decode_chunk_forest(c_idx, None, |tb, raw_buf| {
+                                let piece = match tb {
+                                    TargetBinding::Direct { .. } => raw_buf.to_vec(),
+                                    TargetBinding::DerivedRne { parsed, .. } => {
+                                        materialize_derived_chunk_bytes(raw_buf, c_start, parsed)
+                                    }
+                                };
+                                slots[tb.target_idx()] = Some(piece);
+                                Ok(())
+                            })?;
+                            slots
+                                .into_iter()
+                                .map(|s| {
+                                    s.ok_or_else(|| {
+                                        ChronosError::CorruptBlock(
+                                            "missing target piece in forest trajectory".to_string(),
+                                        )
+                                    })
+                                })
+                                .collect()
+                        };
+                        let batch_pieces: Vec<Vec<Vec<u8>>> = if batch_end - batch_start > 1 {
+                            (batch_start..batch_end)
+                                .into_par_iter()
+                                .map(decode_chunk_targets)
+                                .collect::<Result<Vec<_>>>()?
+                        } else {
+                            (batch_start..batch_end)
+                                .map(decode_chunk_targets)
+                                .collect::<Result<Vec<_>>>()?
+                        };
+                        for chunk_slots in batch_pieces {
+                            for (t_idx, piece) in chunk_slots.into_iter().enumerate() {
+                                run_bufs[t_idx].extend_from_slice(&piece);
+                            }
+                        }
+                    }
+
+                    for ((sid, _, _, _), buf) in run.iter().zip(run_bufs.into_iter()) {
+                        out.push((*sid, dtype, shape.clone(), buf));
+                    }
+                }
+            }
+            idx = end;
+        }
+        Ok(out)
+    }
+
+    /// Runs full end-to-end cryptographic/checksum integrity verification (`CRC32C` + `xxh3_64`) across all segments, manifest, and WAL (`US-07`).
+    pub fn verify(&self) -> Result<VerifyReport> {
+        self.wait_async()?;
+        let _ws = self.write_state.lock().map_err(|_| {
+            ChronosError::InvalidState("write_state mutex poisoned".to_string())
+        })?;
+        let st = self.state.read().map_err(|_| {
+            ChronosError::InvalidState("state lock poisoned".to_string())
+        })?;
+
+        // Re-validate manifest.bin and WAL strictly on disk
+        let _disk_manifest = SeriesManifest::load_strict(&self.dir)?;
+        let wal_path = self.dir.join(WAL_FILENAME);
+        let _ = scan_wal(&wal_path, false)?;
+
+        let mut verified_summaries = 0usize;
+        let mut verified_views = 0usize;
+        let mut verified_blocks = 0usize;
+        let mut verified_smalls = 0usize;
+        let mut block_memo = HashMap::new();
+        let mut view_memo = HashMap::new();
+
+        // Re-validate segment footers/indices and decode every record across all steps
+        for (&seg_id, seg) in &st.segments {
+            let _reopened = SegmentReader::open(seg.path(), seg_id)?;
+        }
+
+        let all_steps = st.step_ids();
+        for &sid in &all_steps {
+            let (sums, sum_loc) = st.step_summaries(sid)?;
+            for su in sums {
+                let raw = st.read_entry_bytes(sum_loc, su.file_offset, su.total_len)?;
+                let decoded = TensorSummary::decode(&raw)?;
+                if decoded.step_id != sid || decoded.tensor_id != su.tensor_id {
+                    return Err(ChronosError::CorruptBlock(
+                        "TensorSummary verification mismatch".to_string(),
+                    ));
+                }
+                verified_summaries += 1;
+            }
+
+            let (views, _) = st.step_views(sid)?;
+            for v in views {
+                let _ = st.decode_view_cached(sid, v.tensor_id, &mut view_memo)?;
+                verified_views += 1;
+            }
+
+            let (blocks, _) = st.step_blocks(sid)?;
+            block_memo.clear();
+            for b in blocks {
+                let _ = st.decode_block_cached(sid, b.tensor_id, b.tensor_class, &mut block_memo)?;
+                verified_blocks += 1;
+            }
+            block_memo.clear();
+
+            let (smalls, small_loc) = st.step_smalls(sid)?;
+            for sm in smalls {
+                let raw = st.read_entry_bytes(small_loc, sm.file_offset, sm.total_len)?;
+                let (rec, _) = SmallRecord::decode(&raw)?;
+                if rec.step_id != sid || rec.name != sm.name {
+                    return Err(ChronosError::CorruptBlock(
+                        "SmallRecord verification mismatch".to_string(),
+                    ));
+                }
+                verified_smalls += 1;
+            }
+        }
+
+        Ok(VerifyReport {
+            n_segments: st.segments.len(),
+            n_wal_steps: st.wal_steps.len(),
+            n_steps: all_steps.len(),
+            verified_summaries,
+            verified_views,
+            verified_blocks,
+            verified_smalls,
+        })
+    }
+
+    /// Returns exact byte accounting per section (`SUMMARY`, `VIEW`, `WEIGHTS`, `OPTIMIZER`, `SMALL`), WAL, indices, and manifest.
+    pub fn storage_breakdown(&self) -> Result<StorageBreakdown> {
+        self.wait_async()?;
+        let st = self.state.read().map_err(|_| {
+            ChronosError::InvalidState("state lock poisoned".to_string())
+        })?;
+        let mut summary_bytes = 0u64;
+        let mut view_bytes = 0u64;
+        let mut weights_bytes = 0u64;
+        let mut optimizer_bytes = 0u64;
+        let mut small_bytes = 0u64;
+        let mut index_and_footer_bytes = 0u64;
+
+        for seg in st.segments.values() {
+            let spans = seg.index().section_spans;
+            summary_bytes += spans[SEC_SUMMARY].1;
+            view_bytes += spans[SEC_VIEW].1;
+            weights_bytes += spans[SEC_WEIGHTS].1;
+            optimizer_bytes += spans[SEC_OPTIMIZER].1;
+            small_bytes += spans[SEC_SMALL].1;
+            let data_total: u64 = spans.iter().map(|s| s.1).sum();
+            index_and_footer_bytes += seg.file_len().saturating_sub(data_total);
+        }
+
+        let wal_path = self.dir.join(WAL_FILENAME);
+        let wal_bytes = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        let manifest_bytes = fs::metadata(SeriesManifest::manifest_path(&self.dir))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let total_bytes = summary_bytes
+            + view_bytes
+            + weights_bytes
+            + optimizer_bytes
+            + small_bytes
+            + index_and_footer_bytes
+            + wal_bytes
+            + manifest_bytes;
+
+        Ok(StorageBreakdown {
+            summary_bytes,
+            view_bytes,
+            weights_bytes,
+            optimizer_bytes,
+            small_bytes,
+            wal_bytes,
+            index_and_footer_bytes,
+            manifest_bytes,
+            total_bytes,
+        })
+    }
+
+    /// Inspects exact block metadata across all segments and WAL (helpful for tests and telemetry).
+    pub fn inspect_blocks(&self) -> Vec<(u64, u32, TensorClass, PredMode, u8, u64)> {
+        let _ = self.wait_until_idle();
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for &sid in &st.step_ids() {
+            if let Ok((blocks, _)) = st.step_blocks(sid) {
+                for b in blocks {
+                    out.push((
+                        b.step_id,
+                        b.tensor_id,
+                        b.tensor_class,
+                        b.pred_mode,
+                        b.chain_depth,
+                        b.ref_step_id,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Inspects `ViewUnit` metadata `(step_id, tensor_id, ref_step_id)` across all segments and WAL.
+    pub fn inspect_views(&self) -> Vec<(u64, u32, u64)> {
+        let _ = self.wait_until_idle();
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for &sid in &st.step_ids() {
+            if let Ok((views, _)) = st.step_views(sid) {
+                for v in views {
+                    out.push((v.step_id, v.tensor_id, v.ref_step_id));
+                }
+            }
+        }
+        out
+    }
+
+    /// Lists distinct `step_id`s currently residing in uncommitted-to-segment `wal.log`.
+    #[must_use]
+    pub fn wal_step_ids(&self) -> Vec<u64> {
+        let _ = self.wait_until_idle();
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .wal_steps
+            .keys()
+            .copied()
+            .collect()
+    }
+}
