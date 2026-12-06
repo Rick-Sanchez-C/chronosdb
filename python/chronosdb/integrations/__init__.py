@@ -6,7 +6,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from . import dcp, fsdp2, hf, megatron  # type: ignore[attr-defined]
+    from . import dcp, fsdp2, hf, megatron
 
 _LAZY_SUBMODULES = {
     "dcp": "chronosdb.integrations.dcp",
