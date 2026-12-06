@@ -585,14 +585,14 @@ pub(super) fn materialize_derived_slice_bytes(
     let mut out = Vec::with_capacity(n_elems * 2);
     match parsed.rule {
         DerivedRule::RneBf16 => {
-            for m in master_slice.chunks_exact(4) {
-                let m_bits = u32::from_le_bytes([m[0], m[1], m[2], m[3]]);
+            for &m in master_slice.as_chunks::<4>().0 {
+                let m_bits = u32::from_le_bytes(m);
                 out.extend_from_slice(&rne_f32_to_bf16(m_bits).to_le_bytes());
             }
         }
         DerivedRule::RneFp16 => {
-            for m in master_slice.chunks_exact(4) {
-                let m_bits = u32::from_le_bytes([m[0], m[1], m[2], m[3]]);
+            for &m in master_slice.as_chunks::<4>().0 {
+                let m_bits = u32::from_le_bytes(m);
                 out.extend_from_slice(&rne_f32_to_fp16(m_bits).to_le_bytes());
             }
         }

@@ -35,8 +35,8 @@ pub fn split_planes(raw_chunk: &[u8], dtype: DType, mode: TransformMode) -> Resu
                     }
                 }
                 2 => {
-                    for c in raw_chunk.chunks_exact(2) {
-                        let mut w = u16::from_le_bytes([c[0], c[1]]);
+                    for &c in raw_chunk.as_chunks::<2>().0 {
+                        let mut w = u16::from_le_bytes(c);
                         if rotl {
                             w = w.rotate_left(1);
                         }
@@ -45,8 +45,8 @@ pub fn split_planes(raw_chunk: &[u8], dtype: DType, mode: TransformMode) -> Resu
                     }
                 }
                 4 => {
-                    for c in raw_chunk.chunks_exact(4) {
-                        let mut w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    for &c in raw_chunk.as_chunks::<4>().0 {
+                        let mut w = u32::from_le_bytes(c);
                         if rotl {
                             w = w.rotate_left(1);
                         }
@@ -57,8 +57,8 @@ pub fn split_planes(raw_chunk: &[u8], dtype: DType, mode: TransformMode) -> Resu
                     }
                 }
                 8 => {
-                    for c in raw_chunk.chunks_exact(8) {
-                        let mut w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                    for &c in raw_chunk.as_chunks::<8>().0 {
+                        let mut w = u64::from_le_bytes(c);
                         if rotl {
                             w = w.rotate_left(1);
                         }
@@ -209,9 +209,9 @@ pub fn delta_split_planes(
                     let (p3, rest) = planes.split_at_mut(1);
                     let (p2, rest) = rest.split_at_mut(1);
                     let (p1, p0) = rest.split_at_mut(1);
-                    for (c, rf) in curr.chunks_exact(4).zip(r.chunks_exact(4)) {
-                        let cw = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                        let rw = u32::from_le_bytes([rf[0], rf[1], rf[2], rf[3]]);
+                    for (&c, &rf) in curr.as_chunks::<4>().0.iter().zip(r.as_chunks::<4>().0) {
+                        let cw = u32::from_le_bytes(c);
+                        let rw = u32::from_le_bytes(rf);
                         let mut z = zz32(ord32(cw).wrapping_sub(ord32(rw)) as i32);
                         if rotl {
                             z = z.rotate_left(1);
@@ -226,9 +226,9 @@ pub fn delta_split_planes(
                     let (p3, rest) = planes.split_at_mut(1);
                     let (p2, rest) = rest.split_at_mut(1);
                     let (p1, p0) = rest.split_at_mut(1);
-                    for (c, rf) in curr.chunks_exact(4).zip(r.chunks_exact(4)) {
-                        let cw = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                        let rw = u32::from_le_bytes([rf[0], rf[1], rf[2], rf[3]]);
+                    for (&c, &rf) in curr.as_chunks::<4>().0.iter().zip(r.as_chunks::<4>().0) {
+                        let cw = u32::from_le_bytes(c);
+                        let rw = u32::from_le_bytes(rf);
                         let mut z = zz32(cw.wrapping_sub(rw) as i32);
                         if rotl {
                             z = z.rotate_left(1);
@@ -241,9 +241,9 @@ pub fn delta_split_planes(
                 }
                 DType::BF16 | DType::F16 => {
                     let (p1, p0) = planes.split_at_mut(1);
-                    for (c, rf) in curr.chunks_exact(2).zip(r.chunks_exact(2)) {
-                        let cw = u16::from_le_bytes([c[0], c[1]]);
-                        let rw = u16::from_le_bytes([rf[0], rf[1]]);
+                    for (&c, &rf) in curr.as_chunks::<2>().0.iter().zip(r.as_chunks::<2>().0) {
+                        let cw = u16::from_le_bytes(c);
+                        let rw = u16::from_le_bytes(rf);
                         let mut z = zz16(ord16(cw).wrapping_sub(ord16(rw)) as i16);
                         if rotl {
                             z = z.rotate_left(1);
@@ -254,9 +254,9 @@ pub fn delta_split_planes(
                 }
                 DType::I16 | DType::U16 => {
                     let (p1, p0) = planes.split_at_mut(1);
-                    for (c, rf) in curr.chunks_exact(2).zip(r.chunks_exact(2)) {
-                        let cw = u16::from_le_bytes([c[0], c[1]]);
-                        let rw = u16::from_le_bytes([rf[0], rf[1]]);
+                    for (&c, &rf) in curr.as_chunks::<2>().0.iter().zip(r.as_chunks::<2>().0) {
+                        let cw = u16::from_le_bytes(c);
+                        let rw = u16::from_le_bytes(rf);
                         let mut z = zz16(cw.wrapping_sub(rw) as i16);
                         if rotl {
                             z = z.rotate_left(1);
@@ -266,9 +266,9 @@ pub fn delta_split_planes(
                     }
                 }
                 DType::F64 => {
-                    for (c, rf) in curr.chunks_exact(8).zip(r.chunks_exact(8)) {
-                        let cw = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-                        let rw = u64::from_le_bytes([rf[0], rf[1], rf[2], rf[3], rf[4], rf[5], rf[6], rf[7]]);
+                    for (&c, &rf) in curr.as_chunks::<8>().0.iter().zip(r.as_chunks::<8>().0) {
+                        let cw = u64::from_le_bytes(c);
+                        let rw = u64::from_le_bytes(rf);
                         let mut z = zz64(ord64(cw).wrapping_sub(ord64(rw)) as i64);
                         if rotl {
                             z = z.rotate_left(1);
@@ -279,9 +279,9 @@ pub fn delta_split_planes(
                     }
                 }
                 DType::I64 | DType::U64 => {
-                    for (c, rf) in curr.chunks_exact(8).zip(r.chunks_exact(8)) {
-                        let cw = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-                        let rw = u64::from_le_bytes([rf[0], rf[1], rf[2], rf[3], rf[4], rf[5], rf[6], rf[7]]);
+                    for (&c, &rf) in curr.as_chunks::<8>().0.iter().zip(r.as_chunks::<8>().0) {
+                        let cw = u64::from_le_bytes(c);
+                        let rw = u64::from_le_bytes(rf);
                         let mut z = zz64(cw.wrapping_sub(rw) as i64);
                         if rotl {
                             z = z.rotate_left(1);
@@ -332,18 +332,19 @@ fn apply_delta_chunks<const N: usize>(
 ) {
     match reference {
         Some(r) => {
-            for (i, (dst, rf)) in out_slice.chunks_exact_mut(N).zip(r.chunks_exact(N)).enumerate()
+            for (i, (dst, &rf)) in out_slice
+                .as_chunks_mut::<N>()
+                .0
+                .iter_mut()
+                .zip(r.as_chunks::<N>().0)
+                .enumerate()
             {
-                let mut arr = [0u8; N];
-                arr.copy_from_slice(rf);
-                dst.copy_from_slice(&step_fn(i, arr));
+                *dst = step_fn(i, rf);
             }
         }
         None => {
-            for (i, dst) in out_slice.chunks_exact_mut(N).enumerate() {
-                let mut arr = [0u8; N];
-                arr.copy_from_slice(dst);
-                dst.copy_from_slice(&step_fn(i, arr));
+            for (i, dst) in out_slice.as_chunks_mut::<N>().0.iter_mut().enumerate() {
+                *dst = step_fn(i, *dst);
             }
         }
     }
@@ -418,17 +419,17 @@ fn merge_planes_delta_core(
                     }
                     2 => {
                         let (p1, p0) = (planes[0], planes[1]);
-                        for (i, dst) in out_slice.chunks_exact_mut(2).enumerate() {
+                        for (i, dst) in out_slice.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                             let mut w = ((p1[i] as u16) << 8) | (p0[i] as u16);
                             if rotl {
                                 w = w.rotate_right(1);
                             }
-                            dst.copy_from_slice(&w.to_le_bytes());
+                            *dst = w.to_le_bytes();
                         }
                     }
                     4 => {
                         let (p3, p2, p1, p0) = (planes[0], planes[1], planes[2], planes[3]);
-                        for (i, dst) in out_slice.chunks_exact_mut(4).enumerate() {
+                        for (i, dst) in out_slice.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                             let mut w = ((p3[i] as u32) << 24)
                                 | ((p2[i] as u32) << 16)
                                 | ((p1[i] as u32) << 8)
@@ -436,11 +437,11 @@ fn merge_planes_delta_core(
                             if rotl {
                                 w = w.rotate_right(1);
                             }
-                            dst.copy_from_slice(&w.to_le_bytes());
+                            *dst = w.to_le_bytes();
                         }
                     }
                     8 => {
-                        for (i, dst) in out_slice.chunks_exact_mut(8).enumerate() {
+                        for (i, dst) in out_slice.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                             let mut w = 0u64;
                             for (p, plane) in planes.iter().enumerate() {
                                 w |= (plane[i] as u64) << (8 * (7 - p));
@@ -448,7 +449,7 @@ fn merge_planes_delta_core(
                             if rotl {
                                 w = w.rotate_right(1);
                             }
-                            dst.copy_from_slice(&w.to_le_bytes());
+                            *dst = w.to_le_bytes();
                         }
                     }
                     _ => {

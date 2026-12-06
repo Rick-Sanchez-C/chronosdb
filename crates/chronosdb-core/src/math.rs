@@ -146,25 +146,25 @@ pub fn delta_encode_bytes(dtype: DType, curr: &[u8], reference: &[u8]) -> Result
     let mut out = Vec::with_capacity(curr.len());
     match dtype {
         DType::F32 => {
-            for (c, r) in curr.chunks_exact(4).zip(reference.chunks_exact(4)) {
-                let cw = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                let rw = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+            for (&c, &r) in curr.as_chunks::<4>().0.iter().zip(reference.as_chunks::<4>().0) {
+                let cw = u32::from_le_bytes(c);
+                let rw = u32::from_le_bytes(r);
                 let d = ord32(cw).wrapping_sub(ord32(rw)) as i32;
                 out.extend_from_slice(&zz32(d).to_le_bytes());
             }
         }
         DType::BF16 | DType::F16 => {
-            for (c, r) in curr.chunks_exact(2).zip(reference.chunks_exact(2)) {
-                let cw = u16::from_le_bytes([c[0], c[1]]);
-                let rw = u16::from_le_bytes([r[0], r[1]]);
+            for (&c, &r) in curr.as_chunks::<2>().0.iter().zip(reference.as_chunks::<2>().0) {
+                let cw = u16::from_le_bytes(c);
+                let rw = u16::from_le_bytes(r);
                 let d = ord16(cw).wrapping_sub(ord16(rw)) as i16;
                 out.extend_from_slice(&zz16(d).to_le_bytes());
             }
         }
         DType::F64 => {
-            for (c, r) in curr.chunks_exact(8).zip(reference.chunks_exact(8)) {
-                let cw = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-                let rw = u64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
+            for (&c, &r) in curr.as_chunks::<8>().0.iter().zip(reference.as_chunks::<8>().0) {
+                let cw = u64::from_le_bytes(c);
+                let rw = u64::from_le_bytes(r);
                 let d = ord64(cw).wrapping_sub(ord64(rw)) as i64;
                 out.extend_from_slice(&zz64(d).to_le_bytes());
             }
@@ -176,25 +176,25 @@ pub fn delta_encode_bytes(dtype: DType, curr: &[u8], reference: &[u8]) -> Result
             }
         }
         DType::I16 | DType::U16 => {
-            for (c, r) in curr.chunks_exact(2).zip(reference.chunks_exact(2)) {
-                let cw = u16::from_le_bytes([c[0], c[1]]);
-                let rw = u16::from_le_bytes([r[0], r[1]]);
+            for (&c, &r) in curr.as_chunks::<2>().0.iter().zip(reference.as_chunks::<2>().0) {
+                let cw = u16::from_le_bytes(c);
+                let rw = u16::from_le_bytes(r);
                 let d = cw.wrapping_sub(rw) as i16;
                 out.extend_from_slice(&zz16(d).to_le_bytes());
             }
         }
         DType::I32 | DType::U32 => {
-            for (c, r) in curr.chunks_exact(4).zip(reference.chunks_exact(4)) {
-                let cw = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                let rw = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+            for (&c, &r) in curr.as_chunks::<4>().0.iter().zip(reference.as_chunks::<4>().0) {
+                let cw = u32::from_le_bytes(c);
+                let rw = u32::from_le_bytes(r);
                 let d = cw.wrapping_sub(rw) as i32;
                 out.extend_from_slice(&zz32(d).to_le_bytes());
             }
         }
         DType::I64 | DType::U64 => {
-            for (c, r) in curr.chunks_exact(8).zip(reference.chunks_exact(8)) {
-                let cw = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-                let rw = u64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
+            for (&c, &r) in curr.as_chunks::<8>().0.iter().zip(reference.as_chunks::<8>().0) {
+                let cw = u64::from_le_bytes(c);
+                let rw = u64::from_le_bytes(r);
                 let d = cw.wrapping_sub(rw) as i64;
                 out.extend_from_slice(&zz64(d).to_le_bytes());
             }
@@ -229,27 +229,27 @@ pub fn delta_decode_bytes(dtype: DType, delta: &[u8], reference: &[u8]) -> Resul
     let mut out = Vec::with_capacity(delta.len());
     match dtype {
         DType::F32 => {
-            for (d, r) in delta.chunks_exact(4).zip(reference.chunks_exact(4)) {
-                let z = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
-                let rw = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+            for (&d, &r) in delta.as_chunks::<4>().0.iter().zip(reference.as_chunks::<4>().0) {
+                let z = u32::from_le_bytes(d);
+                let rw = u32::from_le_bytes(r);
                 let s = inv_zz32(z) as u32;
                 let cw = inv_ord32(ord32(rw).wrapping_add(s));
                 out.extend_from_slice(&cw.to_le_bytes());
             }
         }
         DType::BF16 | DType::F16 => {
-            for (d, r) in delta.chunks_exact(2).zip(reference.chunks_exact(2)) {
-                let z = u16::from_le_bytes([d[0], d[1]]);
-                let rw = u16::from_le_bytes([r[0], r[1]]);
+            for (&d, &r) in delta.as_chunks::<2>().0.iter().zip(reference.as_chunks::<2>().0) {
+                let z = u16::from_le_bytes(d);
+                let rw = u16::from_le_bytes(r);
                 let s = inv_zz16(z) as u16;
                 let cw = inv_ord16(ord16(rw).wrapping_add(s));
                 out.extend_from_slice(&cw.to_le_bytes());
             }
         }
         DType::F64 => {
-            for (d, r) in delta.chunks_exact(8).zip(reference.chunks_exact(8)) {
-                let z = u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
-                let rw = u64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
+            for (&d, &r) in delta.as_chunks::<8>().0.iter().zip(reference.as_chunks::<8>().0) {
+                let z = u64::from_le_bytes(d);
+                let rw = u64::from_le_bytes(r);
                 let s = inv_zz64(z) as u64;
                 let cw = inv_ord64(ord64(rw).wrapping_add(s));
                 out.extend_from_slice(&cw.to_le_bytes());
@@ -262,25 +262,25 @@ pub fn delta_decode_bytes(dtype: DType, delta: &[u8], reference: &[u8]) -> Resul
             }
         }
         DType::I16 | DType::U16 => {
-            for (d, r) in delta.chunks_exact(2).zip(reference.chunks_exact(2)) {
-                let z = u16::from_le_bytes([d[0], d[1]]);
-                let rw = u16::from_le_bytes([r[0], r[1]]);
+            for (&d, &r) in delta.as_chunks::<2>().0.iter().zip(reference.as_chunks::<2>().0) {
+                let z = u16::from_le_bytes(d);
+                let rw = u16::from_le_bytes(r);
                 let s = inv_zz16(z) as u16;
                 out.extend_from_slice(&rw.wrapping_add(s).to_le_bytes());
             }
         }
         DType::I32 | DType::U32 => {
-            for (d, r) in delta.chunks_exact(4).zip(reference.chunks_exact(4)) {
-                let z = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
-                let rw = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+            for (&d, &r) in delta.as_chunks::<4>().0.iter().zip(reference.as_chunks::<4>().0) {
+                let z = u32::from_le_bytes(d);
+                let rw = u32::from_le_bytes(r);
                 let s = inv_zz32(z) as u32;
                 out.extend_from_slice(&rw.wrapping_add(s).to_le_bytes());
             }
         }
         DType::I64 | DType::U64 => {
-            for (d, r) in delta.chunks_exact(8).zip(reference.chunks_exact(8)) {
-                let z = u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
-                let rw = u64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
+            for (&d, &r) in delta.as_chunks::<8>().0.iter().zip(reference.as_chunks::<8>().0) {
+                let z = u64::from_le_bytes(d);
+                let rw = u64::from_le_bytes(r);
                 let s = inv_zz64(z) as u64;
                 out.extend_from_slice(&rw.wrapping_add(s).to_le_bytes());
             }
@@ -350,18 +350,18 @@ pub fn raw_floats_to_f32(raw: &[u8], dtype: DType) -> Result<Vec<f32>> {
     let mut out = Vec::with_capacity(n_elems);
     match dtype {
         DType::F32 => {
-            for c in raw.chunks_exact(4) {
-                out.push(f32::from_bits(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+            for &c in raw.as_chunks::<4>().0 {
+                out.push(f32::from_bits(u32::from_le_bytes(c)));
             }
         }
         DType::BF16 => {
-            for c in raw.chunks_exact(2) {
-                out.push(bf16_to_f32(u16::from_le_bytes([c[0], c[1]])));
+            for &c in raw.as_chunks::<2>().0 {
+                out.push(bf16_to_f32(u16::from_le_bytes(c)));
             }
         }
         DType::F16 => {
-            for c in raw.chunks_exact(2) {
-                out.push(f16_to_f32(u16::from_le_bytes([c[0], c[1]])));
+            for &c in raw.as_chunks::<2>().0 {
+                out.push(f16_to_f32(u16::from_le_bytes(c)));
             }
         }
         _ => {

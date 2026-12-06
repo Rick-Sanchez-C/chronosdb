@@ -125,20 +125,20 @@ fn read_elem_f64(raw: &[u8], dtype: DType, idx: usize) -> f64 {
 fn for_each_f64(raw: &[u8], dtype: DType, mut f: impl FnMut(f64)) {
     match dtype {
         DType::F32 => {
-            for c in raw.chunks_exact(4) {
-                let bits = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            for &c in raw.as_chunks::<4>().0 {
+                let bits = u32::from_le_bytes(c);
                 f(f32::from_bits(bits) as f64);
             }
         }
         DType::BF16 => {
-            for c in raw.chunks_exact(2) {
-                let bits = u16::from_le_bytes([c[0], c[1]]);
+            for &c in raw.as_chunks::<2>().0 {
+                let bits = u16::from_le_bytes(c);
                 f(bf16_to_f32(bits) as f64);
             }
         }
         DType::F16 => {
-            for c in raw.chunks_exact(2) {
-                let bits = u16::from_le_bytes([c[0], c[1]]);
+            for &c in raw.as_chunks::<2>().0 {
+                let bits = u16::from_le_bytes(c);
                 f(f16_to_f32(bits) as f64);
             }
         }
@@ -156,23 +156,23 @@ fn for_each_f64_pair(
 ) {
     match (w_dtype, p_dtype) {
         (DType::F32, DType::F32) => {
-            for (wc, pc) in w_raw.chunks_exact(4).zip(p_raw.chunks_exact(4)) {
-                let wx = f32::from_bits(u32::from_le_bytes([wc[0], wc[1], wc[2], wc[3]])) as f64;
-                let px = f32::from_bits(u32::from_le_bytes([pc[0], pc[1], pc[2], pc[3]])) as f64;
+            for (&wc, &pc) in w_raw.as_chunks::<4>().0.iter().zip(p_raw.as_chunks::<4>().0) {
+                let wx = f32::from_bits(u32::from_le_bytes(wc)) as f64;
+                let px = f32::from_bits(u32::from_le_bytes(pc)) as f64;
                 f(wx, px);
             }
         }
         (DType::BF16, DType::BF16) => {
-            for (wc, pc) in w_raw.chunks_exact(2).zip(p_raw.chunks_exact(2)) {
-                let wx = bf16_to_f32(u16::from_le_bytes([wc[0], wc[1]])) as f64;
-                let px = bf16_to_f32(u16::from_le_bytes([pc[0], pc[1]])) as f64;
+            for (&wc, &pc) in w_raw.as_chunks::<2>().0.iter().zip(p_raw.as_chunks::<2>().0) {
+                let wx = bf16_to_f32(u16::from_le_bytes(wc)) as f64;
+                let px = bf16_to_f32(u16::from_le_bytes(pc)) as f64;
                 f(wx, px);
             }
         }
         (DType::F16, DType::F16) => {
-            for (wc, pc) in w_raw.chunks_exact(2).zip(p_raw.chunks_exact(2)) {
-                let wx = f16_to_f32(u16::from_le_bytes([wc[0], wc[1]])) as f64;
-                let px = f16_to_f32(u16::from_le_bytes([pc[0], pc[1]])) as f64;
+            for (&wc, &pc) in w_raw.as_chunks::<2>().0.iter().zip(p_raw.as_chunks::<2>().0) {
+                let wx = f16_to_f32(u16::from_le_bytes(wc)) as f64;
+                let px = f16_to_f32(u16::from_le_bytes(pc)) as f64;
                 f(wx, px);
             }
         }

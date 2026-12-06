@@ -174,26 +174,30 @@ fn encode_derived_chunk(
     let mut exceptions: Vec<(u64, u16)> = Vec::new();
     match rule {
         DerivedRule::RneBf16 => {
-            for (local_idx, (m, d)) in m_chunk
-                .chunks_exact(4)
-                .zip(d_chunk.chunks_exact(2))
+            for (local_idx, (&m, &d)) in m_chunk
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(d_chunk.as_chunks::<2>().0)
                 .enumerate()
             {
-                let m_bits = u32::from_le_bytes([m[0], m[1], m[2], m[3]]);
-                let d_bits = u16::from_le_bytes([d[0], d[1]]);
+                let m_bits = u32::from_le_bytes(m);
+                let d_bits = u16::from_le_bytes(d);
                 if rne_f32_to_bf16(m_bits) != d_bits {
                     exceptions.push(((base_elem + local_idx) as u64, d_bits));
                 }
             }
         }
         DerivedRule::RneFp16 => {
-            for (local_idx, (m, d)) in m_chunk
-                .chunks_exact(4)
-                .zip(d_chunk.chunks_exact(2))
+            for (local_idx, (&m, &d)) in m_chunk
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(d_chunk.as_chunks::<2>().0)
                 .enumerate()
             {
-                let m_bits = u32::from_le_bytes([m[0], m[1], m[2], m[3]]);
-                let d_bits = u16::from_le_bytes([d[0], d[1]]);
+                let m_bits = u32::from_le_bytes(m);
+                let d_bits = u16::from_le_bytes(d);
                 if rne_f32_to_fp16(m_bits) != d_bits {
                     exceptions.push(((base_elem + local_idx) as u64, d_bits));
                 }
@@ -207,15 +211,25 @@ fn encode_derived_chunk(
 fn convert_master_chunk(m_chunk: &[u8], out_chunk: &mut [u8], rule: DerivedRule) {
     match rule {
         DerivedRule::RneBf16 => {
-            for (m, dst) in m_chunk.chunks_exact(4).zip(out_chunk.chunks_exact_mut(2)) {
-                let m_bits = u32::from_le_bytes([m[0], m[1], m[2], m[3]]);
-                dst.copy_from_slice(&rne_f32_to_bf16(m_bits).to_le_bytes());
+            for (&m, dst) in m_chunk
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out_chunk.as_chunks_mut::<2>().0)
+            {
+                let m_bits = u32::from_le_bytes(m);
+                *dst = rne_f32_to_bf16(m_bits).to_le_bytes();
             }
         }
         DerivedRule::RneFp16 => {
-            for (m, dst) in m_chunk.chunks_exact(4).zip(out_chunk.chunks_exact_mut(2)) {
-                let m_bits = u32::from_le_bytes([m[0], m[1], m[2], m[3]]);
-                dst.copy_from_slice(&rne_f32_to_fp16(m_bits).to_le_bytes());
+            for (&m, dst) in m_chunk
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out_chunk.as_chunks_mut::<2>().0)
+            {
+                let m_bits = u32::from_le_bytes(m);
+                *dst = rne_f32_to_fp16(m_bits).to_le_bytes();
             }
         }
         DerivedRule::None => unreachable!("validated by ensure_derived_rule"),

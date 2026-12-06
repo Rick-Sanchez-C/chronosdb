@@ -33,8 +33,8 @@ fn gen_f32_pair(n_elems: usize) -> (Vec<u8>, Vec<u8>) {
 fn gen_bf16_pair_from_f32(prev_f32: &[u8], curr_f32: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let to_bf16 = |src: &[u8]| -> Vec<u8> {
         let mut out = Vec::with_capacity(src.len() / 2);
-        for c in src.chunks_exact(4) {
-            let bits = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        for &c in src.as_chunks::<4>().0 {
+            let bits = u32::from_le_bytes(c);
             out.extend_from_slice(&rne_f32_to_bf16(bits).to_le_bytes());
         }
         out

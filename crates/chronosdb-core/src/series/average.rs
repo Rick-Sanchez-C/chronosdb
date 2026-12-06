@@ -29,26 +29,26 @@ fn accumulate_direct_bytes_into_f64(
 ) {
     match dtype {
         DType::F32 => {
-            for (dst, c) in acc.iter_mut().zip(bytes.chunks_exact(4)) {
-                let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
+            for (dst, &c) in acc.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                let v = f32::from_le_bytes(c) as f64;
                 *dst += if is_uniform { v } else { w * v };
             }
         }
         DType::BF16 => {
-            for (dst, c) in acc.iter_mut().zip(bytes.chunks_exact(2)) {
-                let v = bf16_to_f32(u16::from_le_bytes([c[0], c[1]])) as f64;
+            for (dst, &c) in acc.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                let v = bf16_to_f32(u16::from_le_bytes(c)) as f64;
                 *dst += if is_uniform { v } else { w * v };
             }
         }
         DType::F16 => {
-            for (dst, c) in acc.iter_mut().zip(bytes.chunks_exact(2)) {
-                let v = f16_to_f32(u16::from_le_bytes([c[0], c[1]])) as f64;
+            for (dst, &c) in acc.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                let v = f16_to_f32(u16::from_le_bytes(c)) as f64;
                 *dst += if is_uniform { v } else { w * v };
             }
         }
         DType::F64 => {
-            for (dst, c) in acc.iter_mut().zip(bytes.chunks_exact(8)) {
-                let v = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            for (dst, &c) in acc.iter_mut().zip(bytes.as_chunks::<8>().0) {
+                let v = f64::from_le_bytes(c);
                 *dst += if is_uniform { v } else { w * v };
             }
         }
@@ -71,15 +71,15 @@ fn accumulate_derived_master_into_f64(
     if !has_exc {
         match parsed.rule {
             DerivedRule::RneBf16 => {
-                for (dst, m) in acc.iter_mut().zip(master_chunk.chunks_exact(4)) {
-                    let m_bits = u32::from_le_bytes([m[0], m[1], m[2], m[3]]);
+                for (dst, &m) in acc.iter_mut().zip(master_chunk.as_chunks::<4>().0) {
+                    let m_bits = u32::from_le_bytes(m);
                     let v = bf16_to_f32(rne_f32_to_bf16(m_bits)) as f64;
                     *dst += if is_uniform { v } else { w * v };
                 }
             }
             DerivedRule::RneFp16 => {
-                for (dst, m) in acc.iter_mut().zip(master_chunk.chunks_exact(4)) {
-                    let m_bits = u32::from_le_bytes([m[0], m[1], m[2], m[3]]);
+                for (dst, &m) in acc.iter_mut().zip(master_chunk.as_chunks::<4>().0) {
+                    let m_bits = u32::from_le_bytes(m);
                     let v = f16_to_f32(rne_f32_to_fp16(m_bits)) as f64;
                     *dst += if is_uniform { v } else { w * v };
                 }
@@ -89,7 +89,8 @@ fn accumulate_derived_master_into_f64(
     } else {
         match parsed.rule {
             DerivedRule::RneBf16 => {
-                for (i, (dst, m)) in acc.iter_mut().zip(master_chunk.chunks_exact(4)).enumerate() {
+                for (i, (dst, &m)) in acc.iter_mut().zip(master_chunk.as_chunks::<4>().0).enumerate()
+                {
                     let g_idx = c_start + i as u64;
                     let bits = if exc_pos < parsed.exceptions.len()
                         && parsed.exceptions[exc_pos].0 == g_idx
@@ -98,14 +99,15 @@ fn accumulate_derived_master_into_f64(
                         exc_pos += 1;
                         b
                     } else {
-                        rne_f32_to_bf16(u32::from_le_bytes([m[0], m[1], m[2], m[3]]))
+                        rne_f32_to_bf16(u32::from_le_bytes(m))
                     };
                     let v = bf16_to_f32(bits) as f64;
                     *dst += if is_uniform { v } else { w * v };
                 }
             }
             DerivedRule::RneFp16 => {
-                for (i, (dst, m)) in acc.iter_mut().zip(master_chunk.chunks_exact(4)).enumerate() {
+                for (i, (dst, &m)) in acc.iter_mut().zip(master_chunk.as_chunks::<4>().0).enumerate()
+                {
                     let g_idx = c_start + i as u64;
                     let bits = if exc_pos < parsed.exceptions.len()
                         && parsed.exceptions[exc_pos].0 == g_idx
@@ -114,7 +116,7 @@ fn accumulate_derived_master_into_f64(
                         exc_pos += 1;
                         b
                     } else {
-                        rne_f32_to_fp16(u32::from_le_bytes([m[0], m[1], m[2], m[3]]))
+                        rne_f32_to_fp16(u32::from_le_bytes(m))
                     };
                     let v = f16_to_f32(bits) as f64;
                     *dst += if is_uniform { v } else { w * v };

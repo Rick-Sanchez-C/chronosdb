@@ -308,10 +308,9 @@ fn validate_chain_depth(pred_mode: PredMode, chain_depth: u8) -> Result<()> {
 fn detect_const_byte(src: &[u8]) -> Option<u8> {
     let &first = src.first()?;
     let word = u64::from_ne_bytes([first; 8]);
-    let chunks = src.chunks_exact(8);
-    let rem = chunks.remainder();
-    for c in chunks {
-        let w = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+    let (chunks, rem) = src.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_ne_bytes(c);
         if w != word {
             return None;
         }
@@ -325,8 +324,7 @@ fn detect_const_byte(src: &[u8]) -> Option<u8> {
 #[inline]
 fn count_zeros_exact(src: &[u8]) -> usize {
     let mut total = 0usize;
-    let chunks = src.chunks_exact(64);
-    let rem = chunks.remainder();
+    let (chunks, rem) = src.as_chunks::<64>();
     for c in chunks {
         let mut local = 0u8;
         for &b in c {
@@ -1766,11 +1764,8 @@ impl<'a> ParsedDiskBlock<'a> {
             });
         }
         let mut chunk_hashes = Vec::with_capacity(n_chunks.min(4096));
-        for hbytes in chunk_hashes_slice.chunks_exact(8) {
-            chunk_hashes.push(u64::from_le_bytes([
-                hbytes[0], hbytes[1], hbytes[2], hbytes[3], hbytes[4], hbytes[5], hbytes[6],
-                hbytes[7],
-            ]));
+        for &hbytes in chunk_hashes_slice.as_chunks::<8>().0 {
+            chunk_hashes.push(u64::from_le_bytes(hbytes));
         }
 
         let plane_data_len = (payload_len_usize - dir_total) as u64;
@@ -1952,25 +1947,25 @@ pub(crate) fn chunk_diff_sq_f64(dtype: DType, curr: &[u8], prev: &[u8]) -> Resul
     let mut sum = 0.0_f64;
     match dtype {
         DType::F32 => {
-            for (c, p) in curr.chunks_exact(4).zip(prev.chunks_exact(4)) {
-                let cw = f32::from_bits(u32::from_le_bytes([c[0], c[1], c[2], c[3]])) as f64;
-                let pw = f32::from_bits(u32::from_le_bytes([p[0], p[1], p[2], p[3]])) as f64;
+            for (&c, &p) in curr.as_chunks::<4>().0.iter().zip(prev.as_chunks::<4>().0) {
+                let cw = f32::from_bits(u32::from_le_bytes(c)) as f64;
+                let pw = f32::from_bits(u32::from_le_bytes(p)) as f64;
                 let d = cw - pw;
                 sum += d * d;
             }
         }
         DType::BF16 => {
-            for (c, p) in curr.chunks_exact(2).zip(prev.chunks_exact(2)) {
-                let cw = bf16_to_f32(u16::from_le_bytes([c[0], c[1]])) as f64;
-                let pw = bf16_to_f32(u16::from_le_bytes([p[0], p[1]])) as f64;
+            for (&c, &p) in curr.as_chunks::<2>().0.iter().zip(prev.as_chunks::<2>().0) {
+                let cw = bf16_to_f32(u16::from_le_bytes(c)) as f64;
+                let pw = bf16_to_f32(u16::from_le_bytes(p)) as f64;
                 let d = cw - pw;
                 sum += d * d;
             }
         }
         DType::F16 => {
-            for (c, p) in curr.chunks_exact(2).zip(prev.chunks_exact(2)) {
-                let cw = f16_to_f32(u16::from_le_bytes([c[0], c[1]])) as f64;
-                let pw = f16_to_f32(u16::from_le_bytes([p[0], p[1]])) as f64;
+            for (&c, &p) in curr.as_chunks::<2>().0.iter().zip(prev.as_chunks::<2>().0) {
+                let cw = f16_to_f32(u16::from_le_bytes(c)) as f64;
+                let pw = f16_to_f32(u16::from_le_bytes(p)) as f64;
                 let d = cw - pw;
                 sum += d * d;
             }
