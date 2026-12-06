@@ -13,6 +13,9 @@ __all__ = [
     "ChronosIoError",
     "ChronosStateError",
     "PySeriesStore",
+    "available_host_ram_bytes",
+    "available_ram_per_rank_bytes",
+    "local_world_size",
     "zipnn_compress_tensor",
     "zipnn_decompress_tensor",
     "zstd_compress",
@@ -30,6 +33,9 @@ def zstd_compress(data: Any, level: int = 3) -> bytes: ...
 def zstd_decompress(data: Any, max_raw_bytes: int = ...) -> bytes: ...
 def zipnn_compress_tensor(data: Any, dtype: str, level: int = 22) -> bytes: ...
 def zipnn_decompress_tensor(data: Any, dtype: str) -> bytes: ...
+def available_host_ram_bytes() -> int | None: ...
+def available_ram_per_rank_bytes() -> int | None: ...
+def local_world_size() -> int: ...
 
 type _RawTensorTuple = tuple[str, str, str, list[int], np.ndarray[Any, Any]]
 type _RawTensorArg = tuple[str, str, str, list[int], Any]
@@ -59,6 +65,10 @@ class PySeriesStore:
         min_delta_savings_pct: int = ...,
         m_max_chain_depth: int = 0,
         max_keyframe_span: int = ...,
+        async_staging_pool_bytes: int = ...,
+        async_staging_pressure_relief: bool = ...,
+        async_staging_min_avail_bytes: int = ...,
+        async_staging_min_avail_pct: int = ...,
     ) -> PySeriesStore: ...
     @staticmethod
     def open(
@@ -71,6 +81,10 @@ class PySeriesStore:
         min_delta_savings_pct: int | None = None,
         m_max_chain_depth: int | None = None,
         max_keyframe_span: int | None = None,
+        async_staging_pool_bytes: int | None = None,
+        async_staging_pressure_relief: bool | None = None,
+        async_staging_min_avail_bytes: int | None = None,
+        async_staging_min_avail_pct: int | None = None,
     ) -> PySeriesStore: ...
     @staticmethod
     def open_recover(
@@ -83,6 +97,10 @@ class PySeriesStore:
         min_delta_savings_pct: int | None = None,
         m_max_chain_depth: int | None = None,
         max_keyframe_span: int | None = None,
+        async_staging_pool_bytes: int | None = None,
+        async_staging_pressure_relief: bool | None = None,
+        async_staging_min_avail_bytes: int | None = None,
+        async_staging_min_avail_pct: int | None = None,
     ) -> tuple[PySeriesStore, dict[str, Any]]: ...
     @property
     def path(self) -> str: ...
@@ -113,6 +131,14 @@ class PySeriesStore:
         tensors: list[_RawTensorArg],
         small_records: list[tuple[str, Any]] | None = None,
     ) -> None: ...
+    def ingest_file_ranges(
+        self,
+        step_id: int,
+        path: str | PathLike[str],
+        entries: list[tuple[str, str, str, list[int], int, int]],
+        small_records: list[tuple[str, Any]] | None = None,
+    ) -> int: ...
+    def async_staging_pool_stats(self) -> dict[str, int]: ...
     def wait_async(self) -> None: ...
     def diagnostics(self) -> list[dict[str, Any]]: ...
     def metrics(self) -> dict[str, int]: ...

@@ -34,13 +34,18 @@ pub use segment::{
 };
 pub use series::{
     AverageReport, BatchTensorProvider, CacheBudget, ConfigWarning, ConfigWarningKind,
-    PruneReport, RecoveryReport, SeriesConfig, SeriesStore, StepData, StorageBreakdown,
-    StoreMetrics, TensorBatchMeta, TensorInput, VerifyReport, ViewOutput, WarningSeverity,
-    DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES, DEFAULT_MAX_EXACT_PREV_CACHE_BYTES,
-    DEFAULT_MAX_KEYFRAME_SPAN, DEFAULT_MAX_VIEW_CACHE_BYTES, DEFAULT_MIN_DELTA_SAVINGS_PCT,
-    DEFAULT_SEGMENT_MAX_BYTES,
+    FileRangeSpec, PruneReport, RecoveryReport, SeriesConfig, SeriesStore, SharedTensorInput,
+    StepData, StorageBreakdown, StoreMetrics, TensorBatchMeta, TensorBytes, TensorInput,
+    VerifyReport, ViewOutput, WarningSeverity, DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES,
+    DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT, DEFAULT_ASYNC_STAGING_POOL_BYTES,
+    DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF, DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES,
+    DEFAULT_MAX_EXACT_PREV_CACHE_BYTES, DEFAULT_MAX_KEYFRAME_SPAN, DEFAULT_MAX_VIEW_CACHE_BYTES,
+    DEFAULT_MIN_DELTA_SAVINGS_PCT, DEFAULT_SEGMENT_MAX_BYTES,
 };
-pub use sysmem::{auto_exact_cache_budget, available_host_ram_bytes};
+pub use sysmem::{
+    auto_exact_cache_budget, available_host_ram_bytes, available_ram_per_rank_bytes,
+    local_world_size, total_host_ram_bytes, total_ram_per_rank_bytes,
+};
 pub use summary::{
     is_summary_eligible_dtype, MStats, SummaryAccumulator, TensorSummary, VStats,
     SUMMARY_FLAGS_KNOWN_MASK, SUMMARY_FLAG_HAS_M, SUMMARY_FLAG_HAS_NEG_V,

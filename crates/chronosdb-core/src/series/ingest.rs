@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -30,7 +31,7 @@ use super::cache::{class_cache_priority, ExactCacheItem, ViewCacheItem};
 use super::metrics::{elapsed_ns, AtomicMetrics};
 use super::{
     AsyncFinishGuard, AsyncIngestJob, AsyncIngestWorker, AsyncStatus, SeriesState, SeriesStore,
-    StepLoc, TensorInput, WriteState, INGEST_BATCH_TARGET_BYTES,
+    SharedTensorInput, StepLoc, TensorBytes, TensorInput, WriteState, INGEST_BATCH_TARGET_BYTES,
 };
 
 #[derive(Default)]
@@ -62,6 +63,18 @@ impl SeriesStore {
         &self,
         step_id: u64,
         tensors: Vec<TensorInput>,
+        small_records: Vec<SmallRecord>,
+    ) -> Result<()> {
+        let shared: Vec<SharedTensorInput> =
+            tensors.into_iter().map(SharedTensorInput::from).collect();
+        self.ingest_step_async_shared(step_id, shared, small_records)
+    }
+
+    /// Two-phase shared-payload asynchronous ingestion supporting zero-copy immutable buffers (`C4`).
+    pub fn ingest_step_async_shared(
+        &self,
+        step_id: u64,
+        tensors: Vec<SharedTensorInput>,
         small_records: Vec<SmallRecord>,
     ) -> Result<()> {
         // Hold `async_worker` across `wait_async()` + `active = true` + `tx.send()` so
@@ -96,7 +109,7 @@ impl SeriesStore {
                             status: &status_shared,
                             finished: false,
                         };
-                        let res = worker_store.ingest_step_owned_no_wait(
+                        let res = worker_store.ingest_step_shared_no_wait(
                             job.step_id,
                             job.tensors,
                             job.small_records,
@@ -158,7 +171,7 @@ impl SeriesStore {
         self.ingest_step_with_provider(step_id, &mut provider, small_records)
     }
 
-    /// Zero-copy owned ingestion: moves each `TensorInput.data` buffer into `Arc<Vec<u8>>`
+    /// Zero-copy owned ingestion: moves each `TensorInput.data` buffer into `TensorBytes`
     /// batch-by-batch, dropping uncached tensors before extracting subsequent batches.
     pub fn ingest_step_owned(
         &self,
@@ -167,7 +180,9 @@ impl SeriesStore {
         small_records: Vec<SmallRecord>,
     ) -> Result<usize> {
         self.wait_async()?;
-        self.ingest_step_owned_no_wait(step_id, tensors, small_records)
+        let shared: Vec<SharedTensorInput> =
+            tensors.into_iter().map(SharedTensorInput::from).collect();
+        self.ingest_step_shared_no_wait(step_id, shared, small_records)
     }
 
     /// Streams one checkpoint step lazily from a caller-provided [`BatchTensorProvider`] in `<= 96 MiB` batches (`PB-v2-05`).
@@ -181,10 +196,22 @@ impl SeriesStore {
         self.ingest_step_with_provider(step_id, provider, small_records)
     }
 
-    pub(super) fn ingest_step_owned_no_wait(
+    /// Streams one checkpoint step directly from file byte ranges in bounded `<= 96 MiB` `pread` batches (`P6.1-B`).
+    pub fn ingest_step_from_file_ranges(
         &self,
         step_id: u64,
-        tensors: Vec<TensorInput>,
+        path: &Path,
+        specs: Vec<FileRangeSpec>,
+        small_records: &[SmallRecord],
+    ) -> Result<usize> {
+        let mut provider = FileRangeBatchProvider::open(path, specs)?;
+        self.ingest_step_streaming(step_id, &mut provider, small_records)
+    }
+
+    pub(super) fn ingest_step_shared_no_wait(
+        &self,
+        step_id: u64,
+        tensors: Vec<SharedTensorInput>,
         small_records: Vec<SmallRecord>,
     ) -> Result<usize> {
         let (view_cfg, direct_threshold) = {
@@ -402,7 +429,7 @@ impl SeriesStore {
         metrics: &AtomicMetrics,
         batch_indices: &[usize],
         metas: &'a [TensorBatchMeta],
-        extracted: &HashMap<usize, Arc<Vec<u8>>>,
+        extracted: &HashMap<usize, TensorBytes>,
         tensor_ids: &[u32],
         master_by_name: &HashMap<&str, (usize, u32)>,
         compute_exact: bool,
@@ -413,9 +440,12 @@ impl SeriesStore {
 
         for &idx in batch_indices {
             let m = &metas[idx];
-            let data = Arc::clone(extracted.get(&idx).ok_or_else(|| {
-                ChronosError::InvalidState(format!("missing extracted tensor payload for idx {idx}"))
-            })?);
+            let data = extracted
+                .get(&idx)
+                .ok_or_else(|| {
+                    ChronosError::InvalidState(format!("missing extracted tensor payload for idx {idx}"))
+                })?
+                .clone();
             let tid = tensor_ids[idx];
             let n_elems = m.shape.iter().copied().product::<u64>();
             let name_key = (m.name.clone(), m.tensor_class);
@@ -440,12 +470,15 @@ impl SeriesStore {
                     let m_meta = &metas[m_idx];
                     let m_elems = m_meta.shape.iter().copied().product::<u64>();
                     if m_meta.dtype == DType::F32 && m_elems == n_elems {
-                        let m_data = Arc::clone(extracted.get(&m_idx).ok_or_else(|| {
-                            ChronosError::InvalidState(format!(
-                                "missing extracted Master payload for Derived '{}'",
-                                m.name
-                            ))
-                        })?);
+                        let m_data = extracted
+                            .get(&m_idx)
+                            .ok_or_else(|| {
+                                ChronosError::InvalidState(format!(
+                                    "missing extracted Master payload for Derived '{}'",
+                                    m.name
+                                ))
+                            })?
+                            .clone();
                         Some((
                             m_data,
                             match m.dtype {
@@ -892,7 +925,7 @@ impl SeriesStore {
         metas: &[TensorBatchMeta],
         master_by_name: &HashMap<&str, (usize, u32)>,
         include_derived_masters: bool,
-    ) -> Result<HashMap<usize, Arc<Vec<u8>>>> {
+    ) -> Result<HashMap<usize, TensorBytes>> {
         let mut extract_indices = batch.to_vec();
         if include_derived_masters {
             let in_batch: HashSet<usize> = batch.iter().copied().collect();
@@ -936,7 +969,7 @@ impl SeriesStore {
         metrics: &AtomicMetrics,
         step_id: u64,
         m: &TensorBatchMeta,
-        raw_arc: Arc<Vec<u8>>,
+        raw_arc: TensorBytes,
         tid: u32,
         pred_mode: PredMode,
         chain_depth: u8,
@@ -1573,7 +1606,100 @@ pub trait BatchTensorProvider: Send {
         self.len() == 0
     }
     fn meta(&self, idx: usize) -> &TensorBatchMeta;
-    fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<Arc<Vec<u8>>>>;
+    fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<TensorBytes>>;
+}
+
+/// File byte-range descriptor for native `O(96 MiB)` streaming ingestion (`P6.1-B`).
+#[derive(Debug, Clone)]
+pub struct FileRangeSpec {
+    pub meta: TensorBatchMeta,
+    pub file_offset: u64,
+}
+
+/// Native Rust `pread`-backed provider reading bounded `<= 96 MiB` batches directly from a checkpoint file (`P6.1-B`).
+pub(super) struct FileRangeBatchProvider {
+    file: File,
+    specs: Vec<FileRangeSpec>,
+}
+
+impl FileRangeBatchProvider {
+    pub(super) fn open(path: &Path, specs: Vec<FileRangeSpec>) -> Result<Self> {
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        for spec in &specs {
+            let tmp_schema = TensorSchema {
+                tensor_id: 0,
+                tensor_class: spec.meta.tensor_class,
+                dtype: spec.meta.dtype,
+                shape: spec.meta.shape.clone(),
+                name: spec.meta.name.clone(),
+            };
+            let expected_bytes = tmp_schema.byte_len()?;
+            if spec.meta.expected_bytes != expected_bytes {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "tensor '{}' ({:?}) expected_bytes {} != schema len {expected_bytes}",
+                    spec.meta.name, spec.meta.tensor_class, spec.meta.expected_bytes
+                )));
+            }
+            let end = spec
+                .file_offset
+                .checked_add(expected_bytes as u64)
+                .ok_or_else(|| {
+                    ChronosError::CorruptBlock(format!(
+                        "file range overflow for tensor '{}'",
+                        spec.meta.name
+                    ))
+                })?;
+            if end > file_len {
+                return Err(ChronosError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "tensor '{}' byte range [{}, {}) exceeds file length {}",
+                        spec.meta.name, spec.file_offset, end, file_len
+                    ),
+                )));
+            }
+        }
+        Ok(Self { file, specs })
+    }
+}
+
+impl BatchTensorProvider for FileRangeBatchProvider {
+    fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    fn meta(&self, idx: usize) -> &TensorBatchMeta {
+        &self.specs[idx].meta
+    }
+
+    fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<TensorBytes>> {
+        if indices.len() <= 1 {
+            let mut out = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                let spec = &self.specs[idx];
+                let raw = crate::segment::read_exact_at(
+                    &self.file,
+                    spec.file_offset,
+                    spec.meta.expected_bytes,
+                )?;
+                out.push(TensorBytes::from_vec(raw));
+            }
+            return Ok(out);
+        }
+        indices
+            .par_iter()
+            .map(|&idx| {
+                let spec = &self.specs[idx];
+                let raw = crate::segment::read_exact_at(
+                    &self.file,
+                    spec.file_offset,
+                    spec.meta.expected_bytes,
+                )?;
+                Ok(TensorBytes::from_vec(raw))
+            })
+            .collect()
+    }
 }
 
 /// Helper adapter wrapping borrowed `&[TensorInput]` for batched ingestion.
@@ -1622,29 +1748,31 @@ impl BatchTensorProvider for SliceBatchProvider<'_> {
     fn meta(&self, idx: usize) -> &TensorBatchMeta {
         &self.metas[idx]
     }
-    fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<Arc<Vec<u8>>>> {
+    fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<TensorBytes>> {
         Ok(indices
             .iter()
-            .map(|&idx| Arc::new(self.tensors[idx].data.clone()))
+            .map(|&idx| TensorBytes::from_vec(self.tensors[idx].data.clone()))
             .collect())
     }
 }
 
-/// Zero-copy adapter moving owned `Vec<TensorInput>` buffers out batch-by-batch.
+/// Zero-copy adapter moving owned/shared `Vec<SharedTensorInput>` buffers out batch-by-batch.
 pub(super) struct OwnedBatchProvider {
-    tensors: Vec<TensorInput>,
     metas: Vec<TensorBatchMeta>,
-    retained: Vec<Option<Arc<Vec<u8>>>>,
+    payloads: Vec<Option<TensorBytes>>,
     remaining_uses: Vec<u8>,
 }
 
 impl OwnedBatchProvider {
-    pub(super) fn new(tensors: Vec<TensorInput>, view_cfg: &ViewConfig, direct_threshold: u64) -> Result<Self> {
+    pub(super) fn new(
+        tensors: Vec<SharedTensorInput>,
+        view_cfg: &ViewConfig,
+        direct_threshold: u64,
+    ) -> Result<Self> {
         let mut metas = Vec::with_capacity(tensors.len());
+        let mut payloads = Vec::with_capacity(tensors.len());
         let mut step_bytes = 0u64;
-        let mut derived_pairs: std::collections::HashSet<(String, u64)> =
-            std::collections::HashSet::new();
-        for t in &tensors {
+        for t in tensors {
             let tmp_schema = TensorSchema {
                 tensor_id: 0,
                 tensor_class: t.tensor_class,
@@ -1662,39 +1790,33 @@ impl OwnedBatchProvider {
                     expected_bytes
                 )));
             }
-            if t.tensor_class == TensorClass::Derived {
-                let n_elems: u64 = t.shape.iter().copied().product();
-                derived_pairs.insert((t.name.clone(), n_elems));
-            }
             step_bytes = step_bytes.saturating_add(expected_bytes as u64);
             metas.push(TensorBatchMeta {
-                name: t.name.clone(),
+                name: t.name,
                 tensor_class: t.tensor_class,
                 dtype: t.dtype,
-                shape: t.shape.clone(),
+                shape: t.shape,
                 expected_bytes,
             });
+            payloads.push(Some(t.data));
         }
         let is_direct = step_bytes >= direct_threshold;
+        // `partition_index_batches(..., pair_derived_with_master = true)` pairs every eligible
+        // `Derived` with its `Master` inside the same batch and `extract_batch_map` extracts
+        // `Master` at most once per batch. Thus `Master` is extracted at most `1 + used_by_view` times.
         let remaining_uses: Vec<u8> = metas
             .iter()
             .map(|m| {
-                let n_elems: u64 = m.shape.iter().copied().product();
                 let used_by_view = is_direct
                     && m.tensor_class == TensorClass::Master
                     && is_summary_eligible_dtype(m.dtype)
                     && view_cfg.tau_for(m.dtype).is_some();
-                let used_by_derived = m.tensor_class == TensorClass::Master
-                    && m.dtype == DType::F32
-                    && derived_pairs.contains(&(m.name.clone(), n_elems));
-                1u8 + u8::from(used_by_view) + u8::from(used_by_derived)
+                1u8 + u8::from(used_by_view)
             })
             .collect();
-        let n = metas.len();
         Ok(Self {
-            tensors,
             metas,
-            retained: vec![None; n],
+            payloads,
             remaining_uses,
         })
     }
@@ -1707,28 +1829,26 @@ impl BatchTensorProvider for OwnedBatchProvider {
     fn meta(&self, idx: usize) -> &TensorBatchMeta {
         &self.metas[idx]
     }
-    fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<Arc<Vec<u8>>>> {
+    fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<TensorBytes>> {
         let mut out = Vec::with_capacity(indices.len());
         for &idx in indices {
             let rem = self.remaining_uses[idx];
             if rem > 1 {
                 self.remaining_uses[idx] = rem - 1;
-                if let Some(arc) = &self.retained[idx] {
-                    out.push(Arc::clone(arc));
-                } else {
-                    let raw = std::mem::take(&mut self.tensors[idx].data);
-                    let arc = Arc::new(raw);
-                    self.retained[idx] = Some(Arc::clone(&arc));
-                    out.push(arc);
-                }
+                let payload = self.payloads[idx].as_ref().ok_or_else(|| {
+                    ChronosError::InvalidState(format!(
+                        "OwnedBatchProvider missing retained payload for idx {idx}"
+                    ))
+                })?;
+                out.push(payload.clone());
             } else {
                 self.remaining_uses[idx] = 0;
-                if let Some(arc) = self.retained[idx].take() {
-                    out.push(arc);
-                } else {
-                    let raw = std::mem::take(&mut self.tensors[idx].data);
-                    out.push(Arc::new(raw));
-                }
+                let payload = self.payloads[idx].take().ok_or_else(|| {
+                    ChronosError::InvalidState(format!(
+                        "OwnedBatchProvider payload already consumed for idx {idx}"
+                    ))
+                })?;
+                out.push(payload);
             }
         }
         Ok(out)
@@ -1737,10 +1857,10 @@ impl BatchTensorProvider for OwnedBatchProvider {
 
 struct BatchEncodeJob<'a> {
     meta: &'a TensorBatchMeta,
-    data: Arc<Vec<u8>>,
+    data: TensorBytes,
     tid: u32,
     n_elems: u64,
-    derived_pair: Option<(Arc<Vec<u8>>, DerivedRule)>,
+    derived_pair: Option<(TensorBytes, DerivedRule)>,
     prev_exact: Option<ExactCacheItem>,
     kf_disk: Option<(u64, StepLoc, SegBlockEntry)>,
     prev_view: Option<Option<ViewCacheItem>>,

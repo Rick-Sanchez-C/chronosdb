@@ -128,6 +128,10 @@ class SeriesStore:
         min_delta_savings_pct: int = 10,
         m_max_chain_depth: int = 0,
         max_keyframe_span: int = 8,
+        async_staging_pool_bytes: int = 0,
+        async_staging_pressure_relief: bool = True,
+        async_staging_min_avail_bytes: int = 2 * 1024 * 1024 * 1024,
+        async_staging_min_avail_pct: int = 15,
     ) -> SeriesStore:
         raw_schema = None
         if schema is not None:
@@ -163,6 +167,10 @@ class SeriesStore:
             min_delta_savings_pct=min_delta_savings_pct,
             m_max_chain_depth=m_max_chain_depth,
             max_keyframe_span=max_keyframe_span,
+            async_staging_pool_bytes=async_staging_pool_bytes,
+            async_staging_pressure_relief=async_staging_pressure_relief,
+            async_staging_min_avail_bytes=async_staging_min_avail_bytes,
+            async_staging_min_avail_pct=async_staging_min_avail_pct,
         )
         return cls(core)
 
@@ -179,6 +187,10 @@ class SeriesStore:
         min_delta_savings_pct: int | None = None,
         m_max_chain_depth: int | None = None,
         max_keyframe_span: int | None = None,
+        async_staging_pool_bytes: int | None = None,
+        async_staging_pressure_relief: bool | None = None,
+        async_staging_min_avail_bytes: int | None = None,
+        async_staging_min_avail_pct: int | None = None,
     ) -> SeriesStore:
         return cls(
             PySeriesStore.open(
@@ -191,6 +203,10 @@ class SeriesStore:
                 min_delta_savings_pct=min_delta_savings_pct,
                 m_max_chain_depth=m_max_chain_depth,
                 max_keyframe_span=max_keyframe_span,
+                async_staging_pool_bytes=async_staging_pool_bytes,
+                async_staging_pressure_relief=async_staging_pressure_relief,
+                async_staging_min_avail_bytes=async_staging_min_avail_bytes,
+                async_staging_min_avail_pct=async_staging_min_avail_pct,
             )
         )
 
@@ -207,6 +223,10 @@ class SeriesStore:
         min_delta_savings_pct: int | None = None,
         m_max_chain_depth: int | None = None,
         max_keyframe_span: int | None = None,
+        async_staging_pool_bytes: int | None = None,
+        async_staging_pressure_relief: bool | None = None,
+        async_staging_min_avail_bytes: int | None = None,
+        async_staging_min_avail_pct: int | None = None,
     ) -> tuple[SeriesStore, RecoveryReport]:
         core, rep = PySeriesStore.open_recover(
             path,
@@ -218,6 +238,10 @@ class SeriesStore:
             min_delta_savings_pct=min_delta_savings_pct,
             m_max_chain_depth=m_max_chain_depth,
             max_keyframe_span=max_keyframe_span,
+            async_staging_pool_bytes=async_staging_pool_bytes,
+            async_staging_pressure_relief=async_staging_pressure_relief,
+            async_staging_min_avail_bytes=async_staging_min_avail_bytes,
+            async_staging_min_avail_pct=async_staging_min_avail_pct,
         )
         return cls(core), RecoveryReport(
             used_prev_manifest=bool(rep["used_prev_manifest"]),
@@ -285,6 +309,22 @@ class SeriesStore:
         | Sequence[tuple[str, bytes | bytearray | memoryview]]
         | None = None,
     ) -> int:
+        """Synchronously ingests one checkpoint step in bounded ``<= 96 MiB`` batches.
+
+        Non-mutation contract (torn-snapshot prevention):
+            To preserve an ``O(96 MiB)`` memory budget, ``ingest_step()`` does not copy the
+            entire step upfront. Callers **must not mutate** any input array/buffer until
+            ``ingest_step()`` returns; mutating buffers from another thread (or overwriting
+            in-place) mid-call can produce torn snapshots across batches or between ``SEC_VIEW``
+            and ``SEC_WEIGHTS``. If you need to resume training/mutating buffers immediately,
+            use :meth:`ingest_step_async` instead.
+
+        CKSG v2 trade-off note:
+            When ``view_enabled=True``, ``step_bytes >= direct_segment_threshold_bytes``, and
+            mutable buffers (``numpy.ndarray`` / ``torch.Tensor`` / ``bytearray``) are passed,
+            ``Master`` tensors are extracted once for ``SEC_VIEW`` and once for ``SEC_WEIGHTS``.
+            Immutable ``bytes`` inputs are retained zero-copy in both passes.
+        """
         return self._core.ingest_step(
             step_id,
             _coerce_tensors(tensors),
@@ -299,11 +339,22 @@ class SeriesStore:
         | Sequence[tuple[str, bytes | bytearray | memoryview]]
         | None = None,
     ) -> None:
+        """Two-phase async snapshot ingest (``max_inflight=1``).
+
+        Captures a consistent snapshot of all mutable input buffers before returning (retaining
+        immutable ``bytes`` zero-copy), so callers may safely mutate or overwrite input tensors
+        immediately after this method returns. Concurrent callers are serialized before snapshot
+        allocation to prevent duplicate RAM spikes.
+        """
         self._core.ingest_step_async(
             step_id,
             _coerce_tensors(tensors),
             _coerce_small_records(small_records),
         )
+
+    def async_staging_pool_stats(self) -> dict[str, int]:
+        """Returns runtime counters and byte usage for the opt-in async staging pool."""
+        return self._core.async_staging_pool_stats()
 
     def wait_async(self) -> None:
         self._core.wait_async()

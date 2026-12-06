@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import os
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
+import pytest
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from chronosdb import SeriesStore, TensorInput, ViewConfig, adapters, io_safetensors
+import chronosdb
+from chronosdb import ChronosIoError, SeriesStore, TensorInput, ViewConfig, adapters, io_safetensors
 
 
 def test_torch_bfloat16_nan_and_neg_zero_preserved_in_wal_and_segment(tmp_path: Path) -> None:
@@ -430,3 +435,250 @@ def test_p2_bytes_to_numpy_alignment_edge_shapes_and_torch_conversion(tmp_path: 
                 assert torch.equal(t.view(torch.uint16), torch.from_numpy(expected_arr.copy()))
             else:
                 assert torch.equal(t, torch.from_numpy(expected_arr.copy()))
+
+
+def test_p6_ingest_safetensors_file_streaming_fd_clean_and_truncation_safe(tmp_path: Path) -> None:
+    st_path = tmp_path / "model.safetensors"
+    raw_u16 = torch.tensor(
+        [0x0000, 0x8000, 0x0001, 0x7F7F, 0x7F80, 0xFF80, 0x7FC1, 0xFFFF],
+        dtype=torch.uint16,
+    )
+    bf16_t = raw_u16.view(torch.bfloat16).reshape(2, 4)
+    f32_t = torch.linspace(-2.0, 2.0, 1024, dtype=torch.float32).reshape(32, 32)
+    m_t = torch.arange(1024, dtype=torch.float32).reshape(32, 32) * 0.01
+
+    save_file(
+        {"weight": f32_t, "derived_w": bf16_t, "opt.exp_avg": m_t},
+        str(st_path),
+        metadata={"epoch": "3", "format": "pt"},
+    )
+
+    def resolver(name: str) -> str:
+        if name == "derived_w":
+            return "derived"
+        if name == "opt.exp_avg":
+            return "m"
+        return "master"
+
+    store = SeriesStore.create(
+        tmp_path / "st_stream_store",
+        segment_steps=16,
+        direct_segment_threshold_bytes=1,
+        view=ViewConfig(enabled=True, block_elems=256, dtypes=("f32",)),
+    )
+    written = io_safetensors.ingest_safetensors_file(
+        store,
+        0,
+        st_path,
+        class_resolver=resolver,
+        small_records={"extra": b"ok"},
+    )
+    assert written > 0
+
+    # Verify repeated ingest_safetensors_file calls to WAL do not retain any extra FDs on st_path
+    wal_store = SeriesStore.create(
+        tmp_path / "st_stream_wal_fd",
+        segment_steps=16,
+        direct_segment_threshold_bytes=64 * 1024 * 1024,
+    )
+    fds_before = len(os.listdir("/dev/fd")) if Path("/dev/fd").exists() else None
+    for sid in range(3):
+        io_safetensors.ingest_safetensors_file(wal_store, sid, st_path, class_resolver=resolver)
+    if fds_before is not None:
+        fds_after = len(os.listdir("/dev/fd"))
+        assert fds_after <= fds_before
+    wal_store.close()
+
+    step0 = store.read_step(0)
+    assert step0.get("weight", "master").raw_bytes() == f32_t.numpy().tobytes()
+    assert step0.get("derived_w", "derived").raw_bytes() == raw_u16.numpy().tobytes()
+    assert step0.get("opt.exp_avg", "m").raw_bytes() == m_t.numpy().tobytes()
+    assert step0.small_records["extra"] == b"ok"
+    assert '"epoch": "3"' in step0.small_records["__safetensors_metadata__"].decode("utf-8")
+    assert store.verify().n_steps == 1
+
+    # Truncated safetensors file raises a clean ValueError/ChronosIoError without crashing
+    trunc_path = tmp_path / "truncated.safetensors"
+    full_bytes = st_path.read_bytes()
+    trunc_path.write_bytes(full_bytes[:-16])
+    with pytest.raises((ValueError, ChronosIoError)):
+        io_safetensors.ingest_safetensors_file(store, 1, trunc_path, class_resolver=resolver)
+    store.close()
+
+
+def test_p6_pinned_buffer_pool_and_non_blocking_per_device_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Context manager, reuse, clear(), and LOCAL_WORLD_SIZE ResourceWarning
+    with adapters.PinnedBufferPool(max_bytes=1024 * 1024, pin_memory=False) as pool:
+        v0, h0 = pool.acquire((4, 8), torch.float32)
+        assert v0.shape == (4, 8) and v0.dtype == torch.float32
+        assert pool.misses == 1 and pool.hits == 0
+        assert pool.allocated_bytes == 128 and pool.idle_bytes == 0
+        pool.release(h0)
+        assert pool.idle_bytes == 128
+        v1, h1 = pool.acquire((4, 8), torch.float32)
+        assert pool.hits == 1
+        assert v1.data_ptr() == v0.data_ptr()
+        pool.release(h1)
+    assert pool.allocated_bytes == 0 and pool.idle_bytes == 0
+
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    per_rank = chronosdb._core.available_ram_per_rank_bytes()
+    assert per_rank is not None
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        warn_pool = adapters.PinnedBufferPool(max_bytes=(per_rank // 2) + 1024, pin_memory=False)
+    assert any(
+        issubclass(w.category, ResourceWarning)
+        and "pinned_pool_oom_risk" in str(w.message)
+        and "LOCAL_WORLD_SIZE=8" in str(w.message)
+        for w in caught
+    )
+    warn_pool.clear()
+
+    # 2. Mocked multi-device CUDA D2H verifies per-device torch.cuda.synchronize(dev)
+    events: list[tuple[str, Any]] = []
+    real_torch = torch
+
+    class _CopyProxy:
+        def __init__(self, inner: torch.Tensor) -> None:
+            self._t = inner
+
+        @property
+        def dtype(self) -> Any:
+            return self._t.dtype
+
+        @property
+        def shape(self) -> Any:
+            return self._t.shape
+
+        def view(self, dt: Any) -> _CopyProxy:
+            return _CopyProxy(self._t.view(dt))
+
+        def reshape(self, sh: Any) -> _CopyProxy:
+            return _CopyProxy(self._t.reshape(sh))
+
+        def element_size(self) -> int:
+            return int(self._t.element_size())
+
+        def numpy(self) -> np.ndarray[Any, Any]:
+            return self._t.numpy()
+
+        def copy_(self, src: Any, non_blocking: bool = False) -> _CopyProxy:
+            events.append(("copy_", (src.device, non_blocking)))
+            self._t.copy_(src._cpu)
+            return self
+
+    class _FakeCudaTensor:
+        def __init__(self, cpu_tensor: torch.Tensor, dev: str) -> None:
+            self._cpu = cpu_tensor
+            self.device = dev
+            self.is_cuda = True
+            self.dtype = cpu_tensor.dtype
+            self.shape = cpu_tensor.shape
+
+        def detach(self) -> _FakeCudaTensor:
+            return self
+
+        def contiguous(self) -> _FakeCudaTensor:
+            return self
+
+    def fake_empty(shape: Any, *, dtype: Any, device: str = "cpu", pin_memory: bool = False) -> Any:
+        return _CopyProxy(real_torch.empty(shape, dtype=dtype, device=device, pin_memory=pin_memory))
+
+    def fake_sync(dev: Any = None) -> None:
+        if dev is None:
+            raise AssertionError("global torch.cuda.synchronize() must not be called; expected per-device sync")
+        events.append(("sync", dev))
+
+    fake_cuda = SimpleNamespace(is_available=lambda: False, synchronize=fake_sync)
+    mock_torch = SimpleNamespace(
+        float32=real_torch.float32,
+        bfloat16=real_torch.bfloat16,
+        float16=real_torch.float16,
+        float64=real_torch.float64,
+        int8=real_torch.int8,
+        uint8=real_torch.uint8,
+        int16=real_torch.int16,
+        uint16=real_torch.uint16,
+        int32=real_torch.int32,
+        int64=real_torch.int64,
+        bool=real_torch.bool,
+        empty=fake_empty,
+        from_numpy=real_torch.from_numpy,
+        cuda=fake_cuda,
+    )
+    monkeypatch.setattr(adapters, "_TORCH_MODULE", mock_torch)
+    monkeypatch.setattr(adapters, "_TORCH_DTYPE_MAP", None)
+
+    store = SeriesStore.create(tmp_path / "p6_cuda_mock", segment_steps=4)
+
+    class _RecordingStore:
+        def __init__(self, inner: SeriesStore) -> None:
+            self._inner = inner
+
+        def ingest_step(self, step_id: int, tensors: Any, small_records: Any = None) -> int:
+            events.append(("ingest_step", step_id))
+            return self._inner.ingest_step(step_id, tensors, small_records=small_records)
+
+        def ingest_step_async(self, step_id: int, tensors: Any, small_records: Any = None) -> None:
+            events.append(("ingest_step_async", step_id))
+            self._inner.ingest_step_async(step_id, tensors, small_records=small_records)
+
+    rec_store = _RecordingStore(store)
+
+    t0 = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32).reshape(4, 4)
+    t1 = torch.tensor([0x3F80, 0x8000, 0x7FC1, 0xFF80], dtype=torch.uint16).view(torch.bfloat16)
+    t2 = torch.arange(8, dtype=torch.float32)
+
+    with adapters.PinnedBufferPool(max_bytes=1024 * 1024, pin_memory=False) as d2h_pool:
+        adapters.ingest_torch_checkpoint(
+            rec_store,
+            0,
+            {
+                ("w0", "master"): _FakeCudaTensor(t0, "cuda:0"),
+                ("w1", "derived"): _FakeCudaTensor(t1, "cuda:1"),
+                ("cpu_w", "buffer"): t2,
+            },
+            non_blocking=True,
+            pinned_pool=d2h_pool,
+        )
+        # Borrowed buffers must be released right after ingest returns
+        assert d2h_pool.idle_bytes == d2h_pool.allocated_bytes and d2h_pool.allocated_bytes > 0
+        sync_idx_0 = events.index(("sync", "cuda:0"))
+        sync_idx_1 = events.index(("sync", "cuda:1"))
+        ingest_idx = events.index(("ingest_step", 0))
+        assert sync_idx_0 < ingest_idx and sync_idx_1 < ingest_idx
+        assert [ev for ev in events if ev[0] == "sync"] == [("sync", "cuda:0"), ("sync", "cuda:1")]
+        assert ("copy_", ("cuda:0", True)) in events
+        assert ("copy_", ("cuda:1", True)) in events
+
+        events.clear()
+        adapters.ingest_torch_checkpoint_async(
+            rec_store,
+            1,
+            {
+                ("w0", "master"): _FakeCudaTensor(t0 + 1.0, "cuda:0"),
+                ("w1", "derived"): _FakeCudaTensor(t1, "cuda:1"),
+                ("cpu_w", "buffer"): t2,
+            },
+            non_blocking=True,
+            pinned_pool=d2h_pool,
+        )
+        assert d2h_pool.hits >= 2
+        assert d2h_pool.idle_bytes == d2h_pool.allocated_bytes
+        sync_idx_0 = events.index(("sync", "cuda:0"))
+        sync_idx_1 = events.index(("sync", "cuda:1"))
+        ingest_async_idx = events.index(("ingest_step_async", 1))
+        assert sync_idx_0 < ingest_async_idx and sync_idx_1 < ingest_async_idx
+
+    store.wait_async()
+    out0, _ = adapters.read_torch_checkpoint(store, 0)
+    assert torch.equal(out0["w0"], t0)
+    assert torch.equal(out0["w1"].view(torch.uint16), t1.view(torch.uint16))
+    assert torch.equal(out0["cpu_w"], t2)
+    out1, _ = adapters.read_torch_checkpoint(store, 1)
+    assert torch.equal(out1["w0"], t0 + 1.0)
+    assert store.verify().n_steps == 2
+    store.close()
