@@ -1,0 +1,10 @@
+[workspace]
+members = ["crates/chronosdb-core", "crates/chronosdb-py"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "Apache-2.0"
+authors = ["Ricardo Enrique Lopez Bernal"]
+repository = "https://github.com/Rick-Sanchez-C/chronosdb"

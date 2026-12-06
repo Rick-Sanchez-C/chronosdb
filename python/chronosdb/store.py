@@ -1,0 +1,459 @@
+"""High-level v2 `SeriesStore` API wrapping `chronosdb._core.PySeriesStore` (`PB-v2-01`)."""
+
+from __future__ import annotations
+
+from os import PathLike
+from pathlib import Path
+from typing import Any, Literal, Mapping, Sequence
+
+import numpy as np
+
+from ._core import PySeriesStore
+from .types import (
+    AverageReport,
+    PruneReport,
+    RecoveryReport,
+    StepData,
+    TensorInput,
+    TensorOutput,
+    TensorSpec,
+    TensorSummary,
+    VerifyReport,
+    ViewConfig,
+    _keyed_tensor_dict,
+    normalize_tensor_class,
+)
+
+
+def _coerce_tensors(
+    tensors: Sequence[TensorInput]
+    | Mapping[str | tuple[str, str], TensorInput | np.ndarray | Any],
+) -> list[tuple[str, str, str, list[int], Any]]:
+    out: list[tuple[str, str, str, list[int], Any]] = []
+    if isinstance(tensors, Mapping):
+        for key, val in tensors.items():
+            if isinstance(val, TensorInput):
+                out.append(val.as_raw_tuple())
+            elif isinstance(key, tuple):
+                if len(key) != 2:
+                    raise ValueError(
+                        f"mapping tuple key must be (name, tensor_class), got {key!r}"
+                    )
+                t_name, t_class = key
+                out.append(TensorInput(t_name, val, tensor_class=t_class).as_raw_tuple())
+            elif isinstance(key, str):
+                out.append(TensorInput(key, val, tensor_class="master").as_raw_tuple())
+            else:
+                raise TypeError(f"invalid tensor mapping key {key!r}")
+        return out
+
+    for item in tensors:
+        if isinstance(item, TensorInput):
+            out.append(item.as_raw_tuple())
+        elif isinstance(item, tuple) and len(item) == 5:
+            t_name, t_class, t_dtype, t_shape, t_data = item
+            out.append(
+                TensorInput(
+                    t_name,
+                    t_data,
+                    tensor_class=t_class,
+                    dtype=t_dtype,
+                    shape=t_shape,
+                ).as_raw_tuple()
+            )
+        else:
+            raise TypeError(
+                f"expected TensorInput sequence or mapping, got item of type {type(item)!r}"
+            )
+    return out
+
+
+def _coerce_small_records(
+    small_records: Mapping[str, bytes | bytearray | memoryview]
+    | Sequence[tuple[str, bytes | bytearray | memoryview]]
+    | None,
+) -> list[tuple[str, Any]] | None:
+    if small_records is None:
+        return None
+    if isinstance(small_records, Mapping):
+        return [(str(k), v) for k, v in small_records.items()]
+    return [(str(k), v) for k, v in small_records]
+
+
+def _tuple_to_output(raw: tuple[str, str, str, list[int], np.ndarray]) -> TensorOutput:
+    name, tc, dt, shape, arr = raw
+    return TensorOutput(
+        name=name,
+        tensor_class=tc,
+        dtype=dt,
+        shape=tuple(int(d) for d in shape),
+        array=arr,
+    )
+
+
+class SeriesStore:
+    """Unified ChronosDB v2 storage handle (`manifest.bin` + `wal.log` + `sNNNNNN.seg`)."""
+
+    __slots__ = ("_core",)
+
+    def __init__(self, core: PySeriesStore) -> None:
+        self._core = core
+
+    @classmethod
+    def create(
+        cls,
+        path: str | PathLike[str],
+        schema: Sequence[TensorSpec | tuple[str, str, str, Sequence[int]]] | None = None,
+        *,
+        segment_steps: int = 16,
+        max_chain_depth: int = 8,
+        exact_zstd_level: int = 3,
+        fast_ingest: bool = False,
+        view: ViewConfig | None = None,
+        max_view_cache_bytes: int = 512 * 1024 * 1024,
+        max_exact_prev_cache_bytes: int | Literal["auto"] = "auto",
+        segment_max_bytes: int = 4 * 1024 * 1024 * 1024,
+        direct_segment_threshold_bytes: int = 256 * 1024 * 1024,
+        min_delta_savings_pct: int = 10,
+        m_max_chain_depth: int = 0,
+        max_keyframe_span: int = 8,
+    ) -> SeriesStore:
+        raw_schema = None
+        if schema is not None:
+            raw_schema = []
+            for item in schema:
+                if isinstance(item, TensorSpec):
+                    raw_schema.append(item.as_tuple())
+                else:
+                    n, tc, dt, sh = item
+                    raw_schema.append(
+                        (n, normalize_tensor_class(tc), dt, [int(d) for d in sh])
+                    )
+        vcfg = view if view is not None else ViewConfig()
+        core = PySeriesStore.create(
+            str(Path(path)),
+            schema=raw_schema,
+            segment_steps=segment_steps,
+            max_chain_depth=max_chain_depth,
+            exact_zstd_level=exact_zstd_level,
+            fast_ingest=fast_ingest,
+            view_enabled=vcfg.enabled,
+            view_block_elems=vcfg.block_elems,
+            view_keyframe=vcfg.view_keyframe,
+            view_zstd_level=vcfg.zstd_level,
+            tau_f32=vcfg.tau_f32,
+            tau_bf16=vcfg.tau_bf16,
+            tau_f16=vcfg.tau_f16,
+            view_dtype_mask=vcfg.dtype_mask(),
+            max_view_cache_bytes=max_view_cache_bytes,
+            max_exact_prev_cache_bytes=max_exact_prev_cache_bytes,
+            segment_max_bytes=segment_max_bytes,
+            direct_segment_threshold_bytes=direct_segment_threshold_bytes,
+            min_delta_savings_pct=min_delta_savings_pct,
+            m_max_chain_depth=m_max_chain_depth,
+            max_keyframe_span=max_keyframe_span,
+        )
+        return cls(core)
+
+    @classmethod
+    def open(
+        cls,
+        path: str | PathLike[str],
+        *,
+        fast_ingest: bool | None = None,
+        max_view_cache_bytes: int | None = None,
+        max_exact_prev_cache_bytes: int | Literal["auto"] | None = None,
+        segment_max_bytes: int | None = None,
+        direct_segment_threshold_bytes: int | None = None,
+        min_delta_savings_pct: int | None = None,
+        m_max_chain_depth: int | None = None,
+        max_keyframe_span: int | None = None,
+    ) -> SeriesStore:
+        return cls(
+            PySeriesStore.open(
+                str(Path(path)),
+                fast_ingest=fast_ingest,
+                max_view_cache_bytes=max_view_cache_bytes,
+                max_exact_prev_cache_bytes=max_exact_prev_cache_bytes,
+                segment_max_bytes=segment_max_bytes,
+                direct_segment_threshold_bytes=direct_segment_threshold_bytes,
+                min_delta_savings_pct=min_delta_savings_pct,
+                m_max_chain_depth=m_max_chain_depth,
+                max_keyframe_span=max_keyframe_span,
+            )
+        )
+
+    @classmethod
+    def open_recover(
+        cls,
+        path: str | PathLike[str],
+        *,
+        fast_ingest: bool | None = None,
+        max_view_cache_bytes: int | None = None,
+        max_exact_prev_cache_bytes: int | Literal["auto"] | None = None,
+        segment_max_bytes: int | None = None,
+        direct_segment_threshold_bytes: int | None = None,
+        min_delta_savings_pct: int | None = None,
+        m_max_chain_depth: int | None = None,
+        max_keyframe_span: int | None = None,
+    ) -> tuple[SeriesStore, RecoveryReport]:
+        core, rep = PySeriesStore.open_recover(
+            str(Path(path)),
+            fast_ingest=fast_ingest,
+            max_view_cache_bytes=max_view_cache_bytes,
+            max_exact_prev_cache_bytes=max_exact_prev_cache_bytes,
+            segment_max_bytes=segment_max_bytes,
+            direct_segment_threshold_bytes=direct_segment_threshold_bytes,
+            min_delta_savings_pct=min_delta_savings_pct,
+            m_max_chain_depth=m_max_chain_depth,
+            max_keyframe_span=max_keyframe_span,
+        )
+        return cls(core), RecoveryReport(
+            used_prev_manifest=bool(rep["used_prev_manifest"]),
+            recovered_wal_steps=int(rep["recovered_wal_steps"]),
+            deduplicated_wal_steps=int(rep["deduplicated_wal_steps"]),
+            truncated_wal_tail_bytes=int(rep["truncated_wal_tail_bytes"]),
+            cleaned_temp_files=int(rep["cleaned_temp_files"]),
+        )
+
+    @property
+    def path(self) -> Path:
+        return Path(self._core.path)
+
+    @property
+    def step_ids(self) -> list[int]:
+        return list(self._core.step_ids())
+
+    @property
+    def segment_ids(self) -> list[int]:
+        return list(self._core.segment_ids())
+
+    @property
+    def wal_step_ids(self) -> list[int]:
+        return list(self._core.wal_step_ids())
+
+    @property
+    def schema(self) -> list[TensorSpec]:
+        return [
+            TensorSpec(
+                name=entry["name"],
+                tensor_class=entry["tensor_class"],
+                dtype=entry["dtype"],
+                shape=tuple(int(d) for d in entry["shape"]),
+            )
+            for entry in self._core.schema()
+        ]
+
+    @property
+    def view_config(self) -> ViewConfig:
+        return ViewConfig.from_raw_dict(dict(self._core.view_config()))
+
+    def ingest_step(
+        self,
+        step_id: int,
+        tensors: Sequence[TensorInput]
+        | Mapping[str | tuple[str, str], TensorInput | np.ndarray | Any],
+        small_records: Mapping[str, bytes | bytearray | memoryview]
+        | Sequence[tuple[str, bytes | bytearray | memoryview]]
+        | None = None,
+    ) -> int:
+        return int(
+            self._core.ingest_step(
+                step_id,
+                _coerce_tensors(tensors),
+                _coerce_small_records(small_records),
+            )
+        )
+
+    def ingest_step_async(
+        self,
+        step_id: int,
+        tensors: Sequence[TensorInput]
+        | Mapping[str | tuple[str, str], TensorInput | np.ndarray | Any],
+        small_records: Mapping[str, bytes | bytearray | memoryview]
+        | Sequence[tuple[str, bytes | bytearray | memoryview]]
+        | None = None,
+    ) -> None:
+        self._core.ingest_step_async(
+            step_id,
+            _coerce_tensors(tensors),
+            _coerce_small_records(small_records),
+        )
+
+    def wait_async(self) -> None:
+        self._core.wait_async()
+
+    def flush(self) -> dict[str, Any] | None:
+        res = self._core.flush()
+        return None if res is None else dict(res)
+
+    def read_step(self, step_id: int) -> StepData:
+        raw_tensors, raw_smalls = self._core.read_step(step_id)
+        tensors = [_tuple_to_output(t) for t in raw_tensors]
+        smalls = {name: bytes(payload) for name, payload in raw_smalls}
+        return StepData(step_id=step_id, tensors=tensors, small_records=smalls)
+
+    def read_weights_items(
+        self,
+        step_ids: Sequence[int],
+    ) -> dict[int, list[TensorOutput]]:
+        rows = self._core.read_weights([int(s) for s in step_ids])
+        return {
+            int(sid): [_tuple_to_output(t) for t in tensors]
+            for sid, tensors in rows
+        }
+
+    def read_weights(
+        self,
+        step_ids: Sequence[int],
+        *,
+        tensor_class: str | None = None,
+    ) -> dict[int, dict[str, TensorOutput]]:
+        rows = self.read_weights_items(step_ids)
+        if tensor_class is None:
+            return {sid: _keyed_tensor_dict(items) for sid, items in rows.items()}
+        tc = normalize_tensor_class(tensor_class)
+        return {
+            sid: {t.name: t for t in items if t.tensor_class == tc}
+            for sid, items in rows.items()
+        }
+
+    def read_view(
+        self,
+        step_ids: Sequence[int] | None = None,
+        *,
+        tensors: Sequence[str] | None = None,
+    ) -> dict[int, dict[str, np.ndarray]]:
+        sids = None if step_ids is None else [int(s) for s in step_ids]
+        tnames = None if tensors is None else [str(t) for t in tensors]
+        rows = self._core.read_view(step_ids=sids, tensors=tnames)
+        return {
+            int(sid): {name: arr for name, _tid, _shape, arr in items}
+            for sid, items in rows
+        }
+
+    def read_summary(
+        self,
+        step_ids: Sequence[int] | None = None,
+        *,
+        tensors: Sequence[str] | None = None,
+    ) -> dict[int, dict[str, TensorSummary]]:
+        sids = None if step_ids is None else [int(s) for s in step_ids]
+        tnames = None if tensors is None else [str(t) for t in tensors]
+        rows = self._core.read_summary(step_ids=sids, tensors=tnames)
+        return {
+            int(sid): {
+                name: TensorSummary.from_raw_dict(name, raw_dict)
+                for name, raw_dict in items
+            }
+            for sid, items in rows
+        }
+
+    def read_tensor_trajectory(
+        self,
+        tensor_name: str,
+        step_ids: Sequence[int] | None = None,
+        *,
+        tensor_class: str = "master",
+    ) -> dict[int, TensorOutput]:
+        tc = normalize_tensor_class(tensor_class)
+        sids = None if step_ids is None else [int(s) for s in step_ids]
+        rows = self._core.read_tensor_trajectory(
+            tensor_name,
+            tensor_class=tc,
+            step_ids=sids,
+        )
+        return {
+            int(sid): TensorOutput(
+                name=tensor_name,
+                tensor_class=tc,
+                dtype=dt,
+                shape=tuple(int(d) for d in shape),
+                array=arr,
+            )
+            for sid, dt, shape, arr in rows
+        }
+
+    def read_tensor_slice(
+        self,
+        step_id: int,
+        tensor_name: str,
+        elem_start: int,
+        elem_end: int,
+        *,
+        tensor_class: str = "master",
+    ) -> TensorOutput:
+        tc = normalize_tensor_class(tensor_class)
+        dt, _full_shape, arr = self._core.read_tensor_slice(
+            int(step_id),
+            tensor_name,
+            int(elem_start),
+            int(elem_end),
+            tensor_class=tc,
+        )
+        return TensorOutput(
+            name=tensor_name,
+            tensor_class=tc,
+            dtype=dt,
+            shape=tuple(int(d) for d in arr.shape),
+            array=arr,
+        )
+
+    def prune_steps(self, keep_step_ids: Sequence[int]) -> PruneReport:
+        rep = self._core.prune_steps([int(s) for s in keep_step_ids])
+        return PruneReport(
+            kept_steps=int(rep["kept_steps"]),
+            removed_steps=int(rep["removed_steps"]),
+            rebased_blocks=int(rep["rebased_blocks"]),
+            rebased_views=int(rep["rebased_views"]),
+            rewritten_segments=int(rep["rewritten_segments"]),
+            removed_segments=int(rep["removed_segments"]),
+            bytes_rewritten=int(rep["bytes_rewritten"]),
+            bytes_reclaimed=int(rep["bytes_reclaimed"]),
+        )
+
+    def average_steps(
+        self,
+        step_ids: Sequence[int],
+        out_path: str | PathLike[str],
+        *,
+        weights: Sequence[float] | None = None,
+        tensor_class: str = "derived",
+    ) -> AverageReport:
+        tc = normalize_tensor_class(tensor_class)
+        w_arg = None if weights is None else [float(w) for w in weights]
+        rep = self._core.average_steps(
+            [int(s) for s in step_ids],
+            str(Path(out_path)),
+            weights=w_arg,
+            tensor_class=tc,
+        )
+        return AverageReport(
+            n_steps=int(rep["n_steps"]),
+            n_tensors=int(rep["n_tensors"]),
+            output_bytes=int(rep["output_bytes"]),
+        )
+
+    def verify(self) -> VerifyReport:
+        rep = self._core.verify()
+        return VerifyReport(
+            n_segments=int(rep["n_segments"]),
+            n_wal_steps=int(rep["n_wal_steps"]),
+            n_steps=int(rep["n_steps"]),
+            verified_summaries=int(rep["verified_summaries"]),
+            verified_views=int(rep["verified_views"]),
+            verified_blocks=int(rep["verified_blocks"]),
+            verified_smalls=int(rep["verified_smalls"]),
+        )
+
+    def storage_breakdown(self) -> dict[str, Any]:
+        return dict(self._core.storage_breakdown())
+
+    def inspect_blocks(self) -> list[dict[str, Any]]:
+        return list(self._core.inspect_blocks())
+
+    def inspect_views(self) -> list[dict[str, Any]]:
+        return list(self._core.inspect_views())
+
+    def diagnostics(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._core.diagnostics()]

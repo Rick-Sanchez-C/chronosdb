@@ -1,0 +1,295 @@
+"""Bit-exact PyTorch `bfloat16` NaN/-0.0, View `float32`, and `safetensors` roundtrip tests (`PB-v2-03`)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+from chronosdb import SeriesStore, TensorInput, ViewConfig, adapters, io_safetensors
+
+
+def test_torch_bfloat16_nan_and_neg_zero_preserved_in_wal_and_segment(tmp_path: Path) -> None:
+    series_dir = tmp_path / "torch_bf16_series"
+    raw_u16 = torch.tensor(
+        [0x0000, 0x8000, 0x0001, 0x7F7F, 0x7F80, 0xFF80, 0x7FC1, 0xFFFF, 0x7F81, 0xFFC3],
+        dtype=torch.uint16,
+    )
+    orig_bf16 = raw_u16.view(torch.bfloat16).reshape(2, 5)
+    scalar_bf16 = torch.tensor(0x7FC1, dtype=torch.uint16).view(torch.bfloat16)
+    orig_master = torch.tensor(
+        [
+            [0.0, -0.0, 1e-40, 3.3e38, float("inf")],
+            [float("-inf"), float("nan"), -1.5, 0.125, -42.25],
+        ],
+        dtype=torch.float32,
+    )
+
+    expected_steps: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    for step in range(4):
+        step_master = orig_master if step == 0 else orig_master + step * 0.5
+        step_derived = orig_bf16 if step == 0 else (raw_u16 ^ step).view(torch.bfloat16).reshape(2, 5)
+        expected_steps[step] = (step_master, step_derived)
+
+    store = SeriesStore.create(
+        series_dir,
+        segment_steps=4,
+        view=ViewConfig(block_elems=16, dtypes=("f32", "bf16")),
+    )
+
+    def ingest_one(target_store: SeriesStore, step: int) -> None:
+        step_master, step_derived = expected_steps[step]
+        adapters.ingest_torch_checkpoint(
+            target_store,
+            step,
+            {
+                ("w", "master"): step_master,
+                ("w", "derived"): step_derived,
+                ("bf16_master", "master"): orig_bf16,
+                ("edge_bits", "buffer"): orig_bf16,
+                ("scalar_bf16", "buffer"): scalar_bf16,
+            },
+            small_records={"tag": f"s{step}".encode()},
+        )
+
+    def assert_exact(path: Path, step_ids: list[int], expect_segments: list[int]) -> SeriesStore:
+        s = SeriesStore.open(path)
+        assert s.segment_ids == expect_segments
+        assert s.step_ids == step_ids
+        for step in step_ids:
+            exp_master, exp_derived = expected_steps[step]
+            out_tensors, smalls = adapters.read_torch_checkpoint(s, step)
+            assert smalls == {"tag": f"s{step}".encode()}
+            got_derived = out_tensors[("w", "derived")]
+            got_edge = out_tensors["edge_bits"]
+            got_scalar = out_tensors["scalar_bf16"]
+            got_master = out_tensors[("w", "master")]
+            got_bf16_master = out_tensors["bf16_master"]
+            assert got_derived.dtype == torch.bfloat16
+            assert got_edge.dtype == torch.bfloat16
+            assert got_scalar.dtype == torch.bfloat16
+            assert got_bf16_master.dtype == torch.bfloat16
+            assert got_scalar.shape == ()
+            assert int(got_scalar.view(torch.uint16).item()) == 0x7FC1
+            assert torch.equal(got_derived.view(torch.uint16), exp_derived.view(torch.uint16))
+            assert torch.equal(got_edge.view(torch.uint16), raw_u16.reshape(2, 5))
+            assert torch.equal(got_bf16_master.view(torch.uint16), raw_u16.reshape(2, 5))
+            assert torch.equal(got_master.view(torch.uint32), exp_master.view(torch.uint32))
+
+            # Verify View always returns float32 and preserves NaN/Inf/sign-of-zero via Raw fallback (`PB-v2-03`)
+            v_step = s.read_view([step])[step]["bf16_master"]
+            assert v_step.dtype == np.float32
+            assert v_step[0, 0] == 0.0 and not np.signbit(v_step[0, 0])
+            assert v_step[0, 1] == 0.0 and np.signbit(v_step[0, 1])
+            assert np.isposinf(v_step[0, 4])
+            assert np.isneginf(v_step[1, 0])
+            for col in (1, 2, 3, 4):
+                assert np.isnan(v_step[1, col])
+        return s
+
+    # Phase 1: Ingest steps 0..2 (stays in WAL, no segment flushed yet) and verify all 3 WAL steps
+    for step in range(3):
+        ingest_one(store, step)
+    assert store.segment_ids == []
+    assert store.wal_step_ids == [0, 1, 2]
+    del store
+
+    s_wal = assert_exact(series_dir, [0, 1, 2], expect_segments=[])
+    assert s_wal.wal_step_ids == [0, 1, 2]
+    assert s_wal.verify().n_steps == 3
+
+    # Phase 2: Ingest step 3 -> auto-flushes segment 0, then verify ALL 4 steps bit-exact from segment
+    ingest_one(s_wal, 3)
+    del s_wal
+
+    s_seg = assert_exact(series_dir, [0, 1, 2, 3], expect_segments=[0])
+    assert s_seg.wal_step_ids == []
+    assert s_seg.verify().n_steps == 4
+
+
+def test_safetensors_raw_rejects_malformed_and_overlapping_spans(tmp_path: Path) -> None:
+    import json
+    import struct
+    import pytest
+
+    def write_custom_st(name: str, header_obj: object, body: bytes) -> Path:
+        p = tmp_path / name
+        hb = json.dumps(header_obj).encode("utf-8")
+        p.write_bytes(struct.pack("<Q", len(hb)) + hb + body)
+        return p
+
+    trunc = tmp_path / "trunc.safetensors"
+    trunc.write_bytes(b"\x00\x00\x00")
+    with pytest.raises(ValueError, match="truncated"):
+        io_safetensors.read_safetensors_raw(trunc)
+
+    hdr_overflow = tmp_path / "overflow.safetensors"
+    hdr_overflow.write_bytes(struct.pack("<Q", 4096) + b"{}")
+    with pytest.raises(ValueError, match="overflows"):
+        io_safetensors.read_safetensors_raw(hdr_overflow)
+
+    with pytest.raises(ValueError, match="JSON object"):
+        io_safetensors.read_safetensors_raw(write_custom_st("nondict.safetensors", [1, 2], b""))
+
+    with pytest.raises(ValueError, match="shape"):
+        io_safetensors.read_safetensors_raw(
+            write_custom_st(
+                "negdim.safetensors",
+                {"a": {"dtype": "F32", "shape": [-1], "data_offsets": [0, 0]}},
+                b"",
+            )
+        )
+
+    with pytest.raises(ValueError, match="data_offsets"):
+        io_safetensors.read_safetensors_raw(
+            write_custom_st(
+                "offset_oob.safetensors",
+                {"a": {"dtype": "F32", "shape": [4], "data_offsets": [0, 32]}},
+                b"\x00" * 16,
+            )
+        )
+
+    with pytest.raises(ValueError, match="overlapping"):
+        io_safetensors.read_safetensors_raw(
+            write_custom_st(
+                "overlap.safetensors",
+                {
+                    "a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+                    "b": {"dtype": "F32", "shape": [2], "data_offsets": [4, 12]},
+                },
+                b"\x00" * 12,
+            )
+        )
+
+
+def test_safetensors_dir_ingest_and_bit_exact_export(tmp_path: Path) -> None:
+    st_in = tmp_path / "st_in"
+    st_in.mkdir()
+    series_dir = tmp_path / "st_series"
+    st_out = tmp_path / "st_out"
+
+    orig_records: dict[int, dict[str, torch.Tensor]] = {}
+    special_bf16 = torch.tensor(
+        [0x8000, 0x7FC1, 0xFFFF, 0x0001, 0x7F80, 0xFF80],
+        dtype=torch.uint16,
+    ).view(torch.bfloat16)
+
+    for step in range(3):
+        tensors = {
+            "attn.weight": torch.arange(16, dtype=torch.float32).reshape(4, 4) + step,
+            "m.attn.weight": torch.full((4, 4), float(step) * 0.1, dtype=torch.float32),
+            "v.attn.weight": torch.full((4, 4), 1e-4 + step * 1e-5, dtype=torch.float32),
+            "derived.attn.bf16": (special_bf16.view(torch.uint16) ^ step).view(torch.bfloat16),
+        }
+        save_file(tensors, str(st_in / f"step_{step:04d}.safetensors"), metadata={"step": str(step)})
+        orig_records[step] = tensors
+
+    store = SeriesStore.create(series_dir, segment_steps=4)
+    ingested_steps = io_safetensors.ingest_safetensors_dir(store, st_in)
+    assert ingested_steps == [0, 1, 2]
+    store.flush()
+    del store
+
+    reopened = SeriesStore.open(series_dir)
+    for step in ingested_steps:
+        step_data = reopened.read_step(step)
+        assert "__safetensors_metadata__" in step_data.small_records
+        assert b'"step"' in step_data.small_records["__safetensors_metadata__"]
+        exported = io_safetensors.export_step_to_safetensors(
+            reopened, step, st_out / f"exported_{step:04d}.safetensors"
+        )
+        with safe_open(str(exported), framework="pt", device="cpu") as sf:
+            assert set(sf.keys()) == set(orig_records[step].keys())
+            for name, orig_t in orig_records[step].items():
+                got_t = sf.get_tensor(name)
+                assert got_t.dtype == orig_t.dtype
+                if orig_t.dtype == torch.bfloat16:
+                    assert torch.equal(got_t.view(torch.uint16), orig_t.view(torch.uint16))
+                else:
+                    assert torch.equal(got_t.view(torch.uint32), orig_t.view(torch.uint32))
+
+
+def test_default_view_config_skips_bf16_master_views(tmp_path: Path) -> None:
+    series_dir = tmp_path / "bf16_default_view"
+    store = SeriesStore.create(series_dir, segment_steps=4)
+    assert store.view_config.dtypes == ("f32",)
+
+    w = torch.randn(64, dtype=torch.bfloat16)
+    m = torch.randn(64, dtype=torch.bfloat16) * 1e-2
+    v = torch.rand(64, dtype=torch.bfloat16) * 1e-4
+    adapters.ingest_torch_checkpoint(
+        store,
+        0,
+        {("w", "master"): w, ("w", "m"): m, ("w", "v"): v},
+    )
+    store.flush()
+    bd = store.storage_breakdown()
+    assert bd["view_bytes"] == 0
+    assert bd["summary_bytes"] > 0
+    assert store.read_view([0])[0] == {}
+    got, _ = adapters.read_torch_checkpoint(store, 0)
+    assert torch.equal(got[("w", "master")].view(torch.uint16), w.view(torch.uint16))
+
+
+def test_async_torch_ingest_inplace_overwrite_and_error_propagation(tmp_path: Path) -> None:
+    import pytest
+    from chronosdb import ChronosStateError
+
+    series_dir = tmp_path / "async_torch"
+    store = SeriesStore.create(series_dir, segment_steps=4)
+
+    expected_bits: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    w = torch.randn(1024, dtype=torch.bfloat16)
+    v = torch.rand(1024, dtype=torch.bfloat16) * 1e-4
+
+    for step in range(4):
+        w_snap = w.clone()
+        v_snap = v.clone()
+        expected_bits[step] = (w_snap.view(torch.uint16), v_snap.view(torch.uint16))
+        adapters.ingest_torch_checkpoint_async(
+            store,
+            step,
+            {("w", "master"): w, ("w", "v"): v},
+        )
+        # Immediate in-place mutation simulates optimizer.step() overwriting tensors on next batch
+        w.zero_()
+        v.zero_()
+        w.add_(torch.randn(1024, dtype=torch.bfloat16))
+        v.add_(torch.rand(1024, dtype=torch.bfloat16) * 1e-4)
+
+    # Duplicate step_id submitted async must surface on wait_async()
+    adapters.ingest_torch_checkpoint_async(
+        store,
+        3,
+        {("w", "master"): w, ("w", "v"): v},
+    )
+    with pytest.raises(ChronosStateError, match="already exists"):
+        store.wait_async()
+
+    # Subsequent ingest_step_async must also surface any pending prior async error before snapshotting
+    adapters.ingest_torch_checkpoint_async(
+        store,
+        3,
+        {("w", "master"): w, ("w", "v"): v},
+    )
+    with pytest.raises(ChronosStateError, match="already exists"):
+        adapters.ingest_torch_checkpoint_async(
+            store,
+            4,
+            {("w", "master"): w, ("w", "v"): v},
+        )
+    assert store.step_ids == [0, 1, 2, 3]
+
+    store.flush()
+    del store
+
+    reopened = SeriesStore.open(series_dir)
+    assert reopened.step_ids == [0, 1, 2, 3]
+    assert reopened.verify().n_steps == 4
+    for step, (exp_w_u16, exp_v_u16) in expected_bits.items():
+        got, _ = adapters.read_torch_checkpoint(reopened, step)
+        assert torch.equal(got[("w", "master")].view(torch.uint16), exp_w_u16)
+        assert torch.equal(got[("w", "v")].view(torch.uint16), exp_v_u16)

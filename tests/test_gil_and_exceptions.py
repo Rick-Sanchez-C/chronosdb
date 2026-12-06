@@ -1,0 +1,347 @@
+"""Concurrency (GIL release), exception mapping (`PB-v2-04`), and baseline helper tests."""
+
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from chronosdb import (
+    ChronosCorruptionError,
+    ChronosError,
+    ChronosFormatError,
+    ChronosIoError,
+    ChronosStateError,
+    SeriesStore,
+    TensorInput,
+    zipnn_compress_tensor,
+    zipnn_decompress_tensor,
+    zstd_compress,
+    zstd_decompress,
+)
+
+
+def test_gil_released_during_heavy_ingest_and_flush(tmp_path: Path) -> None:
+    series_dir = tmp_path / "gil_release"
+    store = SeriesStore.create(series_dir, segment_steps=8, exact_zstd_level=16)
+    rng = np.random.default_rng(7)
+    # Pre-allocate all NumPy arrays BEFORE starting the heartbeat thread so no NumPy C calls
+    # or Python loop overhead can release the GIL inside the measured Rust calls.
+    heavy_arr = rng.standard_normal(2 * 1024 * 1024, dtype=np.float32)  # 8 MiB incompressible noise
+    flush_steps = [
+        (step, rng.standard_normal(256 * 1024, dtype=np.float32))
+        for step in range(1, 5)
+    ]
+
+    ticks = 0
+    stop_flag = threading.Event()
+
+    def heartbeat() -> None:
+        nonlocal ticks
+        while not stop_flag.is_set():
+            ticks += 1
+            time.sleep(0.002)
+
+    t = threading.Thread(target=heartbeat, daemon=True)
+    t.start()
+    try:
+        # 1. Single isolated Rust ingest_step call (no Python loop or NumPy RNG inside window)
+        ticks_before_ingest = ticks
+        store.ingest_step(0, [TensorInput("big_w", heavy_arr)])
+        ingest_ticks = ticks - ticks_before_ingest
+
+        for step, arr in flush_steps:
+            store.ingest_step(step, [TensorInput("big_w", arr)])
+
+        # 2. Single isolated Rust flush() call (builds segment + index + fsync)
+        ticks_before_flush = ticks
+        meta = store.flush()
+        flush_ticks = ticks - ticks_before_flush
+    finally:
+        stop_flag.set()
+        t.join(timeout=5.0)
+
+    assert meta is not None and meta["segment_id"] == 0
+    assert store.segment_ids == [0]
+    assert ingest_ticks >= 2, (
+        f"expected heartbeat thread to run while Rust ingest_step released GIL, got ingest_ticks={ingest_ticks}"
+    )
+    assert flush_ticks >= 1, (
+        f"expected heartbeat thread to run while Rust flush released GIL, got flush_ticks={flush_ticks}"
+    )
+
+
+def test_typed_exception_hierarchy_and_bit_rot(tmp_path: Path) -> None:
+    assert issubclass(ChronosCorruptionError, ChronosError)
+    assert issubclass(ChronosFormatError, ChronosError)
+    assert issubclass(ChronosStateError, ChronosError)
+    assert issubclass(ChronosIoError, ChronosError)
+
+    # 1. Missing directory -> ChronosIoError
+    with pytest.raises(ChronosIoError, match="I/O error"):
+        SeriesStore.open(tmp_path / "does_not_exist")
+
+    # 2. Invalid magic in manifest.bin -> ChronosFormatError
+    bad_dir = tmp_path / "bad_manifest_dir"
+    bad_dir.mkdir()
+    (bad_dir / "manifest.bin").write_bytes(b"NOPE" + b"\x00" * 64)
+    with pytest.raises(ChronosFormatError, match="invalid magic bytes"):
+        SeriesStore.open(bad_dir)
+
+    # 3. Buffer validation errors (byte length, non-C-contiguous, big-endian)
+    series_dir = tmp_path / "errors_series"
+    store = SeriesStore.create(series_dir, segment_steps=4)
+
+    non_contig = np.arange(12, dtype="<f4").reshape(3, 4).T
+    with pytest.raises(ValueError, match="C-contiguous"):
+        TensorInput("bad_stride", non_contig)
+
+    big_endian = np.array([1.0, 2.0], dtype=">f4")
+    with pytest.raises(ValueError, match="big-endian"):
+        TensorInput("bad_endian", big_endian)
+
+    with pytest.raises(ValueError, match="expected 16 bytes"):
+        store.ingest_step(0, [TensorInput("bad_len", b"\x00" * 8, dtype="f32", shape=(4,))])
+
+    # 4. Duplicate step_id -> ChronosStateError
+    store.ingest_step(0, [TensorInput("w", np.arange(64, dtype="<f4"))])
+    with pytest.raises(ChronosStateError, match="already exists"):
+        store.ingest_step(0, [TensorInput("w", np.arange(64, dtype="<f4"))])
+    store.flush()
+    del store
+
+    # 5. Bit-rot in s000000.seg -> ChronosCorruptionError
+    seg_path = series_dir / "s000000.seg"
+    raw = bytearray(seg_path.read_bytes())
+    raw[-10] ^= 0x01  # inside CKSG footer
+    seg_path.write_bytes(raw)
+    with pytest.raises(ChronosCorruptionError, match="CRC32C mismatch in SegmentFooter"):
+        SeriesStore.open(series_dir)
+
+    # 6. Mismatched explicit dtype overrides -> ValueError
+    with pytest.raises(ValueError, match="incompatible"):
+        TensorInput("bad_override", np.array([1, 2], dtype="<i4"), dtype="f32")
+
+    # 7. Missing step on read_step -> ChronosStateError
+    s_ok = SeriesStore.create(tmp_path / "missing_step", segment_steps=4)
+    with pytest.raises(ChronosStateError, match="step 999 not found"):
+        s_ok.read_step(999)
+
+
+def test_native_zstd_and_zipnn_helpers_roundtrip_and_negative() -> None:
+    import struct
+
+    for dt_str, np_dt in (("f32", "<f4"), ("f16", "<f2"), ("i32", "<i4")):
+        arr = np.arange(512, dtype=np_dt)
+        raw = arr.tobytes()
+
+        zcomp = zstd_compress(arr, level=3)
+        assert zstd_decompress(zcomp) == raw
+
+        zncomp = zipnn_compress_tensor(arr, dt_str, level=3)
+        assert zipnn_decompress_tensor(zncomp, dt_str) == raw
+
+    bf16_raw = np.array([0x0000, 0x8000, 0x7FC1, 0xFFFF] * 64, dtype="<u2")
+    zn_bf16 = zipnn_compress_tensor(bf16_raw, "bf16", level=3)
+    assert zipnn_decompress_tensor(zn_bf16, "bf16") == bf16_raw.tobytes()
+
+    with pytest.raises(ChronosCorruptionError, match="truncated input buffer"):
+        zstd_decompress(b"")
+    with pytest.raises(ChronosFormatError, match="codec error"):
+        zstd_decompress(b"not a valid zstd stream")
+    big_comp = zstd_compress(b"\x00" * 4096, level=3)
+    with pytest.raises(ChronosCorruptionError, match="exceeded cap 128 bytes"):
+        zstd_decompress(big_comp, max_raw_bytes=128)
+
+    with pytest.raises(ChronosCorruptionError, match="truncated input buffer"):
+        zipnn_decompress_tensor(zn_bf16[:5], "bf16")
+    with pytest.raises(ChronosCorruptionError, match="zipnn plane count 7 != expected 2"):
+        zipnn_decompress_tensor(b"\x07" + zn_bf16[1:], "bf16")
+    oversize_hdr = bytes([2]) + struct.pack("<II", 600 * 1024 * 1024, 4) + b"\x00\x00\x00\x00"
+    with pytest.raises(ChronosCorruptionError, match="exceeds cap"):
+        zipnn_decompress_tensor(oversize_hdr, "bf16")
+    zero_comp_hdr = bytes([2]) + struct.pack("<II", 4, 0)
+    with pytest.raises(ChronosCorruptionError, match="truncated input buffer"):
+        zipnn_decompress_tensor(zero_comp_hdr, "bf16")
+    c_p0 = zstd_compress(b"\x00\x01\x02\x03", level=3)
+    c_p1 = zstd_compress(b"\x04\x05", level=3)
+    mismatched_planes = (
+        bytes([2])
+        + struct.pack("<II", 4, len(c_p0))
+        + c_p0
+        + struct.pack("<II", 2, len(c_p1))
+        + c_p1
+    )
+    with pytest.raises(ChronosCorruptionError, match="zipnn mismatched plane byte lengths"):
+        zipnn_decompress_tensor(mismatched_planes, "bf16")
+    with pytest.raises(ChronosCorruptionError, match="trailing unparsed bytes"):
+        zipnn_decompress_tensor(zn_bf16 + b"\x99", "bf16")
+
+
+def test_pep3118_post_ingest_mutation_and_empty_2d_array(tmp_path: Path) -> None:
+    store = SeriesStore.create(tmp_path / "pep3118_safe", segment_steps=4)
+    arr = np.arange(256 * 1024, dtype="<f4")
+    expected = arr.tobytes()
+    empty_2d = np.zeros((0, 64), dtype="<f4")
+    mv = memoryview(np.arange(16, dtype="<i4"))
+
+    store.ingest_step(
+        0,
+        [
+            TensorInput("w", arr),
+            TensorInput("empty2d", empty_2d, tensor_class="buffer"),
+            TensorInput("mv_i32", mv, tensor_class="buffer", dtype="i32", shape=(16,)),
+        ],
+    )
+    # Synchronous ingest_step copies/snapshots PEP-3118 buffers before returning
+    arr[:] = 0.0
+    rep = store.verify()
+    assert rep.n_steps == 1
+    got = store.read_step(0)
+    assert got.get("w").raw_bytes() == expected
+    assert got.get("empty2d", "buffer").shape == (0, 64)
+    assert got.get("empty2d", "buffer").raw_bytes() == b""
+    assert got.get("mv_i32", "buffer").raw_bytes() == np.arange(16, dtype="<i4").tobytes()
+
+
+def test_concurrent_reader_during_multi_batch_ingest(tmp_path: Path) -> None:
+    # 4 x 26 MiB = 104 MiB (> 96 MiB INGEST_BATCH_TARGET_BYTES -> spans multiple GIL/Rayon batches)
+    series_dir = tmp_path / "multi_batch_concurrent"
+    store = SeriesStore.create(series_dir, segment_steps=4)
+    seed_arr = np.arange(1024, dtype="<f4")
+    seed_bytes = seed_arr.tobytes()
+    store.ingest_step(0, [TensorInput(f"w{i}", seed_arr + i) for i in range(4)])
+    store.flush()
+
+    chunks = [
+        (np.arange(6_500_000, dtype="<f4") * 1e-6 + float(i + 1))
+        for i in range(4)
+    ]
+    expected_bytes = [c.tobytes() for c in chunks]
+
+    reader_iters = 0
+    reader_errors: list[BaseException] = []
+    stop = threading.Event()
+    started = threading.Event()
+
+    def concurrent_reader() -> None:
+        nonlocal reader_iters
+        started.set()
+        try:
+            while not stop.is_set():
+                s0 = store.read_step(0)
+                for idx in range(4):
+                    expected_step0 = (seed_arr + idx).tobytes()
+                    assert len(s0.get(f"w{idx}").raw_bytes()) == len(seed_bytes)
+                    assert s0.get(f"w{idx}").raw_bytes() == expected_step0
+                reader_iters += 1
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            reader_errors.append(exc)
+
+    t = threading.Thread(target=concurrent_reader, daemon=True)
+    t.start()
+    started.wait(timeout=5.0)
+    try:
+        store.ingest_step(
+            1,
+            [TensorInput(f"w{i}", chunks[i]) for i in range(4)],
+        )
+        # Safe to overwrite submitted buffers immediately once synchronous ingest_step returns
+        for arr in chunks:
+            arr[:] = -1.0
+    finally:
+        stop.set()
+        t.join(timeout=5.0)
+
+    assert not reader_errors, f"concurrent reader failed: {reader_errors!r}"
+    assert reader_iters >= 1, "expected concurrent reader to complete at least 1 read cycle during ingest"
+    assert store.verify().n_steps == 2
+    got = store.read_step(1)
+    for i in range(4):
+        assert got.get(f"w{i}").raw_bytes() == expected_bytes[i]
+
+
+def test_async_ingest_parallel_striped_copy_and_buffer_release(tmp_path: Path) -> None:
+    store = SeriesStore.create(tmp_path / "async_striped", segment_steps=4)
+    rng = np.random.default_rng(99)
+
+    f32_arrays = [
+        np.ascontiguousarray(rng.standard_normal(1_500_000, dtype=np.float32))  # ~6 MiB each
+        for _ in range(4)
+    ]
+    bf16_arr = np.ascontiguousarray(rng.integers(0, 65536, size=3_000_000, dtype="<u2"))  # ~6 MiB
+    ba = bytearray(rng.integers(0, 256, size=6 * 1024 * 1024, dtype=np.uint8).tobytes())
+    raw_bytes = rng.integers(0, 256, size=6 * 1024 * 1024, dtype=np.uint8).tobytes()
+    mv_backing = np.ascontiguousarray(rng.integers(0, 256, size=4 * 1024 * 1024, dtype=np.uint8))
+    mv = memoryview(mv_backing)
+    empty_2d = np.zeros((0, 64), dtype="<f4")
+
+    expected = {f"w{i}": arr.tobytes() for i, arr in enumerate(f32_arrays)}
+    expected["bf16_w"] = bf16_arr.tobytes()
+    expected["ba_buf"] = bytes(ba)
+    expected["bytes_buf"] = raw_bytes
+    expected["mv_buf"] = mv_backing.tobytes()
+
+    inputs = [
+        *[TensorInput(f"w{i}", arr) for i, arr in enumerate(f32_arrays)],
+        TensorInput("bf16_w", bf16_arr, dtype="bf16", shape=(3_000_000,)),
+        TensorInput("ba_buf", ba, tensor_class="buffer", dtype="u8", shape=(len(ba),)),
+        TensorInput("bytes_buf", raw_bytes, tensor_class="buffer", dtype="u8", shape=(len(raw_bytes),)),
+        TensorInput("mv_buf", mv, tensor_class="buffer", dtype="u8", shape=(len(mv),)),
+        TensorInput("empty2d", empty_2d, tensor_class="buffer"),
+    ]
+
+    store.ingest_step_async(0, inputs)
+
+    # All Py_buffers must be released before ingest_step_async returns:
+    # 1. Resizing bytearray raises BufferError if ob_exports > 0.
+    ba.append(0)
+    # 2. Mutating source buffers in-place immediately must not affect the captured snapshot.
+    for arr in f32_arrays:
+        arr[:] = 0.0
+    bf16_arr[:] = 0
+    ba[:-1] = b"\x00" * (len(ba) - 1)
+    mv_backing[:] = 0
+
+    store.wait_async()
+    rep = store.verify()
+    assert rep.n_steps == 1
+    got = store.read_step(0)
+    for i in range(4):
+        assert got.get(f"w{i}").raw_bytes() == expected[f"w{i}"]
+    assert got.get("bf16_w").raw_bytes() == expected["bf16_w"]
+    assert got.get("ba_buf", "buffer").raw_bytes() == expected["ba_buf"]
+    assert got.get("bytes_buf", "buffer").raw_bytes() == expected["bytes_buf"]
+    assert got.get("mv_buf", "buffer").raw_bytes() == expected["mv_buf"]
+    assert got.get("empty2d", "buffer").shape == (0, 64)
+    assert got.get("empty2d", "buffer").raw_bytes() == b""
+
+
+def test_async_ingest_mid_batch_validation_error_releases_buffers(tmp_path: Path) -> None:
+    store = SeriesStore.create(tmp_path / "async_err_release", segment_steps=4)
+    ba = bytearray(b"\x11" * 4096)
+    bad_non_contig = np.arange(12, dtype="<f4").reshape(3, 4).T
+
+    with pytest.raises(ValueError, match="expected 16 bytes"):
+        store.ingest_step_async(
+            0,
+            [
+                TensorInput("ok_ba", ba, tensor_class="buffer", dtype="u8", shape=(len(ba),)),
+                TensorInput("bad_len", b"\x00" * 8, dtype="f32", shape=(4,)),
+            ],
+        )
+    ba.append(0x22)  # BufferError if Py_buffer on tensor 0 leaked
+
+    with pytest.raises(ValueError, match="C-contiguous"):
+        store._core.ingest_step_async(
+            0,
+            [
+                ("ok_ba", "buffer", "u8", [len(ba)], ba),
+                ("bad_stride", "master", "f32", [4, 3], bad_non_contig),
+            ],
+            None,
+        )
+    ba.append(0x33)

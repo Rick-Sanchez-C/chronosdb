@@ -1,0 +1,23 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Python / uv / maturin
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.dylib
+*.dll
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# macOS / Editors
+.DS_Store
+
+# Temporary files / test artifacts / local benchmark outputs
+*.tmp
+.benchmarks/

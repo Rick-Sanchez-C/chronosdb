@@ -1,0 +1,44 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "chronosdb"
+version = "0.1.0"
+description = "Lossless checkpoint & controlled-lossy weight view binary storage engine (CKMF/CKSG/CKCM/CKBK/CKVW/CKSU/CKSM) for ML training"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Ricardo Enrique Lopez Bernal" }]
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.urls]
+Repository = "https://github.com/Rick-Sanchez-C/chronosdb"
+
+[project.optional-dependencies]
+ml = [
+    "torch>=2.3",
+    "safetensors>=0.4",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-benchmark>=4.0",
+    "maturin>=1.7",
+    "safetensors>=0.4",
+]
+
+[tool.maturin]
+manifest-path = "crates/chronosdb-py/Cargo.toml"
+python-source = "python"
+module-name = "chronosdb._core"
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "benchmark: low-level micro-benchmarks (deselected in default pytest runs)",
+]
+addopts = "-m 'not benchmark' --benchmark-min-rounds=30"

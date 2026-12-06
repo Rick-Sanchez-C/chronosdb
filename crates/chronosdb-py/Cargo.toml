@@ -1,0 +1,23 @@
+[package]
+name = "chronosdb-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+chronosdb-core = { path = "../chronosdb-core" }
+pyo3 = { version = "0.23", features = ["extension-module"] }
+numpy = "0.23"
+rayon = "1.10"
+zstd = "0.13"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
