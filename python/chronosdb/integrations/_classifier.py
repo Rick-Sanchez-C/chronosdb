@@ -21,11 +21,11 @@ _EXT_FP8_ATTRS = (
 )
 
 _MEGATRON_MAIN_PARAM_RE = re.compile(
-    r"^(?:optimizer\.|optim\.)?(?:fp32_from_fp16_params|fp32_from_bf16_params|main_params?)\.(.+)$"
+    r"^(?:app\.)?(?:optimizer\.|optim\.)?(?:fp32_from_fp16_params|fp32_from_bf16_params|main_params?)\.(.+)$"
 )
-_OPTIM_EXP_AVG_RE = re.compile(r"^(?:optim(?:izer)?\.)?(?:state\.)?(.+?)\.exp_avg$")
-_OPTIM_EXP_AVG_SQ_RE = re.compile(r"^(?:optim(?:izer)?\.)?(?:state\.)?(.+?)\.exp_avg_sq$")
-_OPTIM_STEP_RE = re.compile(r"^(?:optim(?:izer)?\.)?(?:state\.)?(.+?)\.step$")
+_OPTIM_EXP_AVG_RE = re.compile(r"^(?:app\.)?(?:optim(?:izer)?\.)?(?:state\.)?(.+?)\.exp_avg$")
+_OPTIM_EXP_AVG_SQ_RE = re.compile(r"^(?:app\.)?(?:optim(?:izer)?\.)?(?:state\.)?(.+?)\.exp_avg_sq$")
+_OPTIM_STEP_RE = re.compile(r"^(?:app\.)?(?:optim(?:izer)?\.)?(?:state\.)?(.+?)\.step$")
 
 
 @dataclass(frozen=True, slots=True)
