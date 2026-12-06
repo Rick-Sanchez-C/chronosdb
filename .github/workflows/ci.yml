@@ -25,6 +25,11 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
       - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@v10.4.2
         with:
@@ -42,10 +47,12 @@ jobs:
           PYO3_PYTHON: ${{ github.workspace }}/.venv/bin/python
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run Rust workspace tests
+      - name: Run Rust workspace tests (nextest)
         env:
           PYO3_PYTHON: ${{ github.workspace }}/.venv/bin/python
-        run: cargo test --workspace
+        run: |
+          cargo nextest run --workspace
+          cargo test --doc --workspace
 
       - name: Build Python extension with maturin
         run: uv run --no-sync maturin develop --release
