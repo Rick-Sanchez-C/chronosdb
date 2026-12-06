@@ -10,12 +10,17 @@ pub const HIGH_RAM_AUTO_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub const HIGH_RAM_MAX_AUTO_EXACT_CACHE_BYTES: usize = 16 * 1024 * 1024 * 1024;
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn parse_cgroup_v2_avail(mem_max_str: &str, mem_current_str: &str) -> Option<u64> {
+fn parse_cgroup_v2_max(mem_max_str: &str) -> Option<u64> {
     let max_trimmed = mem_max_str.trim();
     if max_trimmed.is_empty() || max_trimmed == "max" {
         return None;
     }
-    let max_bytes: u64 = max_trimmed.parse().ok()?;
+    max_trimmed.parse::<u64>().ok()
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_cgroup_v2_avail(mem_max_str: &str, mem_current_str: &str) -> Option<u64> {
+    let max_bytes = parse_cgroup_v2_max(mem_max_str)?;
     let cur_bytes: u64 = mem_current_str.trim().parse().ok()?;
     Some(max_bytes.saturating_sub(cur_bytes))
 }
@@ -80,12 +85,67 @@ pub fn available_host_ram_bytes() -> Option<u64> {
     }
 }
 
+/// Returns the configured per-node rank count from `LOCAL_WORLD_SIZE` (minimum `1`).
+#[must_use]
+pub fn local_world_size() -> u64 {
+    let lws_raw = std::env::var("LOCAL_WORLD_SIZE").ok();
+    parse_local_world_size(lws_raw.as_deref())
+}
+
+/// Queries currently available host/cgroup RAM divided by `LOCAL_WORLD_SIZE` (non-fatal `None` if unavailable).
+#[must_use]
+pub fn available_ram_per_rank_bytes() -> Option<u64> {
+    available_host_ram_bytes().map(|avail| avail / local_world_size())
+}
+
+/// Queries total physical/cgroup RAM in bytes (non-fatal `None` if unavailable).
+#[must_use]
+pub fn total_host_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_total_ram_bytes()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_total_ram_bytes()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Queries total physical/cgroup RAM divided by `LOCAL_WORLD_SIZE` (non-fatal `None` if unavailable).
+#[must_use]
+pub fn total_ram_per_rank_bytes() -> Option<u64> {
+    total_host_ram_bytes().map(|total| total / local_world_size())
+}
+
 /// Computes `"auto"` delta cache budget (`5%` of per-rank effective RAM, capped at `2 GiB` or `16 GiB` on >64 GiB hosts/cgroups, `US-09`).
 #[must_use]
 pub fn auto_exact_cache_budget() -> usize {
-    let lws_raw = std::env::var("LOCAL_WORLD_SIZE").ok();
-    let lws = parse_local_world_size(lws_raw.as_deref());
-    compute_auto_exact_cache_budget(available_host_ram_bytes(), lws)
+    compute_auto_exact_cache_budget(available_host_ram_bytes(), local_world_size())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_total_ram_bytes() -> Option<u64> {
+    let mut memsize: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `hw.memsize` is a NUL-terminated static sysctl name; `memsize` and `len` are valid stack targets.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut memsize as *mut u64).cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && len == std::mem::size_of::<u64>() && memsize > 0 {
+        Some(memsize)
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -141,7 +201,10 @@ fn macos_available_ram_bytes() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_cgroup_v2_available_bytes() -> Option<u64> {
+fn linux_cgroup_v2_fold<F>(mut extractor: F) -> Option<u64>
+where
+    F: FnMut(&std::path::Path) -> Option<u64>,
+{
     use std::path::{Path, PathBuf};
 
     let cgroup_root = Path::new("/sys/fs/cgroup");
@@ -159,38 +222,62 @@ fn linux_cgroup_v2_available_bytes() -> Option<u64> {
         }
     }
 
-    let mut min_avail: Option<u64> = None;
+    let mut min_val: Option<u64> = None;
     let mut cur: Option<&Path> = Some(leaf.as_path());
     while let Some(dir) = cur {
-        if let (Ok(max_s), Ok(cur_s)) = (
-            std::fs::read_to_string(dir.join("memory.max")),
-            std::fs::read_to_string(dir.join("memory.current")),
-        ) {
-            if let Some(avail) = parse_cgroup_v2_avail(&max_s, &cur_s) {
-                min_avail = Some(min_avail.map_or(avail, |m| m.min(avail)));
-            }
+        if let Some(val) = extractor(dir) {
+            min_val = Some(min_val.map_or(val, |m| m.min(val)));
         }
         if dir == cgroup_root {
             break;
         }
         cur = dir.parent();
     }
-    min_avail
+    min_val
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cgroup_v2_available_bytes() -> Option<u64> {
+    linux_cgroup_v2_fold(|dir| {
+        let max_s = std::fs::read_to_string(dir.join("memory.max")).ok()?;
+        let cur_s = std::fs::read_to_string(dir.join("memory.current")).ok()?;
+        parse_cgroup_v2_avail(&max_s, &cur_s)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cgroup_v2_max_bytes() -> Option<u64> {
+    linux_cgroup_v2_fold(|dir| {
+        let max_s = std::fs::read_to_string(dir.join("memory.max")).ok()?;
+        parse_cgroup_v2_max(&max_s)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_meminfo_kb(key_prefix: &str) -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|meminfo| {
+            meminfo.lines().find_map(|line| {
+                let rest = line.strip_prefix(key_prefix)?;
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                kb.checked_mul(1024)
+            })
+        })
 }
 
 #[cfg(target_os = "linux")]
 fn linux_available_ram_bytes() -> Option<u64> {
-    let host_avail = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|meminfo| {
-            meminfo.lines().find_map(|line| {
-                let rest = line.strip_prefix("MemAvailable:")?;
-                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-                kb.checked_mul(1024)
-            })
-        });
+    let host_avail = parse_proc_meminfo_kb("MemAvailable:");
     let cg_avail = linux_cgroup_v2_available_bytes();
     effective_ram_min(host_avail, cg_avail)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_total_ram_bytes() -> Option<u64> {
+    let host_total = parse_proc_meminfo_kb("MemTotal:");
+    let cg_max = linux_cgroup_v2_max_bytes();
+    effective_ram_min(host_total, cg_max)
 }
 
 #[cfg(test)]
@@ -204,10 +291,14 @@ mod tests {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let avail = available_host_ram_bytes().expect("host RAM probe should succeed");
+            let total = total_host_ram_bytes().expect("total host RAM probe should succeed");
             assert!(avail > 0);
-            let lws = parse_local_world_size(std::env::var("LOCAL_WORLD_SIZE").ok().as_deref());
+            assert!(total >= avail);
+            let lws = local_world_size();
             let expected = compute_auto_exact_cache_budget(Some(avail), lws);
             assert_eq!(budget, expected);
+            assert_eq!(available_ram_per_rank_bytes(), Some(avail / lws));
+            assert_eq!(total_ram_per_rank_bytes(), Some(total / lws));
         }
     }
 

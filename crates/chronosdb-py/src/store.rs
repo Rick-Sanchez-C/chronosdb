@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -7,9 +7,12 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
 
 use chronosdb_core::{
-    BatchTensorProvider, CacheBudget, ChronosError, ConfigWarning, DType, PredMode, SeriesConfig,
-    SeriesStore, StepData, TensorBatchMeta, TensorClass, TensorInput, TensorSummary, ViewConfig,
-    WarningSeverity, DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES, DEFAULT_MAX_CHAIN_DEPTH,
+    BatchTensorProvider, CacheBudget, ChronosError, ConfigWarning, DType, FileRangeSpec, PredMode,
+    SeriesConfig, SeriesStore, SharedTensorInput, StepData, TensorBatchMeta, TensorBytes,
+    TensorClass, TensorInput, TensorSummary, ViewConfig, WarningSeverity,
+    DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES, DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT,
+    DEFAULT_ASYNC_STAGING_POOL_BYTES, DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF,
+    DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES, DEFAULT_MAX_CHAIN_DEPTH,
     DEFAULT_MAX_EXACT_PREV_CACHE_BYTES, DEFAULT_MAX_KEYFRAME_SPAN, DEFAULT_MAX_VIEW_CACHE_BYTES,
     DEFAULT_MIN_DELTA_SAVINGS_PCT, DEFAULT_SEGMENT_MAX_BYTES, SUMMARY_FLAG_HAS_M,
     SUMMARY_FLAG_HAS_NEG_V, SUMMARY_FLAG_HAS_UPD_REF, SUMMARY_FLAG_HAS_V, VIEW_DTYPE_MASK_F32,
@@ -17,10 +20,12 @@ use chronosdb_core::{
 
 use crate::buffers::{
     acquire_pinned_read_buffer, bytes_to_numpy, checked_expected_bytes,
-    copy_pinned_buffers_parallel, extract_raw_bytes, f32_vec_to_numpy, parse_dtype,
-    parse_tensor_class, shrink_if_excess_capacity, u32_hist_to_numpy, PinnedReadBuffer,
+    copy_pinned_buffers_parallel, copy_pinned_buffers_parallel_into_payloads, extract_raw_bytes,
+    f32_vec_to_numpy, parse_dtype, parse_tensor_class, shrink_if_excess_capacity,
+    u32_hist_to_numpy, PinnedReadBuffer, PyBytesOwner,
 };
 use crate::map_chronos_err;
+use crate::staging::{StagingPool, StagingPoolConfig};
 
 type RawTensorTuple = (String, Py<PyString>, Py<PyString>, Vec<u64>, Py<PyAny>);
 type RawTensorArg<'py> = (String, String, String, Vec<u64>, Bound<'py, PyAny>);
@@ -81,12 +86,33 @@ impl BatchTensorProvider for PyBatchProvider {
         &self.metas[idx]
     }
 
-    fn extract_batch(&mut self, indices: &[usize]) -> chronosdb_core::Result<Vec<Arc<Vec<u8>>>> {
+    fn extract_batch(&mut self, indices: &[usize]) -> chronosdb_core::Result<Vec<TensorBytes>> {
         Python::attach(|py| {
+            let mut out: Vec<Option<TensorBytes>> = vec![None; indices.len()];
+            let mut copy_slots: Vec<usize> = Vec::with_capacity(indices.len());
             let mut pinned: Vec<PinnedReadBuffer<'_>> = Vec::with_capacity(indices.len());
-            for &idx in indices {
+            for (pos, &idx) in indices.iter().enumerate() {
                 let meta = &self.metas[idx];
                 let obj = self.objs[idx].bind(py);
+                if let Ok(b) = obj.cast::<PyBytes>() {
+                    let slice = b.as_bytes();
+                    if slice.len() != meta.expected_bytes {
+                        self.last_py_err = Some(PyValueError::new_err(format!(
+                            "tensor '{}' ({:?}, {:?}, shape={:?}) expected {} bytes, got {}",
+                            meta.name,
+                            meta.tensor_class,
+                            meta.dtype,
+                            meta.shape,
+                            meta.expected_bytes,
+                            slice.len()
+                        )));
+                        return Err(ChronosError::CorruptBlock(
+                            "tensor byte length mismatch".to_string(),
+                        ));
+                    }
+                    out[pos] = Some(TensorBytes::from_shared(PyBytesOwner::from_bound(b)));
+                    continue;
+                }
                 let buf = match acquire_pinned_read_buffer(obj) {
                     Ok(b) => b,
                     Err(e) => {
@@ -110,12 +136,48 @@ impl BatchTensorProvider for PyBatchProvider {
                         "tensor byte length mismatch".to_string(),
                     ));
                 }
+                copy_slots.push(pos);
                 pinned.push(buf);
             }
-            let copied = copy_pinned_buffers_parallel(&pinned);
-            drop(pinned);
-            Ok(copied.into_iter().map(Arc::new).collect())
+            if !pinned.is_empty() {
+                let copied = copy_pinned_buffers_parallel(&pinned);
+                drop(pinned);
+                for (pos, vec) in copy_slots.into_iter().zip(copied) {
+                    out[pos] = Some(TensorBytes::from_vec(vec));
+                }
+            }
+            Ok(out
+                .into_iter()
+                .map(|item| item.expect("all batch positions populated"))
+                .collect())
         })
+    }
+}
+
+struct AsyncSubmitPermit {
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl AsyncSubmitPermit {
+    fn acquire(gate: &Arc<(Mutex<bool>, Condvar)>) -> Self {
+        let (lock, cvar) = &**gate;
+        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy {
+            busy = cvar.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        *busy = true;
+        Self {
+            gate: Arc::clone(gate),
+        }
+    }
+}
+
+impl Drop for AsyncSubmitPermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.gate;
+        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *busy = false;
+        cvar.notify_one();
     }
 }
 
@@ -125,6 +187,8 @@ impl BatchTensorProvider for PyBatchProvider {
 pub struct PySeriesStore {
     root_path: PathBuf,
     inner: RwLock<Option<Arc<SeriesStore>>>,
+    async_submit_gate: Arc<(Mutex<bool>, Condvar)>,
+    staging_pool: RwLock<Option<Arc<StagingPool>>>,
 }
 
 impl PySeriesStore {
@@ -304,6 +368,10 @@ impl PySeriesStore {
         min_delta_savings_pct=DEFAULT_MIN_DELTA_SAVINGS_PCT,
         m_max_chain_depth=0,
         max_keyframe_span=DEFAULT_MAX_KEYFRAME_SPAN,
+        async_staging_pool_bytes=DEFAULT_ASYNC_STAGING_POOL_BYTES,
+        async_staging_pressure_relief=DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF,
+        async_staging_min_avail_bytes=DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES,
+        async_staging_min_avail_pct=DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn create(
@@ -329,6 +397,10 @@ impl PySeriesStore {
         min_delta_savings_pct: u8,
         m_max_chain_depth: u8,
         max_keyframe_span: u32,
+        async_staging_pool_bytes: usize,
+        async_staging_pressure_relief: bool,
+        async_staging_min_avail_bytes: u64,
+        async_staging_min_avail_pct: u8,
     ) -> PyResult<Self> {
         let mut parsed_schemas: Vec<(String, TensorClass, DType, Vec<u64>)> = Vec::new();
         if let Some(items) = schema {
@@ -377,6 +449,10 @@ impl PySeriesStore {
             max_view_cache_bytes,
             exact_cache_budget: exact_budget,
             max_exact_prev_cache_bytes: legacy_exact_bytes,
+            async_staging_pool_bytes,
+            async_staging_pressure_relief,
+            async_staging_min_avail_bytes,
+            async_staging_min_avail_pct,
         };
 
         let dir = path;
@@ -389,9 +465,22 @@ impl PySeriesStore {
             .map_err(map_chronos_err)?;
         Self::emit_warnings_vec(py, pending)?;
 
+        let staging_pool = if async_staging_pool_bytes > 0 {
+            Some(Arc::new(StagingPool::new(StagingPoolConfig {
+                max_bytes: async_staging_pool_bytes,
+                pressure_relief: async_staging_pressure_relief,
+                min_avail_bytes: async_staging_min_avail_bytes,
+                min_avail_pct: async_staging_min_avail_pct,
+            })))
+        } else {
+            None
+        };
+
         Ok(Self {
             root_path: dir,
             inner: RwLock::new(Some(Arc::new(store))),
+            async_submit_gate: Arc::new((Mutex::new(false), Condvar::new())),
+            staging_pool: RwLock::new(staging_pool),
         })
     }
 
@@ -406,6 +495,10 @@ impl PySeriesStore {
         min_delta_savings_pct=None,
         m_max_chain_depth=None,
         max_keyframe_span=None,
+        async_staging_pool_bytes=None,
+        async_staging_pressure_relief=None,
+        async_staging_min_avail_bytes=None,
+        async_staging_min_avail_pct=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn open(
@@ -419,6 +512,10 @@ impl PySeriesStore {
         min_delta_savings_pct: Option<u8>,
         m_max_chain_depth: Option<u8>,
         max_keyframe_span: Option<u32>,
+        async_staging_pool_bytes: Option<usize>,
+        async_staging_pressure_relief: Option<bool>,
+        async_staging_min_avail_bytes: Option<u64>,
+        async_staging_min_avail_pct: Option<u8>,
     ) -> PyResult<Self> {
         let parsed_budget = match max_exact_prev_cache_bytes {
             Some(ref obj) => Some(Self::parse_cache_budget(obj)?),
@@ -447,15 +544,42 @@ impl PySeriesStore {
                         max_keyframe_span,
                     )?;
                 }
+                if async_staging_pool_bytes.is_some()
+                    || async_staging_pressure_relief.is_some()
+                    || async_staging_min_avail_bytes.is_some()
+                    || async_staging_min_avail_pct.is_some()
+                {
+                    s.configure_async_staging(
+                        async_staging_pool_bytes,
+                        async_staging_pressure_relief,
+                        async_staging_min_avail_bytes,
+                        async_staging_min_avail_pct,
+                    )?;
+                }
                 let pending = s.drain_pending_warnings();
                 Ok((s, pending))
             })
             .map_err(map_chronos_err)?;
         Self::emit_warnings_vec(py, pending)?;
 
+        let staging_pool = match async_staging_pool_bytes {
+            Some(pool_bytes) if pool_bytes > 0 => Some(Arc::new(StagingPool::new(StagingPoolConfig {
+                max_bytes: pool_bytes,
+                pressure_relief: async_staging_pressure_relief
+                    .unwrap_or(DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF),
+                min_avail_bytes: async_staging_min_avail_bytes
+                    .unwrap_or(DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES),
+                min_avail_pct: async_staging_min_avail_pct
+                    .unwrap_or(DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT),
+            }))),
+            _ => None,
+        };
+
         Ok(Self {
             root_path: dir,
             inner: RwLock::new(Some(Arc::new(store))),
+            async_submit_gate: Arc::new((Mutex::new(false), Condvar::new())),
+            staging_pool: RwLock::new(staging_pool),
         })
     }
 
@@ -470,6 +594,10 @@ impl PySeriesStore {
         min_delta_savings_pct=None,
         m_max_chain_depth=None,
         max_keyframe_span=None,
+        async_staging_pool_bytes=None,
+        async_staging_pressure_relief=None,
+        async_staging_min_avail_bytes=None,
+        async_staging_min_avail_pct=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn open_recover(
@@ -483,6 +611,10 @@ impl PySeriesStore {
         min_delta_savings_pct: Option<u8>,
         m_max_chain_depth: Option<u8>,
         max_keyframe_span: Option<u32>,
+        async_staging_pool_bytes: Option<usize>,
+        async_staging_pressure_relief: Option<bool>,
+        async_staging_min_avail_bytes: Option<u64>,
+        async_staging_min_avail_pct: Option<u8>,
     ) -> PyResult<(Self, Py<PyDict>)> {
         let parsed_budget = match max_exact_prev_cache_bytes {
             Some(ref obj) => Some(Self::parse_cache_budget(obj)?),
@@ -511,11 +643,36 @@ impl PySeriesStore {
                         max_keyframe_span,
                     )?;
                 }
+                if async_staging_pool_bytes.is_some()
+                    || async_staging_pressure_relief.is_some()
+                    || async_staging_min_avail_bytes.is_some()
+                    || async_staging_min_avail_pct.is_some()
+                {
+                    s.configure_async_staging(
+                        async_staging_pool_bytes,
+                        async_staging_pressure_relief,
+                        async_staging_min_avail_bytes,
+                        async_staging_min_avail_pct,
+                    )?;
+                }
                 let pending = s.drain_pending_warnings();
                 Ok((s, rep, pending))
             })
             .map_err(map_chronos_err)?;
         Self::emit_warnings_vec(py, pending)?;
+
+        let staging_pool = match async_staging_pool_bytes {
+            Some(pool_bytes) if pool_bytes > 0 => Some(Arc::new(StagingPool::new(StagingPoolConfig {
+                max_bytes: pool_bytes,
+                pressure_relief: async_staging_pressure_relief
+                    .unwrap_or(DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF),
+                min_avail_bytes: async_staging_min_avail_bytes
+                    .unwrap_or(DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES),
+                min_avail_pct: async_staging_min_avail_pct
+                    .unwrap_or(DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT),
+            }))),
+            _ => None,
+        };
 
         let d = PyDict::new(py);
         d.set_item(pyo3::intern!(py, "used_prev_manifest"), rep.used_prev_manifest)?;
@@ -540,6 +697,8 @@ impl PySeriesStore {
             Self {
                 root_path: dir,
                 inner: RwLock::new(Some(Arc::new(store))),
+                async_submit_gate: Arc::new((Mutex::new(false), Condvar::new())),
+                staging_pool: RwLock::new(staging_pool),
             },
             d.unbind(),
         ))
@@ -563,7 +722,15 @@ impl PySeriesStore {
                 .map_err(|_| crate::ChronosStateError::new_err("SeriesStore lock poisoned"))?;
             guard.take()
         };
+        let pool_opt = self
+            .staging_pool
+            .write()
+            .ok()
+            .and_then(|mut g| g.take());
         let Some(store) = store_opt else {
+            if let Some(pool) = pool_opt {
+                py.detach(|| pool.close_and_clear());
+            }
             return Ok(());
         };
         let (res, pending) = py.detach(move || {
@@ -574,6 +741,9 @@ impl PySeriesStore {
                 Vec::new()
             };
             drop(store);
+            if let Some(pool) = pool_opt {
+                pool.close_and_clear();
+            }
             (res, pending)
         });
         res.map_err(map_chronos_err)?;
@@ -731,7 +901,9 @@ impl PySeriesStore {
         tensors: Vec<RawTensorArg<'_>>,
         small_records: Option<Vec<(String, Bound<'_, PyAny>)>>,
     ) -> PyResult<()> {
-        // Enforce max_inflight=1 backpressure and propagate prior async error BEFORE extracting new snapshots.
+        // C4: Serialize concurrent callers BEFORE copying any snapshot buffers, acquiring
+        // the gate strictly outside the GIL (`async_submit_gate -> GIL` lock order).
+        let _permit = py.detach(|| AsyncSubmitPermit::acquire(&self.async_submit_gate));
         let store = self.get_inner()?;
         let pending = py
             .detach(|| -> chronosdb_core::Result<Vec<ConfigWarning>> {
@@ -741,15 +913,36 @@ impl PySeriesStore {
             .map_err(map_chronos_err)?;
         Self::emit_warnings_vec(py, pending)?;
 
-        let mut metas = Vec::with_capacity(tensors.len());
-        let mut pinned: Vec<PinnedReadBuffer<'_>> = Vec::with_capacity(tensors.len());
-        for (name, tc_s, dt_s, shape, data_obj) in tensors {
+        let pool_opt = self
+            .staging_pool
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone));
+
+        let n_tensors = tensors.len();
+        let mut metas = Vec::with_capacity(n_tensors);
+        let mut payloads: Vec<Option<TensorBytes>> = vec![None; n_tensors];
+        let mut copy_slots: Vec<usize> = Vec::with_capacity(n_tensors);
+        let mut pinned: Vec<PinnedReadBuffer<'_>> = Vec::with_capacity(n_tensors);
+
+        for (pos, (name, tc_s, dt_s, shape, data_obj)) in tensors.into_iter().enumerate() {
             if name.is_empty() {
                 return Err(PyValueError::new_err("tensor name cannot be empty"));
             }
             let tc = parse_tensor_class(&tc_s)?;
             let dt = parse_dtype(&dt_s)?;
             let expected_bytes = checked_expected_bytes(&name, dt, &shape)?;
+            if let Ok(b) = data_obj.cast::<PyBytes>() {
+                let len = b.as_bytes().len();
+                if len != expected_bytes {
+                    return Err(PyValueError::new_err(format!(
+                        "tensor '{name}' ({tc_s}, {dt_s}, shape={shape:?}) expected {expected_bytes} bytes, got {len}"
+                    )));
+                }
+                metas.push((name, tc, dt, shape));
+                payloads[pos] = Some(TensorBytes::from_shared(PyBytesOwner::from_bound(b)));
+                continue;
+            }
             let buf = acquire_pinned_read_buffer(&data_obj)?;
             if buf.len() != expected_bytes {
                 return Err(PyValueError::new_err(format!(
@@ -758,21 +951,27 @@ impl PySeriesStore {
                 )));
             }
             metas.push((name, tc, dt, shape));
+            copy_slots.push(pos);
             pinned.push(buf);
         }
 
-        let copied = copy_pinned_buffers_parallel(&pinned);
-        drop(pinned);
+        if !pinned.is_empty() {
+            let copied = copy_pinned_buffers_parallel_into_payloads(&pinned, pool_opt.as_deref());
+            drop(pinned);
+            for (pos, payload) in copy_slots.into_iter().zip(copied) {
+                payloads[pos] = Some(payload);
+            }
+        }
 
-        let parsed_tensors: Vec<TensorInput> = metas
+        let parsed_tensors: Vec<SharedTensorInput> = metas
             .into_iter()
-            .zip(copied)
-            .map(|((name, tensor_class, dtype, shape), data)| TensorInput {
+            .zip(payloads)
+            .map(|((name, tensor_class, dtype, shape), data_opt)| SharedTensorInput {
                 name,
                 tensor_class,
                 dtype,
                 shape,
-                data,
+                data: data_opt.expect("all tensor payloads populated"),
             })
             .collect();
 
@@ -792,9 +991,89 @@ impl PySeriesStore {
             }
         }
 
-        py.detach(move || store.ingest_step_async(step_id, parsed_tensors, parsed_smalls))
+        py.detach(move || store.ingest_step_async_shared(step_id, parsed_tensors, parsed_smalls))
             .map_err(map_chronos_err)?;
         Ok(())
+    }
+
+    #[pyo3(signature = (step_id, path, entries, small_records=None))]
+    pub fn ingest_file_ranges(
+        &self,
+        py: Python<'_>,
+        step_id: u64,
+        path: PathBuf,
+        entries: Vec<(String, String, String, Vec<u64>, u64, usize)>,
+        small_records: Option<Vec<(String, Bound<'_, PyAny>)>>,
+    ) -> PyResult<usize> {
+        let store = self.get_inner()?;
+        let mut specs = Vec::with_capacity(entries.len());
+        for (name, tc_s, dt_s, shape, file_offset, expected_len) in entries {
+            if name.is_empty() {
+                return Err(PyValueError::new_err("tensor name cannot be empty"));
+            }
+            let tc = parse_tensor_class(&tc_s)?;
+            let dt = parse_dtype(&dt_s)?;
+            let expected_bytes = checked_expected_bytes(&name, dt, &shape)?;
+            if expected_len != expected_bytes {
+                return Err(PyValueError::new_err(format!(
+                    "tensor '{name}' ({tc_s}, {dt_s}, shape={shape:?}) expected {expected_bytes} bytes, got {expected_len}"
+                )));
+            }
+            specs.push(FileRangeSpec {
+                meta: TensorBatchMeta {
+                    name,
+                    tensor_class: tc,
+                    dtype: dt,
+                    shape,
+                    expected_bytes,
+                },
+                file_offset,
+            });
+        }
+
+        let mut parsed_smalls = Vec::new();
+        if let Some(items) = small_records {
+            parsed_smalls.reserve(items.len());
+            for (name, data_obj) in items {
+                if name.is_empty() {
+                    return Err(PyValueError::new_err("small_record name cannot be empty"));
+                }
+                let data = extract_raw_bytes(&data_obj)?;
+                parsed_smalls.push(chronosdb_core::SmallRecord {
+                    step_id,
+                    name,
+                    data,
+                });
+            }
+        }
+
+        let (bytes_written, pending) = py
+            .detach(|| -> chronosdb_core::Result<(usize, Vec<ConfigWarning>)> {
+                let n = store.ingest_step_from_file_ranges(step_id, &path, specs, &parsed_smalls)?;
+                let pending = store.drain_pending_warnings();
+                Ok((n, pending))
+            })
+            .map_err(map_chronos_err)?;
+        Self::emit_warnings_vec(py, pending)?;
+        Ok(bytes_written)
+    }
+
+    pub fn async_staging_pool_stats(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let stats = self
+            .staging_pool
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.stats()))
+            .unwrap_or_default();
+        let d = PyDict::new(py);
+        d.set_item(pyo3::intern!(py, "max_bytes"), stats.max_bytes)?;
+        d.set_item(pyo3::intern!(py, "allocated_bytes"), stats.allocated_bytes)?;
+        d.set_item(pyo3::intern!(py, "idle_bytes"), stats.idle_bytes)?;
+        d.set_item(pyo3::intern!(py, "hits"), stats.hits)?;
+        d.set_item(pyo3::intern!(py, "misses"), stats.misses)?;
+        d.set_item(pyo3::intern!(py, "recycled"), stats.recycled)?;
+        d.set_item(pyo3::intern!(py, "shed"), stats.shed)?;
+        Ok(d.unbind())
     }
 
     pub fn wait_async(&self, py: Python<'_>) -> PyResult<()> {

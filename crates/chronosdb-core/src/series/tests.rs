@@ -1222,7 +1222,7 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     fn ingest_master_plus_derived_extracts_each_master_once() {
         struct CountingProvider {
             metas: Vec<TensorBatchMeta>,
-            payloads: Vec<Arc<Vec<u8>>>,
+            payloads: Vec<TensorBytes>,
             extract_counts: Vec<usize>,
         }
         impl BatchTensorProvider for CountingProvider {
@@ -1232,11 +1232,11 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
             fn meta(&self, idx: usize) -> &TensorBatchMeta {
                 &self.metas[idx]
             }
-            fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<Arc<Vec<u8>>>> {
+            fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<TensorBytes>> {
                 let mut out = Vec::with_capacity(indices.len());
                 for &idx in indices {
                     self.extract_counts[idx] += 1;
-                    out.push(Arc::clone(&self.payloads[idx]));
+                    out.push(self.payloads[idx].clone());
                 }
                 Ok(out)
             }
@@ -1255,8 +1255,8 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
             let db: Vec<u8> = std::iter::repeat_n(rne_f32_to_bf16(val.to_bits()).to_le_bytes(), n_elems)
                 .flatten()
                 .collect();
-            master_payloads.push(Arc::new(mb));
-            derived_payloads.push(Arc::new(db));
+            master_payloads.push(TensorBytes::from_vec(mb));
+            derived_payloads.push(TensorBytes::from_vec(db));
         }
 
         // Worst-case input order: all Masters first, then all Deriveds
@@ -1270,7 +1270,7 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
                 shape: vec![n_elems as u64],
                 expected_bytes: n_elems * 4,
             });
-            payloads.push(Arc::clone(mp));
+            payloads.push(mp.clone());
         }
         for (t, dp) in derived_payloads.iter().enumerate() {
             metas.push(TensorBatchMeta {
@@ -1280,7 +1280,7 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
                 shape: vec![n_elems as u64],
                 expected_bytes: n_elems * 2,
             });
-            payloads.push(Arc::clone(dp));
+            payloads.push(dp.clone());
         }
 
         for (label, direct_threshold) in [("wal", u64::MAX), ("direct", 0u64)] {
@@ -1646,7 +1646,7 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
             fn meta(&self, idx: usize) -> &TensorBatchMeta {
                 &self.metas[idx]
             }
-            fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<Arc<Vec<u8>>>> {
+            fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<TensorBytes>> {
                 self.calls += 1;
                 if self.calls >= 2 {
                     return Err(ChronosError::InvalidState(
@@ -1655,7 +1655,7 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
                 }
                 Ok(indices
                     .iter()
-                    .map(|&idx| Arc::new(vec![0u8; self.metas[idx].expected_bytes]))
+                    .map(|&idx| TensorBytes::from_vec(vec![0u8; self.metas[idx].expected_bytes]))
                     .collect())
             }
         }
@@ -1843,5 +1843,192 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
         assert_eq!(multi_der[0], (0, vec![s0[1].clone()]));
         assert_eq!(multi_der[1], (1, vec![s1[1].clone()]));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owned_batch_provider_releases_master_paired_with_derived_immediately() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TrackedPayload {
+            bytes: Vec<u8>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl AsRef<[u8]> for TrackedPayload {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+        impl Drop for TrackedPayload {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let n_elems = 64usize;
+        let master_bytes = make_f32_bytes(&vec![0.5f32; n_elems]);
+        let derived_bytes: Vec<u8> =
+            std::iter::repeat_n(rne_f32_to_bf16(0.5f32.to_bits()).to_le_bytes(), n_elems)
+                .flatten()
+                .collect();
+
+        // Case 1: view_enabled = true and direct path (total_bytes >= direct_threshold)
+        // Master is extracted twice (Pass 1 VIEW, Pass 2 WEIGHTS) and must drop right after Pass 2.
+        let master_drops_view = Arc::new(AtomicUsize::new(0));
+        let mut provider_view = super::ingest::OwnedBatchProvider::new(
+            vec![
+                SharedTensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![n_elems as u64],
+                    data: TensorBytes::from_shared(TrackedPayload {
+                        bytes: master_bytes.clone(),
+                        drops: Arc::clone(&master_drops_view),
+                    }),
+                },
+                SharedTensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Derived,
+                    dtype: DType::BF16,
+                    shape: vec![n_elems as u64],
+                    data: TensorBytes::from_vec(derived_bytes.clone()),
+                },
+            ],
+            &ViewConfig {
+                enabled: true,
+                ..ViewConfig::default()
+            },
+            1,
+        )
+        .unwrap();
+
+        let b1 = provider_view.extract_batch(&[0]).unwrap();
+        drop(b1);
+        assert_eq!(master_drops_view.load(Ordering::SeqCst), 0);
+        let b2 = provider_view.extract_batch(&[0, 1]).unwrap();
+        drop(b2);
+        assert_eq!(
+            master_drops_view.load(Ordering::SeqCst),
+            1,
+            "Master paired with Derived must drop immediately after Pass 2 without waiting for provider drop"
+        );
+
+        // Case 2: view_enabled = false -> Master is extracted once and drops immediately
+        let master_drops_noview = Arc::new(AtomicUsize::new(0));
+        let mut provider_noview = super::ingest::OwnedBatchProvider::new(
+            vec![
+                SharedTensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![n_elems as u64],
+                    data: TensorBytes::from_shared(TrackedPayload {
+                        bytes: master_bytes,
+                        drops: Arc::clone(&master_drops_noview),
+                    }),
+                },
+                SharedTensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Derived,
+                    dtype: DType::BF16,
+                    shape: vec![n_elems as u64],
+                    data: TensorBytes::from_vec(derived_bytes),
+                },
+            ],
+            &ViewConfig {
+                enabled: false,
+                ..ViewConfig::default()
+            },
+            1,
+        )
+        .unwrap();
+
+        let b_only = provider_noview.extract_batch(&[0, 1]).unwrap();
+        drop(b_only);
+        assert_eq!(master_drops_noview.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn file_range_batch_provider_streams_and_rejects_truncation() {
+        let dir = temp_dir("file_range_provider");
+        let bin_path = dir.join("raw_tensors.bin");
+        let w_vals: Vec<f32> = (0..128).map(|i| i as f32 * 0.25).collect();
+        let m_vals: Vec<f32> = (0..128).map(|i| -(i as f32) * 0.125).collect();
+        let w_bytes = make_f32_bytes(&w_vals);
+        let m_bytes = make_f32_bytes(&m_vals);
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&[0xAA; 17]); // arbitrary header offset
+        let w_off = blob.len() as u64;
+        blob.extend_from_slice(&w_bytes);
+        let m_off = blob.len() as u64;
+        blob.extend_from_slice(&m_bytes);
+        fs::write(&bin_path, &blob).unwrap();
+
+        let specs = vec![
+            FileRangeSpec {
+                meta: TensorBatchMeta {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![128],
+                    expected_bytes: w_bytes.len(),
+                },
+                file_offset: w_off,
+            },
+            FileRangeSpec {
+                meta: TensorBatchMeta {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::M,
+                    dtype: DType::F32,
+                    shape: vec![128],
+                    expected_bytes: m_bytes.len(),
+                },
+                file_offset: m_off,
+            },
+        ];
+
+        let store = SeriesStore::create(
+            &dir.join("store"),
+            SeriesConfig {
+                direct_segment_threshold_bytes: 1,
+                ..SeriesConfig::default()
+            },
+        )
+        .unwrap();
+        store
+            .ingest_step_from_file_ranges(0, &bin_path, specs.clone(), &[])
+            .unwrap();
+        let step = store.read_step(0).unwrap();
+        assert_eq!(step.tensors[0].data, w_bytes);
+        assert_eq!(step.tensors[1].data, m_bytes);
+        store.verify().unwrap();
+
+        // Truncated file returns clean Io/UnexpectedEof error (never panics or SIGBUS)
+        fs::write(&bin_path, &blob[..blob.len() - 8]).unwrap();
+        let err = store
+            .ingest_step_from_file_ranges(1, &bin_path, specs, &[])
+            .unwrap_err();
+        assert!(matches!(err, ChronosError::Io(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_pool_oom_risk_warning_emits_when_exceeding_half_per_rank_ram() {
+        let dir = temp_dir("staging_oom_warn");
+        let avail = crate::sysmem::available_ram_per_rank_bytes().unwrap_or(1024 * 1024 * 1024);
+        let huge_pool = usize::try_from((avail / 2).saturating_add(1024 * 1024)).unwrap_or(usize::MAX);
+        let cfg = SeriesConfig {
+            async_staging_pool_bytes: huge_pool,
+            exact_cache_budget: CacheBudget::Bytes(1024),
+            ..SeriesConfig::default()
+        };
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+        let diags = store.diagnostics();
+        assert!(
+            diags.iter().any(|w| w.code == "staging_pool_oom_risk" && w.severity == WarningSeverity::Resource),
+            "expected staging_pool_oom_risk in diagnostics, got: {diags:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }

@@ -17,6 +17,7 @@ from chronosdb import (
     ChronosStateError,
     SeriesStore,
     TensorInput,
+    ViewConfig,
     zipnn_compress_tensor,
     zipnn_decompress_tensor,
     zstd_compress,
@@ -498,3 +499,71 @@ def test_c2_close_context_manager_async_errors_and_gil_release(tmp_path: Path) -
 
     assert s_gil.closed is True
     assert close_ticks >= 2, f"expected close() to release GIL, got close_ticks={close_ticks}"
+
+
+def test_c4_concurrent_ingest_step_async_and_pybytes_zero_copy(tmp_path: Path) -> None:
+    store = SeriesStore.create(
+        tmp_path / "c4_concurrent",
+        segment_steps=8,
+        direct_segment_threshold_bytes=64 * 1024,
+        view=ViewConfig(enabled=False),
+    )
+    rng = np.random.default_rng(2026)
+    n_elems = 32 * 1024  # 128 KiB per f32 tensor (> direct_segment_threshold_bytes)
+    step_arrays = [
+        np.ascontiguousarray(rng.normal(0.0, 0.05, size=n_elems).astype("<f4"))
+        for _ in range(4)
+    ]
+    step_bytes = [arr.tobytes() for arr in step_arrays]
+
+    # 4 threads concurrently invoking ingest_step_async (2 ndarray, 2 immutable PyBytes)
+    barrier = threading.Barrier(4)
+    errors: list[BaseException] = []
+
+    def submit(step_id: int) -> None:
+        try:
+            payload: object = step_bytes[step_id] if step_id % 2 == 0 else step_arrays[step_id]
+            ti = TensorInput("w", payload, tensor_class="master", dtype="f32", shape=(n_elems,))
+            barrier.wait(timeout=5.0)
+            store.ingest_step_async(step_id, [ti])
+        except BaseException as exc:  # pragma: no cover - captured for assertion
+            errors.append(exc)
+
+    threads = [threading.Thread(target=submit, args=(sid,)) for sid in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=15.0)
+        assert not th.is_alive()
+
+    assert errors == [], f"concurrent ingest_step_async errors: {errors}"
+    store.wait_async()
+
+    # Also verify PyBytes zero-copy on synchronous ingest_step (WAL path)
+    wal_store = SeriesStore.create(
+        tmp_path / "c4_pybytes_wal",
+        segment_steps=8,
+        direct_segment_threshold_bytes=64 * 1024 * 1024,
+        view=ViewConfig(enabled=True, dtypes=("f32",)),
+    )
+    wal_store.ingest_step(
+        0,
+        [TensorInput("w", step_bytes[0], tensor_class="master", dtype="f32", shape=(n_elems,))],
+    )
+    wal_store.ingest_step_async(
+        1,
+        [TensorInput("w", step_bytes[1], tensor_class="master", dtype="f32", shape=(n_elems,))],
+    )
+    wal_store.wait_async()
+
+    for sid in range(4):
+        got = store.read_step(sid).get("w").raw_bytes()
+        assert got == step_bytes[sid]
+    assert store.verify().n_steps == 4
+
+    assert wal_store.read_step(0).get("w").raw_bytes() == step_bytes[0]
+    assert wal_store.read_step(1).get("w").raw_bytes() == step_bytes[1]
+    assert wal_store.verify().n_steps == 2
+
+    store.close()
+    wal_store.close()

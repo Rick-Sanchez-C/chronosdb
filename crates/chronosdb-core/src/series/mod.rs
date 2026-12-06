@@ -10,7 +10,7 @@ mod read;
 #[cfg(test)]
 mod tests;
 
-pub use ingest::{BatchTensorProvider, TensorBatchMeta};
+pub use ingest::{BatchTensorProvider, FileRangeSpec, TensorBatchMeta};
 pub use metrics::StoreMetrics;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -27,7 +27,7 @@ use crate::manifest::{
     SeriesManifest, DEFAULT_EXACT_ZSTD_LEVEL, DEFAULT_SEGMENT_STEPS,
 };
 use crate::segment::{segment_filename, sync_dir, SegmentReader};
-use crate::sysmem::{auto_exact_cache_budget, available_host_ram_bytes};
+use crate::sysmem::{auto_exact_cache_budget, available_ram_per_rank_bytes, local_world_size};
 use crate::types::{DType, PredMode, TensorClass, DEFAULT_MAX_CHAIN_DEPTH, MAX_CHAIN_DEPTH};
 use crate::view::ViewConfig;
 use crate::wal::{scan_wal, WalCommittedStep, WAL_FILENAME};
@@ -51,6 +51,14 @@ pub const DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_MIN_DELTA_SAVINGS_PCT: u8 = 10;
 /// Default maximum step span before refreshing an on-disk `SUB_KEYFRAME` anchor (`US-09`).
 pub const DEFAULT_MAX_KEYFRAME_SPAN: u32 = 8;
+/// Default opt-in async staging pool capacity (`0` = disabled by default).
+pub const DEFAULT_ASYNC_STAGING_POOL_BYTES: usize = 0;
+/// Default memory-pressure relief policy for the async staging pool (`true`).
+pub const DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF: bool = true;
+/// Default minimum per-rank available RAM floor (`2 GiB`) before shedding recycled staging buffers.
+pub const DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default minimum per-rank available RAM percentage (`15%`) before shedding recycled staging buffers.
+pub const DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT: u8 = 15;
 
 /// Memory budget policy for `exact_prev_cache` (`US-09`, `PB-v2-06`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,6 +76,7 @@ pub enum ConfigWarningKind {
     CacheUndersizedForModel,
     AutoCacheHybridSpill,
     CacheOomRisk,
+    StagingPoolOomRisk,
     ViewEnabledForLowPrecision,
     ViewCacheUndersized,
 }
@@ -79,6 +88,7 @@ impl ConfigWarningKind {
             Self::CacheUndersizedForModel => "cache_undersized_for_model",
             Self::AutoCacheHybridSpill => "auto_cache_hybrid_spill",
             Self::CacheOomRisk => "cache_oom_risk",
+            Self::StagingPoolOomRisk => "staging_pool_oom_risk",
             Self::ViewEnabledForLowPrecision => "view_enabled_for_low_precision",
             Self::ViewCacheUndersized => "view_cache_undersized",
         }
@@ -121,6 +131,10 @@ pub struct SeriesConfig {
     pub max_view_cache_bytes: usize,
     pub exact_cache_budget: CacheBudget,
     pub max_exact_prev_cache_bytes: usize,
+    pub async_staging_pool_bytes: usize,
+    pub async_staging_pressure_relief: bool,
+    pub async_staging_min_avail_bytes: u64,
+    pub async_staging_min_avail_pct: u8,
 }
 
 impl SeriesConfig {
@@ -160,6 +174,104 @@ impl Default for SeriesConfig {
             max_view_cache_bytes: DEFAULT_MAX_VIEW_CACHE_BYTES,
             exact_cache_budget: CacheBudget::Auto,
             max_exact_prev_cache_bytes: DEFAULT_MAX_EXACT_PREV_CACHE_BYTES,
+            async_staging_pool_bytes: DEFAULT_ASYNC_STAGING_POOL_BYTES,
+            async_staging_pressure_relief: DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF,
+            async_staging_min_avail_bytes: DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES,
+            async_staging_min_avail_pct: DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT,
+        }
+    }
+}
+
+/// Shared or owned byte payload backing zero-copy `PyBytes`, staging pools, and `exact_prev_cache`.
+#[derive(Clone)]
+pub enum TensorBytes {
+    Vec(Arc<Vec<u8>>),
+    Shared(Arc<dyn AsRef<[u8]> + Send + Sync>),
+}
+
+impl TensorBytes {
+    #[inline]
+    #[must_use]
+    pub fn from_vec(data: Vec<u8>) -> Self {
+        Self::Vec(Arc::new(data))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_shared<T>(owner: T) -> Self
+    where
+        T: AsRef<[u8]> + Send + Sync + 'static,
+    {
+        Self::Shared(Arc::new(owner))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Vec(v) => v.as_slice(),
+            Self::Shared(s) => {
+                let inner: &(dyn AsRef<[u8]> + Send + Sync) = &**s;
+                inner.as_ref()
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+impl AsRef<[u8]> for TensorBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::Deref for TensorBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for TensorBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TensorBytes")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+/// Owned or shared-buffer tensor input for zero-copy async ingestion.
+#[derive(Debug, Clone)]
+pub struct SharedTensorInput {
+    pub name: String,
+    pub tensor_class: TensorClass,
+    pub dtype: DType,
+    pub shape: Vec<u64>,
+    pub data: TensorBytes,
+}
+
+impl From<TensorInput> for SharedTensorInput {
+    fn from(t: TensorInput) -> Self {
+        Self {
+            name: t.name,
+            tensor_class: t.tensor_class,
+            dtype: t.dtype,
+            shape: t.shape,
+            data: TensorBytes::from_vec(t.data),
         }
     }
 }
@@ -308,22 +420,49 @@ impl WriteState {
     }
 
     fn evaluate_static_warnings(&mut self, schema_epoch: u64) {
+        let Some(per_rank_avail) = available_ram_per_rank_bytes() else {
+            return;
+        };
+        let lws = local_world_size();
+        let rank_suffix = if lws > 1 {
+            format!(" (LOCAL_WORLD_SIZE={lws})")
+        } else {
+            String::new()
+        };
         if let CacheBudget::Bytes(cap) = self.resolved_exact_budget_mode {
-            if let Some(avail) = available_host_ram_bytes() {
-                if (cap as u64) > avail / 2 {
-                    self.diagnostics.record(ConfigWarning {
-                        kind: ConfigWarningKind::CacheOomRisk,
-                        code: ConfigWarningKind::CacheOomRisk.code(),
-                        severity: WarningSeverity::Resource,
-                        message: format!(
-                            "Configured max_exact_prev_cache_bytes ({}) exceeds 50% of currently available host RAM ({}). High OOM risk during checkpointing.",
-                            fmt_bytes_human(cap as u64),
-                            fmt_bytes_human(avail),
-                        ),
-                        recommended_action: "Use max_exact_prev_cache_bytes='auto' (<= 2.00 GiB) to stay bounded with streaming SUB_KEYFRAME fallback.".to_string(),
-                        schema_epoch,
-                    });
-                }
+            if (cap as u64) > per_rank_avail / 2 {
+                self.diagnostics.record(ConfigWarning {
+                    kind: ConfigWarningKind::CacheOomRisk,
+                    code: ConfigWarningKind::CacheOomRisk.code(),
+                    severity: WarningSeverity::Resource,
+                    message: format!(
+                        "Configured max_exact_prev_cache_bytes ({}) exceeds 50% of per-rank available host RAM ({}){rank_suffix}. High OOM risk during checkpointing.",
+                        fmt_bytes_human(cap as u64),
+                        fmt_bytes_human(per_rank_avail),
+                    ),
+                    recommended_action: "Use max_exact_prev_cache_bytes='auto' to stay bounded per rank with streaming SUB_KEYFRAME fallback.".to_string(),
+                    schema_epoch,
+                });
+            }
+        }
+        let pool_bytes = self.config.async_staging_pool_bytes as u64;
+        if pool_bytes > 0 {
+            let combined = (self.resolved_exact_cache_bytes as u64).saturating_add(pool_bytes);
+            if pool_bytes > per_rank_avail / 2 || combined > per_rank_avail / 2 {
+                self.diagnostics.record(ConfigWarning {
+                    kind: ConfigWarningKind::StagingPoolOomRisk,
+                    code: ConfigWarningKind::StagingPoolOomRisk.code(),
+                    severity: WarningSeverity::Resource,
+                    message: format!(
+                        "Configured async_staging_pool_bytes ({}) + exact_prev_cache ({}) = {} exceeds 50% of per-rank available host RAM ({}){rank_suffix}. High OOM risk under multi-rank training.",
+                        fmt_bytes_human(pool_bytes),
+                        fmt_bytes_human(self.resolved_exact_cache_bytes as u64),
+                        fmt_bytes_human(combined),
+                        fmt_bytes_human(per_rank_avail),
+                    ),
+                    recommended_action: "Lower async_staging_pool_bytes, keep async_staging_pressure_relief=True, or reduce max_exact_prev_cache_bytes.".to_string(),
+                    schema_epoch,
+                });
             }
         }
     }
@@ -361,7 +500,7 @@ impl WriteState {
                         .emitted_keys
                         .contains(&(ConfigWarningKind::AutoCacheHybridSpill, schema_epoch))
                     {
-                        let avail_msg = available_host_ram_bytes()
+                        let avail_msg = available_ram_per_rank_bytes()
                             .map(fmt_bytes_human)
                             .unwrap_or_else(|| "unknown".to_string());
                         self.diagnostics.record(ConfigWarning {
@@ -369,7 +508,7 @@ impl WriteState {
                             code: ConfigWarningKind::AutoCacheHybridSpill.code(),
                             severity: WarningSeverity::Config,
                             message: format!(
-                                "Model Master+V size ({}) exceeds auto RAM cache cap ({}; 5% of {} available RAM). Using hybrid RAM SUB_PREV (top tensors) + streaming SUB_KEYFRAME fallback (<256 MiB extra RAM).",
+                                "Model Master+V size ({}) exceeds auto RAM cache cap ({}; 5% of {} per-rank available RAM). Using hybrid RAM SUB_PREV (top tensors) + streaming SUB_KEYFRAME fallback (<256 MiB extra RAM).",
                                 fmt_bytes_human(master_v_bytes),
                                 fmt_bytes_human(cap_u64),
                                 avail_msg,
@@ -463,7 +602,7 @@ impl SeriesState {
 
 struct AsyncIngestJob {
     step_id: u64,
-    tensors: Vec<TensorInput>,
+    tensors: Vec<SharedTensorInput>,
     small_records: Vec<SmallRecord>,
 }
 
@@ -623,6 +762,12 @@ impl SeriesStore {
             return Err(ChronosError::InvalidState(format!(
                 "m_max_chain_depth {} exceeds MAX_CHAIN_DEPTH={MAX_CHAIN_DEPTH}",
                 config.m_max_chain_depth
+            )));
+        }
+        if config.async_staging_min_avail_pct > 95 {
+            return Err(ChronosError::InvalidState(format!(
+                "async_staging_min_avail_pct {} exceeds max 95",
+                config.async_staging_min_avail_pct
             )));
         }
         config.view.validate()?;
@@ -823,6 +968,10 @@ impl SeriesStore {
             max_view_cache_bytes: DEFAULT_MAX_VIEW_CACHE_BYTES,
             exact_cache_budget: CacheBudget::Auto,
             max_exact_prev_cache_bytes: DEFAULT_MAX_EXACT_PREV_CACHE_BYTES,
+            async_staging_pool_bytes: DEFAULT_ASYNC_STAGING_POOL_BYTES,
+            async_staging_pressure_relief: DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF,
+            async_staging_min_avail_bytes: DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES,
+            async_staging_min_avail_pct: DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT,
         };
 
         let metrics = Arc::new(AtomicMetrics::default());
@@ -978,6 +1127,44 @@ impl SeriesStore {
             ws.exact_prev_cache.used_bytes() as u64,
             ws.view_prev_cache.used_bytes() as u64,
         );
+        Ok(())
+    }
+
+    /// Configures opt-in async staging pool metadata and re-evaluates per-rank static OOM warnings.
+    pub fn configure_async_staging(
+        &self,
+        pool_bytes: Option<usize>,
+        pressure_relief: Option<bool>,
+        min_avail_bytes: Option<u64>,
+        min_avail_pct: Option<u8>,
+    ) -> Result<()> {
+        self.wait_async()?;
+        let mut ws = self.write_state.lock().map_err(|_| {
+            ChronosError::InvalidState("write_state mutex poisoned".to_string())
+        })?;
+        if let Some(pct) = min_avail_pct {
+            if pct > 95 {
+                return Err(ChronosError::InvalidState(format!(
+                    "async_staging_min_avail_pct {pct} exceeds max 95"
+                )));
+            }
+            ws.config.async_staging_min_avail_pct = pct;
+        }
+        if let Some(pb) = pool_bytes {
+            ws.config.async_staging_pool_bytes = pb;
+        }
+        if let Some(pr) = pressure_relief {
+            ws.config.async_staging_pressure_relief = pr;
+        }
+        if let Some(mb) = min_avail_bytes {
+            ws.config.async_staging_min_avail_bytes = mb;
+        }
+        let schema_epoch = self
+            .state
+            .read()
+            .map(|st| st.manifest.tensors.len() as u64)
+            .unwrap_or(0);
+        ws.evaluate_static_warnings(schema_epoch);
         Ok(())
     }
 

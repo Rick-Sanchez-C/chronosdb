@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import struct
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -586,3 +587,149 @@ def test_p1_zero_copy_view_and_summary_numpy_arrays(tmp_path: Path) -> None:
     assert int(v_hist.sum()) == v_2d.size
     v_hist[0] += 1
     assert int(v_hist.sum()) == v_2d.size + 1
+
+
+def test_c3_direct_segment_view_enabled_mixed_pybytes_and_derived_bit_exact(tmp_path: Path) -> None:
+    import torch
+
+    rng = np.random.default_rng(77)
+    n_elems = 32 * 1024  # 128 KiB per f32 tensor -> total > 256 KiB direct threshold
+    w0_nd = np.ascontiguousarray(rng.normal(0.0, 0.05, size=n_elems).astype("<f4"))
+    w1_bytes = np.ascontiguousarray(rng.normal(0.0, 0.05, size=n_elems).astype("<f4")).tobytes()
+    d0_bf16 = torch.from_numpy(w0_nd.copy()).to(torch.bfloat16).view(torch.uint16).numpy()
+    w1_nd_view = np.frombuffer(w1_bytes, dtype="<f4")
+    d1_bf16 = torch.from_numpy(w1_nd_view.copy()).to(torch.bfloat16).view(torch.uint16).numpy()
+
+    store = SeriesStore.create(
+        tmp_path / "c3_direct_view",
+        segment_steps=8,
+        direct_segment_threshold_bytes=128 * 1024,
+        view=ViewConfig(enabled=True, block_elems=4096, dtypes=("f32",)),
+    )
+    store.ingest_step(
+        0,
+        [
+            TensorInput("w_nd", w0_nd, tensor_class="master"),
+            TensorInput("w_nd", d0_bf16, tensor_class="derived", dtype="bf16", shape=(n_elems,)),
+            TensorInput("w_bytes", w1_bytes, tensor_class="master", dtype="f32", shape=(n_elems,)),
+            TensorInput("w_bytes", d1_bf16, tensor_class="derived", dtype="bf16", shape=(n_elems,)),
+        ],
+    )
+    assert store.segment_ids == [0]
+    assert store.wal_step_ids == []
+
+    step0 = store.read_step(0)
+    assert step0.get("w_nd", "master").raw_bytes() == w0_nd.tobytes()
+    assert step0.get("w_nd", "derived").raw_bytes() == d0_bf16.tobytes()
+    assert step0.get("w_bytes", "master").raw_bytes() == w1_bytes
+    assert step0.get("w_bytes", "derived").raw_bytes() == d1_bf16.tobytes()
+
+    views = store.read_view([0])[0]
+    assert np.allclose(views["w_nd"], w0_nd, atol=2e-3)
+    assert np.allclose(views["w_bytes"], w1_nd_view, atol=2e-3)
+    sums = store.read_summary([0])[0]
+    assert "w_nd" in sums and "w_bytes" in sums
+    assert store.verify().n_steps == 1
+    store.close()
+
+
+def test_c4_staging_pool_reuse_cache_coexistence_pressure_relief_and_local_world_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rng = np.random.default_rng(88)
+    n_elems = 16 * 1024  # 64 KiB f32
+    w_m = np.ascontiguousarray(rng.normal(0.0, 0.05, size=n_elems).astype("<f4"))
+    w_uncached = np.ascontiguousarray(rng.normal(0.0, 0.05, size=n_elems).astype("<f4"))
+
+    # 1. Pool reuse + coexistence with exact_prev_cache (SUB_PREV delta chain) + close() cleanup
+    pool_dir = tmp_path / "c4_pool_reuse"
+    store = SeriesStore.create(
+        pool_dir,
+        segment_steps=8,
+        max_exact_prev_cache_bytes=128 * 1024,
+        async_staging_pool_bytes=512 * 1024,
+        async_staging_pressure_relief=False,
+        view=ViewConfig(enabled=False),
+    )
+    store.ingest_step_async(
+        0,
+        [
+            TensorInput("w", w_m, tensor_class="master"),
+            TensorInput("m", w_uncached, tensor_class="m"),  # uncached (m_max_chain_depth=0) -> recycles
+        ],
+    )
+    store.wait_async()
+    st0 = store.async_staging_pool_stats()
+    assert st0["misses"] >= 2
+    assert st0["recycled"] >= 1
+    assert st0["idle_bytes"] >= w_uncached.nbytes
+
+    store.ingest_step_async(
+        1,
+        [
+            TensorInput("w", w_m + np.float32(1e-4), tensor_class="master"),
+            TensorInput("m", w_uncached + np.float32(1e-4), tensor_class="m"),
+        ],
+    )
+    store.wait_async()
+    st1 = store.async_staging_pool_stats()
+    assert st1["hits"] >= 1
+    assert store.metrics().blocks_sub_prev >= 1
+    assert store.read_step(0).get("w", "master").raw_bytes() == w_m.tobytes()
+    assert store.read_step(1).get("w", "master").raw_bytes() == (w_m + np.float32(1e-4)).tobytes()
+
+    # Oversized tensor falls back cleanly when exceeding max_bytes
+    big = np.zeros(256 * 1024, dtype="<f4")  # 1 MiB > 512 KiB pool
+    store.ingest_step_async(2, [TensorInput("big", big, tensor_class="m")])
+    store.wait_async()
+    assert store.read_step(2).get("big", "m").raw_bytes() == big.tobytes()
+
+    store.close()
+    assert store.async_staging_pool_stats()["idle_bytes"] == 0
+
+    # Reopen with staging pool enabled works identically
+    reopened = SeriesStore.open(pool_dir, async_staging_pool_bytes=256 * 1024)
+    assert reopened.async_staging_pool_stats()["max_bytes"] == 256 * 1024
+    reopened.close()
+
+    # 2. Memory pressure relief sheds recycled buffers when threshold is triggered
+    shed_store = SeriesStore.create(
+        tmp_path / "c4_pressure_shed",
+        segment_steps=8,
+        max_exact_prev_cache_bytes=0,
+        async_staging_pool_bytes=512 * 1024,
+        async_staging_pressure_relief=True,
+        async_staging_min_avail_bytes=1 << 60,
+        view=ViewConfig(enabled=False),
+    )
+    shed_store.ingest_step_async(0, [TensorInput("m", w_uncached, tensor_class="m")])
+    shed_store.wait_async()
+    shed_stats = shed_store.async_staging_pool_stats()
+    assert shed_stats["shed"] >= 1
+    assert shed_stats["idle_bytes"] == 0
+    assert shed_stats["allocated_bytes"] == 0
+    shed_store.close()
+
+    # 3. Static OOM warning respects LOCAL_WORLD_SIZE
+    avail = chronosdb._core.available_host_ram_bytes()
+    assert avail is not None and avail > 0
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    per_rank = chronosdb._core.available_ram_per_rank_bytes()
+    assert per_rank is not None
+    assert per_rank == avail // 8
+    pool_exceeding_half_rank = (per_rank // 2) + 1024 * 1024
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        warn_store = SeriesStore.create(
+            tmp_path / "c4_lws_warn",
+            max_exact_prev_cache_bytes=1024,
+            async_staging_pool_bytes=pool_exceeding_half_rank,
+        )
+    assert any(
+        issubclass(w.category, ResourceWarning)
+        and "staging_pool_oom_risk" in str(w.message)
+        and "LOCAL_WORLD_SIZE=8" in str(w.message)
+        for w in caught
+    )
+    assert any(d["code"] == "staging_pool_oom_risk" for d in warn_store.diagnostics())
+    warn_store.close()

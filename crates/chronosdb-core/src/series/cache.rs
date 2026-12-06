@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 
+use super::TensorBytes;
 use crate::types::TensorClass;
 
 #[inline]
@@ -176,7 +177,7 @@ impl<K: Eq + Hash + Clone, V> PriorityByteLruCache<K, V> {
 pub(super) struct ExactCacheItem {
     pub(super) step_id: u64,
     pub(super) chain_depth: u8,
-    pub(super) raw_bytes: Arc<Vec<u8>>,
+    pub(super) raw_bytes: TensorBytes,
 }
 
 #[derive(Clone)]

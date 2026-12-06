@@ -8,6 +8,7 @@ use chronosdb_core::planes::{merge_planes, split_planes};
 use chronosdb_core::{ByteCursor, ChronosError as CoreError, TransformMode};
 
 pub mod buffers;
+pub mod staging;
 pub mod store;
 
 use buffers::{extract_raw_bytes, parse_dtype};
@@ -213,6 +214,21 @@ fn zipnn_decompress_tensor(
     Ok(PyBytes::new(py, &raw).unbind())
 }
 
+#[pyfunction]
+fn available_host_ram_bytes() -> Option<u64> {
+    chronosdb_core::available_host_ram_bytes()
+}
+
+#[pyfunction]
+fn available_ram_per_rank_bytes() -> Option<u64> {
+    chronosdb_core::available_ram_per_rank_bytes()
+}
+
+#[pyfunction]
+fn local_world_size() -> u64 {
+    chronosdb_core::local_world_size()
+}
+
 #[pymodule]
 fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ChronosError", py.get_type::<ChronosError>())?;
@@ -226,5 +242,8 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(zstd_decompress, m)?)?;
     m.add_function(wrap_pyfunction!(zipnn_compress_tensor, m)?)?;
     m.add_function(wrap_pyfunction!(zipnn_decompress_tensor, m)?)?;
+    m.add_function(wrap_pyfunction!(available_host_ram_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(available_ram_per_rank_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(local_world_size, m)?)?;
     Ok(())
 }

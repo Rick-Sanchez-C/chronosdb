@@ -65,97 +65,112 @@ def _strip_class_prefix(name: str) -> str:
     return name
 
 
+def _parse_safetensors_header_from_file(
+    f: Any,
+    file_path: Path,
+    file_size: int,
+    *,
+    class_resolver: Callable[[str], str] | None = None,
+) -> tuple[list[tuple[int, int, str, str, str, list[int]]], dict[str, str]]:
+    if file_size < 8:
+        raise ValueError(f"truncated safetensors file {file_path} ({file_size} bytes)")
+    resolver = class_resolver or default_class_resolver
+    header_len = struct.unpack("<Q", f.read(8))[0]
+    if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+        raise ValueError(f"invalid safetensors header length {header_len}")
+    if 8 + header_len > file_size:
+        raise ValueError(f"safetensors header overflows file size ({file_path})")
+    try:
+        header = json.loads(f.read(header_len).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid safetensors UTF-8/JSON header in {file_path}: {exc}") from exc
+    if not isinstance(header, dict):
+        raise ValueError(f"safetensors header root must be a JSON object in {file_path}")
+    data_base = 8 + header_len
+
+    metadata: dict[str, str] = {}
+    parsed_entries: list[tuple[int, int, str, str, list[int]]] = []
+    for name, meta in header.items():
+        if name == "__metadata__":
+            if isinstance(meta, dict):
+                metadata = {str(k): str(v) for k, v in meta.items()}
+            continue
+        if not isinstance(meta, dict):
+            raise ValueError(f"safetensors entry for {name!r} must be a dict")
+        if "dtype" not in meta or "shape" not in meta or "data_offsets" not in meta:
+            raise ValueError(f"safetensors entry for {name!r} missing required keys")
+        st_dt = meta["dtype"]
+        if not isinstance(st_dt, str):
+            raise ValueError(f"safetensors dtype for {name!r} must be a string")
+        dt_info = _ST_TO_CHRONOS_DTYPE.get(st_dt)
+        if dt_info is None:
+            raise ValueError(f"unsupported safetensors dtype {st_dt!r} for {name!r}")
+        chronos_dt, elem_size = dt_info
+
+        raw_shape = meta["shape"]
+        if not isinstance(raw_shape, list) or any(
+            not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in raw_shape
+        ):
+            raise ValueError(f"invalid safetensors shape {raw_shape!r} for {name!r}")
+        shape = [int(d) for d in raw_shape]
+
+        raw_offsets = meta["data_offsets"]
+        if (
+            not isinstance(raw_offsets, list)
+            or len(raw_offsets) != 2
+            or any(not isinstance(x, int) or isinstance(x, bool) for x in raw_offsets)
+        ):
+            raise ValueError(f"invalid safetensors data_offsets {raw_offsets!r} for {name!r}")
+        start, end = int(raw_offsets[0]), int(raw_offsets[1])
+        if start < 0 or end < start or data_base + end > file_size:
+            raise ValueError(
+                f"invalid safetensors data_offsets [{start}, {end}] for {name!r}"
+            )
+        n_elems = 1
+        for d in shape:
+            n_elems *= d
+        if end - start != n_elems * elem_size:
+            raise ValueError(
+                f"safetensors byte length {end - start} != shape {shape} * {elem_size} for {name!r}"
+            )
+        parsed_entries.append((start, end, str(name), chronos_dt, shape))
+
+    # Reject overlapping tensor spans in data section (`M3`)
+    spans = sorted((s, e, nm) for s, e, nm, _, _ in parsed_entries)
+    for idx in range(1, len(spans)):
+        prev_s, prev_e, prev_nm = spans[idx - 1]
+        cur_s, _, cur_nm = spans[idx]
+        if prev_e > cur_s:
+            raise ValueError(
+                f"overlapping safetensors data_offsets between {prev_nm!r} ([{prev_s},{prev_e}]) and {cur_nm!r} (starts at {cur_s})"
+            )
+
+    resolved: list[tuple[int, int, str, str, str, list[int]]] = []
+    for start, end, raw_name, chronos_dt, shape in parsed_entries:
+        tc = normalize_tensor_class(resolver(raw_name))
+        canonical_name = _strip_class_prefix(raw_name) if class_resolver is None else raw_name
+        resolved.append((data_base + start, end - start, canonical_name, tc, chronos_dt, shape))
+    return resolved, metadata
+
+
 def read_safetensors_raw(
     path: str | PathLike[str],
     *,
     class_resolver: Callable[[str], str] | None = None,
 ) -> tuple[list[TensorInput], dict[str, str]]:
     """Reads all tensors in a `.safetensors` file verbatim into `TensorInput` entries."""
-    resolver = class_resolver or default_class_resolver
     file_path = Path(path)
     file_size = file_path.stat().st_size
-    if file_size < 8:
-        raise ValueError(f"truncated safetensors file {file_path} ({file_size} bytes)")
-
     with file_path.open("rb") as f:
-        header_len = struct.unpack("<Q", f.read(8))[0]
-        if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
-            raise ValueError(f"invalid safetensors header length {header_len}")
-        if 8 + header_len > file_size:
-            raise ValueError(f"safetensors header overflows file size ({file_path})")
-        try:
-            header = json.loads(f.read(header_len).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"invalid safetensors UTF-8/JSON header in {file_path}: {exc}") from exc
-        if not isinstance(header, dict):
-            raise ValueError(f"safetensors header root must be a JSON object in {file_path}")
-        data_base = 8 + header_len
-
-        metadata: dict[str, str] = {}
-        parsed_entries: list[tuple[int, int, str, str, list[int]]] = []
-        for name, meta in header.items():
-            if name == "__metadata__":
-                if isinstance(meta, dict):
-                    metadata = {str(k): str(v) for k, v in meta.items()}
-                continue
-            if not isinstance(meta, dict):
-                raise ValueError(f"safetensors entry for {name!r} must be a dict")
-            if "dtype" not in meta or "shape" not in meta or "data_offsets" not in meta:
-                raise ValueError(f"safetensors entry for {name!r} missing required keys")
-            st_dt = meta["dtype"]
-            if not isinstance(st_dt, str):
-                raise ValueError(f"safetensors dtype for {name!r} must be a string")
-            dt_info = _ST_TO_CHRONOS_DTYPE.get(st_dt)
-            if dt_info is None:
-                raise ValueError(f"unsupported safetensors dtype {st_dt!r} for {name!r}")
-            chronos_dt, elem_size = dt_info
-
-            raw_shape = meta["shape"]
-            if not isinstance(raw_shape, list) or any(
-                not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in raw_shape
-            ):
-                raise ValueError(f"invalid safetensors shape {raw_shape!r} for {name!r}")
-            shape = [int(d) for d in raw_shape]
-
-            raw_offsets = meta["data_offsets"]
-            if (
-                not isinstance(raw_offsets, list)
-                or len(raw_offsets) != 2
-                or any(not isinstance(x, int) or isinstance(x, bool) for x in raw_offsets)
-            ):
-                raise ValueError(f"invalid safetensors data_offsets {raw_offsets!r} for {name!r}")
-            start, end = int(raw_offsets[0]), int(raw_offsets[1])
-            if start < 0 or end < start or data_base + end > file_size:
-                raise ValueError(
-                    f"invalid safetensors data_offsets [{start}, {end}] for {name!r}"
-                )
-            n_elems = 1
-            for d in shape:
-                n_elems *= d
-            if end - start != n_elems * elem_size:
-                raise ValueError(
-                    f"safetensors byte length {end - start} != shape {shape} * {elem_size} for {name!r}"
-                )
-            parsed_entries.append((start, end, str(name), chronos_dt, shape))
-
-        # Reject overlapping tensor spans in data section (`M3`)
-        spans = sorted((s, e, nm) for s, e, nm, _, _ in parsed_entries)
-        for idx in range(1, len(spans)):
-            prev_s, prev_e, prev_nm = spans[idx - 1]
-            cur_s, _, cur_nm = spans[idx]
-            if prev_e > cur_s:
-                raise ValueError(
-                    f"overlapping safetensors data_offsets between {prev_nm!r} ([{prev_s},{prev_e}]) and {cur_nm!r} (starts at {cur_s})"
-                )
-
+        resolved, metadata = _parse_safetensors_header_from_file(
+            f, file_path, file_size, class_resolver=class_resolver
+        )
         inputs: list[TensorInput] = []
-        for start, end, raw_name, chronos_dt, shape in parsed_entries:
-            f.seek(data_base + start)
-            raw_bytes = f.read(end - start)
-            if len(raw_bytes) != end - start:
-                raise ValueError(f"unexpected EOF reading tensor {raw_name!r} from {file_path}")
-            tc = normalize_tensor_class(resolver(raw_name))
-            canonical_name = _strip_class_prefix(raw_name) if class_resolver is None else raw_name
+        for file_offset, byte_len, canonical_name, tc, chronos_dt, shape in resolved:
+            f.seek(file_offset)
+            raw_bytes = f.read(byte_len)
+            if len(raw_bytes) != byte_len:
+                raise ValueError(f"unexpected EOF reading tensor {canonical_name!r} from {file_path}")
             inputs.append(
                 TensorInput(
                     name=canonical_name,
@@ -297,7 +312,31 @@ def ingest_safetensors_file(
     class_resolver: Callable[[str], str] | None = None,
     small_records: Mapping[str, bytes] | None = None,
 ) -> int:
-    """Ingests one `.safetensors` checkpoint file as `step_id` into an `Open` `SeriesStore`."""
+    """Ingests one `.safetensors` checkpoint file as `step_id` into an open `SeriesStore`.
+
+    Uses native Rust `pread` range streaming (`O(96 MiB)` RAM, zero Python heap copies, zero `SIGBUS`)
+    when `store` exposes `_core.ingest_file_ranges`.
+    """
+    core: Any = getattr(store, "_core", None)
+    if core is not None and callable(getattr(core, "ingest_file_ranges", None)):
+        file_path = Path(path)
+        file_size = file_path.stat().st_size
+        with file_path.open("rb") as f:
+            resolved, metadata = _parse_safetensors_header_from_file(
+                f, file_path, file_size, class_resolver=class_resolver
+            )
+        merged_smalls = dict(small_records or {})
+        if metadata and "__safetensors_metadata__" not in merged_smalls:
+            merged_smalls["__safetensors_metadata__"] = json.dumps(
+                metadata, sort_keys=True
+            ).encode("utf-8")
+        entries = [
+            (canonical_name, tc, chronos_dt, shape, file_offset, byte_len)
+            for file_offset, byte_len, canonical_name, tc, chronos_dt, shape in resolved
+        ]
+        small_items = list(merged_smalls.items()) if merged_smalls else None
+        return int(core.ingest_file_ranges(step_id, file_path, entries, small_items))
+
     inputs, metadata = read_safetensors_raw(path, class_resolver=class_resolver)
     merged_smalls = dict(small_records or {})
     if metadata and "__safetensors_metadata__" not in merged_smalls:

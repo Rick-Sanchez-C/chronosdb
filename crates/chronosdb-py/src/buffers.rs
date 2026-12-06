@@ -14,11 +14,14 @@ use pyo3::types::{PyByteArray, PyBytes};
 use rayon::prelude::*;
 
 use chronosdb_core::types::{DType, PredMode, TensorClass};
+use chronosdb_core::TensorBytes;
+
+use crate::staging::{PooledSlot, StagingPool};
 
 const PARALLEL_COPY_THRESHOLD_BYTES: usize = 512 * 1024;
 const COPY_STRIPE_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(target_os = "linux")]
-const HUGEPAGE_ADVISORY_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
+const HUGEPAGE_ADVISORY_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn parse_tensor_class(value: &str) -> PyResult<TensorClass> {
     let trimmed = value.trim();
@@ -188,16 +191,28 @@ impl<'py> PinnedReadBuffer<'py> {
 }
 
 #[cfg(target_os = "linux")]
+fn cached_linux_page_size() -> Option<usize> {
+    static PAGE_SIZE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no pointer arguments.
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if ps <= 0 {
+            return None;
+        }
+        let page_size = ps as usize;
+        if page_size.is_power_of_two() {
+            Some(page_size)
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn advise_hugepage_interior(ptr: *mut u8, byte_len: usize) {
-    // SAFETY: `sysconf(_SC_PAGESIZE)` has no pointer arguments.
-    let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if ps <= 0 {
+    let Some(page_size) = cached_linux_page_size() else {
         return;
-    }
-    let page_size = ps as usize;
-    if !page_size.is_power_of_two() {
-        return;
-    }
+    };
     let addr = ptr as usize;
     let Some(end) = addr.checked_add(byte_len) else {
         return;
@@ -222,7 +237,7 @@ fn advise_hugepage_interior(ptr: *mut u8, byte_len: usize) {
     }
 }
 
-/// Allocates an uninitialized `Vec<u8>` with capacity `byte_len` (and `MADV_HUGEPAGE` on Linux for >= 2 MiB).
+/// Allocates an uninitialized `Vec<u8>` with capacity `byte_len` (and `MADV_HUGEPAGE` on Linux for >= 64 MiB).
 #[must_use]
 pub fn alloc_uninit_u8_vec(byte_len: usize) -> Vec<u8> {
     if byte_len == 0 {
@@ -419,17 +434,59 @@ pub fn acquire_pinned_read_buffer<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Pinn
     ))
 }
 
+/// Zero-copy owner retaining an immutable Python `bytes` object across threads (`C3`/`C4`).
+pub struct PyBytesOwner {
+    _obj: Py<PyBytes>,
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: `Py<PyBytes>` is `Send + Sync` in PyO3 and `bytes` payload memory is immutable for the object's lifetime.
+unsafe impl Send for PyBytesOwner {}
+// SAFETY: Shared access only reads immutable `PyBytes` buffer bytes while `_obj` keeps the object alive.
+unsafe impl Sync for PyBytesOwner {}
+
+impl PyBytesOwner {
+    #[must_use]
+    pub fn from_bound(b: &Bound<'_, PyBytes>) -> Self {
+        let slice = b.as_bytes();
+        let len = slice.len();
+        let ptr = if len == 0 {
+            NonNull::<u8>::dangling().as_ptr()
+        } else {
+            slice.as_ptr()
+        };
+        Self {
+            _obj: b.clone().unbind(),
+            ptr,
+            len,
+        }
+    }
+}
+
+impl AsRef<[u8]> for PyBytesOwner {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: `_obj` holds a live reference to an immutable `PyBytes` of `self.len` bytes at `self.ptr`.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SendConstPtr(*const u8);
 
 // SAFETY: Only constructed from pinned Python buffers held immutable under the GIL for the
-// duration of `copy_pinned_buffers_parallel`.
+// duration of `copy_stripes_parallel`.
 unsafe impl Send for SendConstPtr {}
 
 #[derive(Clone, Copy)]
 struct SendMutPtr(*mut u8);
 
-// SAFETY: Each `CopyStripe` targets a disjoint byte range of uniquely owned destination `Vec<u8>`s.
+// SAFETY: Each `CopyStripe` targets a disjoint byte range of uniquely owned destination buffers.
 unsafe impl Send for SendMutPtr {}
 
 #[derive(Clone, Copy)]
@@ -439,38 +496,27 @@ struct CopyStripe {
     len: usize,
 }
 
-/// Copies a batch of pinned Python buffers into uninitialized owned `Vec<u8>`s using 2 MiB Rayon stripes.
-///
-/// Caller MUST hold the Python GIL for the entire duration so `pinned` remains valid and immutable
-/// against Python mutations while worker threads copy disjoint destination stripes.
-#[must_use]
-pub fn copy_pinned_buffers_parallel(pinned: &[PinnedReadBuffer<'_>]) -> Vec<Vec<u8>> {
-    let mut outputs: Vec<Vec<u8>> = pinned
-        .iter()
-        .map(|p| alloc_uninit_u8_vec(p.len()))
-        .collect();
-
+fn copy_stripes_parallel(pinned: &[PinnedReadBuffer<'_>], dst_ptrs: &[*mut u8]) {
     let total_bytes = pinned
         .iter()
         .map(PinnedReadBuffer::len)
         .fold(0usize, usize::saturating_add);
     if total_bytes == 0 {
-        return outputs;
+        return;
     }
 
     let approx_stripes = (total_bytes / COPY_STRIPE_BYTES).saturating_add(pinned.len());
     let mut stripes = Vec::with_capacity(approx_stripes);
-    for (p, dst_vec) in pinned.iter().zip(outputs.iter_mut()) {
+    for (p, &dst_base) in pinned.iter().zip(dst_ptrs.iter()) {
         let n = p.len();
         if n == 0 {
             continue;
         }
         let src_base = p.as_ptr();
-        let dst_base = dst_vec.as_mut_ptr();
         let mut off = 0usize;
         while off < n {
             let chunk = (n - off).min(COPY_STRIPE_BYTES);
-            // SAFETY: `off < n` keeps both pointers within the allocated bounds of `p` and `dst_vec`.
+            // SAFETY: `off < n` keeps both pointers within the allocated bounds of `p` and destination.
             let (src, dst) = unsafe { (src_base.add(off), dst_base.add(off)) };
             stripes.push(CopyStripe {
                 src: SendConstPtr(src),
@@ -484,7 +530,7 @@ pub fn copy_pinned_buffers_parallel(pinned: &[PinnedReadBuffer<'_>]) -> Vec<Vec<
     if total_bytes < PARALLEL_COPY_THRESHOLD_BYTES || stripes.len() <= 1 {
         for s in stripes {
             // SAFETY: `s.src` points to `s.len` readable pinned bytes while the GIL is held;
-            // `s.dst` points into a disjoint writable region of `outputs` with capacity >= `n`.
+            // `s.dst` points into a disjoint writable destination region with capacity >= `n`.
             unsafe {
                 std::ptr::copy_nonoverlapping(s.src.0, s.dst.0, s.len);
             }
@@ -492,12 +538,26 @@ pub fn copy_pinned_buffers_parallel(pinned: &[PinnedReadBuffer<'_>]) -> Vec<Vec<
     } else {
         stripes.into_par_iter().for_each(|s| {
             // SAFETY: Each stripe targets a mutually disjoint range within uniquely owned
-            // `outputs` allocations, and `pinned` keeps source Python memory alive under the GIL.
+            // destination allocations, and `pinned` keeps source Python memory alive under the GIL.
             unsafe {
                 std::ptr::copy_nonoverlapping(s.src.0, s.dst.0, s.len);
             }
         });
     }
+}
+
+/// Copies a batch of pinned Python buffers into uninitialized owned `Vec<u8>`s using 2 MiB Rayon stripes.
+///
+/// Caller MUST hold the Python GIL for the entire duration so `pinned` remains valid and immutable
+/// against Python mutations while worker threads copy disjoint destination stripes.
+#[must_use]
+pub fn copy_pinned_buffers_parallel(pinned: &[PinnedReadBuffer<'_>]) -> Vec<Vec<u8>> {
+    let mut outputs: Vec<Vec<u8>> = pinned
+        .iter()
+        .map(|p| alloc_uninit_u8_vec(p.len()))
+        .collect();
+    let dst_ptrs: Vec<*mut u8> = outputs.iter_mut().map(Vec::as_mut_ptr).collect();
+    copy_stripes_parallel(pinned, &dst_ptrs);
 
     for (p, dst_vec) in pinned.iter().zip(outputs.iter_mut()) {
         let n = p.len();
@@ -510,6 +570,59 @@ pub fn copy_pinned_buffers_parallel(pinned: &[PinnedReadBuffer<'_>]) -> Vec<Vec<
     }
 
     outputs
+}
+
+enum StagingTarget {
+    Pooled(PooledSlot),
+    Owned(Vec<u8>),
+}
+
+/// Copies pinned Python buffers into `TensorBytes` using `StagingPool` (when available) or owned `Vec<u8>` fallback.
+///
+/// Caller MUST hold the Python GIL for the entire duration (`C4-GIL-A`).
+#[must_use]
+pub fn copy_pinned_buffers_parallel_into_payloads(
+    pinned: &[PinnedReadBuffer<'_>],
+    pool: Option<&StagingPool>,
+) -> Vec<TensorBytes> {
+    let mut targets: Vec<StagingTarget> = Vec::with_capacity(pinned.len());
+    let mut dst_ptrs: Vec<*mut u8> = Vec::with_capacity(pinned.len());
+
+    for p in pinned {
+        let len = p.len();
+        if len > 0 {
+            if let Some(pool_ref) = pool {
+                if let Some(mut slot) = pool_ref.acquire(len) {
+                    dst_ptrs.push(slot.as_mut_ptr());
+                    targets.push(StagingTarget::Pooled(slot));
+                    continue;
+                }
+            }
+        }
+        let mut vec = alloc_uninit_u8_vec(len);
+        dst_ptrs.push(vec.as_mut_ptr());
+        targets.push(StagingTarget::Owned(vec));
+    }
+
+    copy_stripes_parallel(pinned, &dst_ptrs);
+
+    pinned
+        .iter()
+        .zip(targets)
+        .map(|(p, target)| match target {
+            StagingTarget::Pooled(slot) => TensorBytes::from_shared(slot),
+            StagingTarget::Owned(mut vec) => {
+                let n = p.len();
+                if n > 0 {
+                    // SAFETY: Every byte in `0..n` was written by `copy_stripes_parallel`.
+                    unsafe {
+                        vec.set_len(n);
+                    }
+                }
+                TensorBytes::from_vec(vec)
+            }
+        })
+        .collect()
 }
 
 /// Extracts raw little-endian C-contiguous bytes from `bytes`, `bytearray`, `np.ndarray`, or PEP-3118 buffers under the GIL.
