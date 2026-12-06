@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -258,10 +259,10 @@ class TensorInput:
                     f"NumPy array for {name!r} must be C-contiguous (call np.ascontiguousarray first)"
                 )
             inferred_dt = _NUMPY_DTYPE_TO_CHRONOS.get(data.dtype.name)
-            if inferred_dt is None and dtype is None:
-                raise ValueError(f"unsupported NumPy dtype {data.dtype!r} for {name!r}")
             if dtype is None:
-                self.dtype = inferred_dt  # type: ignore[assignment]
+                if inferred_dt is None:
+                    raise ValueError(f"unsupported NumPy dtype {data.dtype!r} for {name!r}")
+                self.dtype: str = inferred_dt
             else:
                 dt_norm = dtype.strip().lower()
                 dt_alias = {

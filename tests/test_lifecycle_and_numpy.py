@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import shutil
 import struct
-
-import numpy as np
-import pytest
+from pathlib import Path
 
 import chronosdb
+import numpy as np
+import pytest
 from chronosdb import (
     SeriesStore,
     TensorInput,
@@ -79,7 +78,11 @@ def test_all_dtypes_empty_tensor_and_dynamic_schema_evolution(tmp_path: Path) ->
             got = step0.get(orig.name, orig.tensor_class)
             assert got.dtype == orig.dtype
             assert got.shape == orig.shape
-            expected_b = orig.data.tobytes(order="C") if hasattr(orig.data, "tobytes") else bytes(orig.data)
+            expected_b = (
+                bytes(orig.data)
+                if isinstance(orig.data, (bytes, bytearray))
+                else orig.data.tobytes(order="C")
+            )
             assert got.raw_bytes() == expected_b
         assert step0.get("w_scalar", "buffer").array.shape == ()
         assert step0.get("w_bf16", "buffer").array.dtype == np.uint16
@@ -493,7 +496,11 @@ def test_auto_cache_warnings_deduplication_and_diagnostics(tmp_path: Path) -> No
                     TensorInput("w", v_bf16, tensor_class="v", dtype="bf16", shape=(16,)),
                 ],
             )
-    codes = [w.message.args[0].split("]")[0].lstrip("[") for w in caught if issubclass(w.category, chronosdb.ChronosConfigWarning)]
+    codes = [
+        w.message.args[0].split("]")[0].lstrip("[")
+        for w in caught
+        if isinstance(w.message, chronosdb.ChronosConfigWarning)
+    ]
     assert codes.count("cache_undersized_for_model") == 1
     assert codes.count("view_enabled_for_low_precision") == 1
     assert codes.count("view_cache_undersized") == 1
@@ -514,7 +521,7 @@ def test_auto_cache_warnings_deduplication_and_diagnostics(tmp_path: Path) -> No
     epoch2_codes = [
         w.message.args[0].split("]")[0].lstrip("[")
         for w in caught_epoch2
-        if issubclass(w.category, chronosdb.ChronosConfigWarning)
+        if isinstance(w.message, chronosdb.ChronosConfigWarning)
     ]
     assert "cache_undersized_for_model" in epoch2_codes
     assert any(

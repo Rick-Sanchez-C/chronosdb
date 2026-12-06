@@ -6,10 +6,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from chronosdb import SeriesStore, ViewConfig, adapters, io_safetensors
 from safetensors import safe_open
 from safetensors.torch import save_file
-
-from chronosdb import SeriesStore, TensorInput, ViewConfig, adapters, io_safetensors
 
 
 def test_torch_bfloat16_nan_and_neg_zero_preserved_in_wal_and_segment(tmp_path: Path) -> None:
@@ -113,6 +112,7 @@ def test_torch_bfloat16_nan_and_neg_zero_preserved_in_wal_and_segment(tmp_path: 
 def test_safetensors_raw_rejects_malformed_and_overlapping_spans(tmp_path: Path) -> None:
     import json
     import struct
+
     import pytest
 
     def write_custom_st(name: str, header_obj: object, body: bytes) -> Path:

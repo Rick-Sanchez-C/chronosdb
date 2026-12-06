@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from os import PathLike
 from pathlib import Path
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Literal
 
 import numpy as np
 
@@ -24,10 +25,18 @@ from .types import (
     normalize_tensor_class,
 )
 
+type _TensorSequence = Sequence[
+    TensorInput | tuple[str, str, str, Sequence[int], Any]
+]
+type _TensorMapping = (
+    Mapping[str, TensorInput | np.ndarray[Any, Any] | Any]
+    | Mapping[tuple[str, str], TensorInput | np.ndarray[Any, Any] | Any]
+    | Mapping[str | tuple[str, str], TensorInput | np.ndarray[Any, Any] | Any]
+)
+
 
 def _coerce_tensors(
-    tensors: Sequence[TensorInput]
-    | Mapping[str | tuple[str, str], TensorInput | np.ndarray | Any],
+    tensors: _TensorSequence | _TensorMapping,
 ) -> list[tuple[str, str, str, list[int], Any]]:
     out: list[tuple[str, str, str, list[int], Any]] = []
     if isinstance(tensors, Mapping):
@@ -251,8 +260,7 @@ class SeriesStore:
     def ingest_step(
         self,
         step_id: int,
-        tensors: Sequence[TensorInput]
-        | Mapping[str | tuple[str, str], TensorInput | np.ndarray | Any],
+        tensors: _TensorSequence | _TensorMapping,
         small_records: Mapping[str, bytes | bytearray | memoryview]
         | Sequence[tuple[str, bytes | bytearray | memoryview]]
         | None = None,
@@ -268,8 +276,7 @@ class SeriesStore:
     def ingest_step_async(
         self,
         step_id: int,
-        tensors: Sequence[TensorInput]
-        | Mapping[str | tuple[str, str], TensorInput | np.ndarray | Any],
+        tensors: _TensorSequence | _TensorMapping,
         small_records: Mapping[str, bytes | bytearray | memoryview]
         | Sequence[tuple[str, bytes | bytearray | memoryview]]
         | None = None,

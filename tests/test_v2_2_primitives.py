@@ -8,9 +8,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from safetensors.torch import load_file
-
 from chronosdb import ChronosStateError, SeriesStore, TensorInput, ViewConfig, adapters
+from safetensors.torch import load_file
 
 
 def _mp_slice_worker(args: tuple[str, int, str, int, int, str]) -> bytes:
@@ -350,9 +349,9 @@ def test_average_steps_streaming_matches_fp64_reference(tmp_path: Path) -> None:
     assert loaded["a.weight"].dtype == torch.bfloat16
     assert loaded["b.bias"].dtype == torch.float32
 
-    ref_a_f64 = sum(t.to(torch.float64) for t in bf16_list) / 10.0
+    ref_a_f64 = sum((t.to(torch.float64) for t in bf16_list), torch.tensor(0.0, dtype=torch.float64)) / 10.0
     ref_a_u16 = _rne_f64_to_bf16_u16(ref_a_f64.numpy())
-    ref_b = (sum(t.to(torch.float64) for t in f32_list) / 10.0).to(torch.float32)
+    ref_b = (sum((t.to(torch.float64) for t in f32_list), torch.tensor(0.0, dtype=torch.float64)) / 10.0).to(torch.float32)
     assert np.array_equal(loaded["a.weight"].view(torch.uint16).numpy(), ref_a_u16)
     assert torch.equal(loaded["b.bias"].view(torch.uint32), ref_b.view(torch.uint32))
 
@@ -378,7 +377,7 @@ def test_average_steps_ten_step_zero_sum_bf16_bit_exact(tmp_path: Path) -> None:
     out_st = tmp_path / "avg10.safetensors"
     store.average_steps(list(range(10)), out_st, tensor_class="master")
     got = load_file(str(out_st))["w"]
-    ref_f64 = sum(x.to(torch.float64) for x in tensors) / 10.0
+    ref_f64 = sum((x.to(torch.float64) for x in tensors), torch.tensor(0.0, dtype=torch.float64)) / 10.0
     ref_u16 = _rne_f64_to_bf16_u16(ref_f64.numpy())
     assert np.array_equal(got.view(torch.uint16).numpy(), ref_u16)
 
@@ -431,12 +430,13 @@ def test_average_steps_weighted_multichunk_dtypes_and_errors(tmp_path: Path) -> 
 
     loaded = load_file(str(out_w))
     w_sum = sum(weights)
-    ref_bf16_f64 = sum(w * t.to(torch.float64) for w, t in zip(weights, bf16_steps)) / w_sum
+    zero_f64 = torch.tensor(0.0, dtype=torch.float64)
+    ref_bf16_f64 = sum((w * t.to(torch.float64) for w, t in zip(weights, bf16_steps, strict=True)), zero_f64) / w_sum
     ref_bf16_u16 = _rne_f64_to_bf16_u16(ref_bf16_f64.numpy())
-    ref_f32 = (sum(w * t.to(torch.float64) for w, t in zip(weights, f32_steps)) / w_sum).to(torch.float32)
-    ref_f16_f64 = sum(w * t.to(torch.float64) for w, t in zip(weights, f16_steps)) / w_sum
+    ref_f32 = (sum((w * t.to(torch.float64) for w, t in zip(weights, f32_steps, strict=True)), zero_f64) / w_sum).to(torch.float32)
+    ref_f16_f64 = sum((w * t.to(torch.float64) for w, t in zip(weights, f16_steps, strict=True)), zero_f64) / w_sum
     ref_f16_u16 = _rne_f64_to_fp16_u16(ref_f16_f64.numpy())
-    ref_f64 = sum(w * t for w, t in zip(weights, f64_steps)) / w_sum
+    ref_f64 = sum((w * t for w, t in zip(weights, f64_steps, strict=True)), zero_f64) / w_sum
     assert np.array_equal(loaded["w_bf16"].view(torch.uint16).numpy(), ref_bf16_u16)
     assert torch.allclose(loaded["w_f32"], ref_f32, atol=1e-6, rtol=0)
     assert np.array_equal(loaded["w_f16"].view(torch.uint16).numpy(), ref_f16_u16)

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping
+from typing import Any
 
 import numpy as np
 
@@ -69,7 +70,7 @@ def to_torch_tensor(out: TensorOutput):
 def ingest_torch_checkpoint(
     store,
     step_id: int,
-    tensors: Mapping[str | tuple[str, str], Any],
+    tensors: Mapping[str, Any] | Mapping[tuple[str, str], Any] | Mapping[str | tuple[str, str], Any],
     *,
     default_tensor_class: str = "master",
     small_records: Mapping[str, bytes] | None = None,
@@ -88,7 +89,7 @@ def ingest_torch_checkpoint(
 def ingest_torch_checkpoint_async(
     store,
     step_id: int,
-    tensors: Mapping[str | tuple[str, str], Any],
+    tensors: Mapping[str, Any] | Mapping[tuple[str, str], Any] | Mapping[str | tuple[str, str], Any],
     *,
     default_tensor_class: str = "master",
     small_records: Mapping[str, bytes] | None = None,

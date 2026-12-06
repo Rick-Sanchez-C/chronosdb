@@ -10,9 +10,9 @@ import json
 import os
 import re
 import struct
+from collections.abc import Callable, Mapping
 from os import PathLike
 from pathlib import Path
-from typing import Callable, Mapping
 
 from .types import StepData, TensorInput, TensorOutput, normalize_tensor_class
 
@@ -175,11 +175,10 @@ def write_safetensors_raw(
             if isinstance(val, TensorOutput):
                 items.append((str(key), val.dtype, val.shape, val.raw_bytes()))
             elif isinstance(val, TensorInput):
-                raw = (
-                    val.data.tobytes(order="C")
-                    if hasattr(val.data, "tobytes")
-                    else bytes(val.data)
-                )
+                if isinstance(val.data, (bytes, bytearray)):
+                    raw = bytes(val.data)
+                else:
+                    raw = val.data.tobytes(order="C")
                 items.append((str(key), val.dtype, tuple(val.shape), raw))
             else:
                 raise TypeError(f"unsupported tensor object {type(val)!r}")

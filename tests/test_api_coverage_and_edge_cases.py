@@ -7,14 +7,11 @@ import shutil
 import struct
 from pathlib import Path
 
+import chronosdb
 import numpy as np
 import pytest
 import torch
-from safetensors import safe_open
-
-import chronosdb
 from chronosdb import (
-    AverageReport,
     ChronosCorruptionError,
     ChronosFormatError,
     ChronosIoError,
@@ -24,7 +21,6 @@ from chronosdb import (
     StepData,
     TensorInput,
     TensorOutput,
-    TensorSpec,
     VerifyReport,
     ViewConfig,
     adapters,
@@ -36,6 +32,7 @@ from chronosdb import (
     zstd_decompress,
 )
 from chronosdb.types import normalize_tensor_class
+from safetensors import safe_open
 
 
 def _parse_seg_entries(seg_bytes: bytes) -> dict[str, list[tuple[int, int]]]:
@@ -444,7 +441,7 @@ def test_ingestion_coercion_pyseriesstore_validation_and_codecs(tmp_path: Path) 
     with pytest.raises(ValueError, match="expected 'auto'"):
         PySeriesStore.create(str(tmp_path / "bad_str"), max_exact_prev_cache_bytes="nope")
     with pytest.raises(TypeError, match="non-negative int"):
-        PySeriesStore.create(str(tmp_path / "bad_float"), max_exact_prev_cache_bytes=1.5)
+        PySeriesStore.create(str(tmp_path / "bad_float"), max_exact_prev_cache_bytes=1.5)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="overflows usize"):
         PySeriesStore.create(str(tmp_path / "bad_huge"), max_exact_prev_cache_bytes=1 << 100)
 
