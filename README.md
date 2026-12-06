@@ -42,6 +42,9 @@ chronosdb/
 ```bash
 cargo test --workspace
 cargo bench -p chronosdb-core
+
+# Optional local coverage (limited to chronosdb-core; requires llvm-tools-preview + cargo-llvm-cov)
+cargo llvm-cov -p chronosdb-core --summary-only
 ```
 
 ### Python extension & tests
