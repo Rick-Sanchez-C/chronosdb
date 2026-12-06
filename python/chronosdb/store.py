@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from os import PathLike
 from pathlib import Path
-from typing import Any, Literal
+from types import TracebackType
+from typing import Any, Literal, Self
 
 import numpy as np
 
@@ -96,7 +97,7 @@ def _tuple_to_output(raw: tuple[str, str, str, list[int], np.ndarray]) -> Tensor
         name=name,
         tensor_class=tc,
         dtype=dt,
-        shape=tuple(int(d) for d in shape),
+        shape=tuple(shape),
         array=arr,
     )
 
@@ -141,7 +142,7 @@ class SeriesStore:
                     )
         vcfg = view if view is not None else ViewConfig()
         core = PySeriesStore.create(
-            str(Path(path)),
+            path,
             schema=raw_schema,
             segment_steps=segment_steps,
             max_chain_depth=max_chain_depth,
@@ -181,7 +182,7 @@ class SeriesStore:
     ) -> SeriesStore:
         return cls(
             PySeriesStore.open(
-                str(Path(path)),
+                path,
                 fast_ingest=fast_ingest,
                 max_view_cache_bytes=max_view_cache_bytes,
                 max_exact_prev_cache_bytes=max_exact_prev_cache_bytes,
@@ -208,7 +209,7 @@ class SeriesStore:
         max_keyframe_span: int | None = None,
     ) -> tuple[SeriesStore, RecoveryReport]:
         core, rep = PySeriesStore.open_recover(
-            str(Path(path)),
+            path,
             fast_ingest=fast_ingest,
             max_view_cache_bytes=max_view_cache_bytes,
             max_exact_prev_cache_bytes=max_exact_prev_cache_bytes,
@@ -231,16 +232,34 @@ class SeriesStore:
         return Path(self._core.path)
 
     @property
+    def closed(self) -> bool:
+        return self._core.closed
+
+    def close(self) -> None:
+        self._core.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    @property
     def step_ids(self) -> list[int]:
-        return list(self._core.step_ids())
+        return self._core.step_ids()
 
     @property
     def segment_ids(self) -> list[int]:
-        return list(self._core.segment_ids())
+        return self._core.segment_ids()
 
     @property
     def wal_step_ids(self) -> list[int]:
-        return list(self._core.wal_step_ids())
+        return self._core.wal_step_ids()
 
     @property
     def schema(self) -> list[TensorSpec]:
@@ -249,14 +268,14 @@ class SeriesStore:
                 name=entry["name"],
                 tensor_class=entry["tensor_class"],
                 dtype=entry["dtype"],
-                shape=tuple(int(d) for d in entry["shape"]),
+                shape=tuple(entry["shape"]),
             )
             for entry in self._core.schema()
         ]
 
     @property
     def view_config(self) -> ViewConfig:
-        return ViewConfig.from_raw_dict(dict(self._core.view_config()))
+        return ViewConfig.from_raw_dict(self._core.view_config())
 
     def ingest_step(
         self,
@@ -266,12 +285,10 @@ class SeriesStore:
         | Sequence[tuple[str, bytes | bytearray | memoryview]]
         | None = None,
     ) -> int:
-        return int(
-            self._core.ingest_step(
-                step_id,
-                _coerce_tensors(tensors),
-                _coerce_small_records(small_records),
-            )
+        return self._core.ingest_step(
+            step_id,
+            _coerce_tensors(tensors),
+            _coerce_small_records(small_records),
         )
 
     def ingest_step_async(
@@ -292,13 +309,12 @@ class SeriesStore:
         self._core.wait_async()
 
     def flush(self) -> dict[str, Any] | None:
-        res = self._core.flush()
-        return None if res is None else dict(res)
+        return self._core.flush()
 
     def read_step(self, step_id: int) -> StepData:
         raw_tensors, raw_smalls = self._core.read_step(step_id)
         tensors = [_tuple_to_output(t) for t in raw_tensors]
-        smalls = {name: bytes(payload) for name, payload in raw_smalls}
+        smalls = dict(raw_smalls)
         return StepData(step_id=step_id, tensors=tensors, small_records=smalls)
 
     def read_weights_items(
@@ -310,7 +326,7 @@ class SeriesStore:
         tc = None if tensor_class is None else normalize_tensor_class(tensor_class)
         rows = self._core.read_weights([int(s) for s in step_ids], tensor_class=tc)
         return {
-            int(sid): [_tuple_to_output(t) for t in tensors]
+            sid: [_tuple_to_output(t) for t in tensors]
             for sid, tensors in rows
         }
 
@@ -339,7 +355,7 @@ class SeriesStore:
         tnames = None if tensors is None else [str(t) for t in tensors]
         rows = self._core.read_view(step_ids=sids, tensors=tnames)
         return {
-            int(sid): {name: arr for name, _tid, _shape, arr in items}
+            sid: {name: arr for name, _tid, _shape, arr in items}
             for sid, items in rows
         }
 
@@ -353,7 +369,7 @@ class SeriesStore:
         tnames = None if tensors is None else [str(t) for t in tensors]
         rows = self._core.read_summary(step_ids=sids, tensors=tnames)
         return {
-            int(sid): {
+            sid: {
                 name: TensorSummary.from_raw_dict(name, raw_dict)
                 for name, raw_dict in items
             }
@@ -375,11 +391,11 @@ class SeriesStore:
             step_ids=sids,
         )
         return {
-            int(sid): TensorOutput(
+            sid: TensorOutput(
                 name=tensor_name,
                 tensor_class=tc,
                 dtype=dt,
-                shape=tuple(int(d) for d in shape),
+                shape=tuple(shape),
                 array=arr,
             )
             for sid, dt, shape, arr in rows
@@ -406,7 +422,7 @@ class SeriesStore:
             name=tensor_name,
             tensor_class=tc,
             dtype=dt,
-            shape=tuple(int(d) for d in arr.shape),
+            shape=arr.shape,
             array=arr,
         )
 
@@ -435,7 +451,7 @@ class SeriesStore:
         w_arg = None if weights is None else [float(w) for w in weights]
         rep = self._core.average_steps(
             [int(s) for s in step_ids],
-            str(Path(out_path)),
+            out_path,
             weights=w_arg,
             tensor_class=tc,
         )
@@ -458,16 +474,16 @@ class SeriesStore:
         )
 
     def storage_breakdown(self) -> dict[str, Any]:
-        return dict(self._core.storage_breakdown())
+        return self._core.storage_breakdown()
 
     def inspect_blocks(self) -> list[dict[str, Any]]:
-        return list(self._core.inspect_blocks())
+        return self._core.inspect_blocks()
 
     def inspect_views(self) -> list[dict[str, Any]]:
-        return list(self._core.inspect_views())
+        return self._core.inspect_views()
 
     def diagnostics(self) -> list[dict[str, Any]]:
-        return [dict(item) for item in self._core.diagnostics()]
+        return self._core.diagnostics()
 
     def metrics(self) -> StoreMetrics:
         return StoreMetrics.from_raw_dict(self._core.metrics())

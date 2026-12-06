@@ -1,14 +1,18 @@
 use std::ffi::CStr;
 use std::os::raw::c_char;
+use std::ptr::NonNull;
 
-use numpy::{PyArray1, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{
+    IxDyn, PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray,
+    PyUntypedArrayMethods,
+};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyByteArray, PyBytes};
 use rayon::prelude::*;
 
-use chronosdb_core::manifest::TensorSchema;
 use chronosdb_core::types::{DType, PredMode, TensorClass};
 
 const PARALLEL_COPY_THRESHOLD_BYTES: usize = 512 * 1024;
@@ -17,15 +21,21 @@ const COPY_STRIPE_BYTES: usize = 2 * 1024 * 1024;
 const HUGEPAGE_ADVISORY_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
 
 pub fn parse_tensor_class(value: &str) -> PyResult<TensorClass> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "master" => Ok(TensorClass::Master),
-        "derived" => Ok(TensorClass::Derived),
-        "m" => Ok(TensorClass::M),
-        "v" => Ok(TensorClass::V),
-        "buffer" => Ok(TensorClass::Buffer),
-        other => Err(PyValueError::new_err(format!(
-            "unknown tensor_class '{other}'; expected one of master, derived, m, v, buffer"
-        ))),
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("master") {
+        Ok(TensorClass::Master)
+    } else if trimmed.eq_ignore_ascii_case("derived") {
+        Ok(TensorClass::Derived)
+    } else if trimmed.eq_ignore_ascii_case("m") {
+        Ok(TensorClass::M)
+    } else if trimmed.eq_ignore_ascii_case("v") {
+        Ok(TensorClass::V)
+    } else if trimmed.eq_ignore_ascii_case("buffer") {
+        Ok(TensorClass::Buffer)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "unknown tensor_class '{value}'; expected one of master, derived, m, v, buffer"
+        )))
     }
 }
 
@@ -41,23 +51,35 @@ pub const fn tensor_class_str(class: TensorClass) -> &'static str {
 }
 
 pub fn parse_dtype(value: &str) -> PyResult<DType> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "f32" | "float32" => Ok(DType::F32),
-        "bf16" | "bfloat16" => Ok(DType::BF16),
-        "f16" | "float16" => Ok(DType::F16),
-        "f64" | "float64" => Ok(DType::F64),
-        "i8" | "int8" => Ok(DType::I8),
-        "u8" | "uint8" => Ok(DType::U8),
-        "i16" | "int16" => Ok(DType::I16),
-        "u16" | "uint16" => Ok(DType::U16),
-        "i32" | "int32" => Ok(DType::I32),
-        "u32" | "uint32" => Ok(DType::U32),
-        "i64" | "int64" => Ok(DType::I64),
-        "u64" | "uint64" => Ok(DType::U64),
-        "bool" | "bool_" => Ok(DType::Bool),
-        other => Err(PyValueError::new_err(format!(
-            "unsupported dtype '{other}'"
-        ))),
+    let s = value.trim();
+    if s.eq_ignore_ascii_case("f32") || s.eq_ignore_ascii_case("float32") {
+        Ok(DType::F32)
+    } else if s.eq_ignore_ascii_case("bf16") || s.eq_ignore_ascii_case("bfloat16") {
+        Ok(DType::BF16)
+    } else if s.eq_ignore_ascii_case("f16") || s.eq_ignore_ascii_case("float16") {
+        Ok(DType::F16)
+    } else if s.eq_ignore_ascii_case("f64") || s.eq_ignore_ascii_case("float64") {
+        Ok(DType::F64)
+    } else if s.eq_ignore_ascii_case("i8") || s.eq_ignore_ascii_case("int8") {
+        Ok(DType::I8)
+    } else if s.eq_ignore_ascii_case("u8") || s.eq_ignore_ascii_case("uint8") {
+        Ok(DType::U8)
+    } else if s.eq_ignore_ascii_case("i16") || s.eq_ignore_ascii_case("int16") {
+        Ok(DType::I16)
+    } else if s.eq_ignore_ascii_case("u16") || s.eq_ignore_ascii_case("uint16") {
+        Ok(DType::U16)
+    } else if s.eq_ignore_ascii_case("i32") || s.eq_ignore_ascii_case("int32") {
+        Ok(DType::I32)
+    } else if s.eq_ignore_ascii_case("u32") || s.eq_ignore_ascii_case("uint32") {
+        Ok(DType::U32)
+    } else if s.eq_ignore_ascii_case("i64") || s.eq_ignore_ascii_case("int64") {
+        Ok(DType::I64)
+    } else if s.eq_ignore_ascii_case("u64") || s.eq_ignore_ascii_case("uint64") {
+        Ok(DType::U64)
+    } else if s.eq_ignore_ascii_case("bool") || s.eq_ignore_ascii_case("bool_") {
+        Ok(DType::Bool)
+    } else {
+        Err(PyValueError::new_err(format!("unsupported dtype '{value}'")))
     }
 }
 
@@ -110,16 +132,18 @@ pub const fn pred_mode_str(mode: PredMode) -> &'static str {
 }
 
 pub fn checked_expected_bytes(name: &str, dtype: DType, shape: &[u64]) -> PyResult<usize> {
-    let schema = TensorSchema {
-        tensor_id: 0,
-        tensor_class: TensorClass::Master,
-        dtype,
-        shape: shape.to_vec(),
-        name: name.to_string(),
-    };
-    schema
-        .byte_len()
-        .map_err(|e| PyValueError::new_err(e.to_string()))
+    let mut elems: u64 = 1;
+    for &dim in shape {
+        elems = elems.checked_mul(dim).ok_or_else(|| {
+            PyValueError::new_err(format!("tensor '{name}' shape product overflow"))
+        })?;
+    }
+    let elems_usize = usize::try_from(elems).map_err(|_| {
+        PyValueError::new_err(format!("tensor '{name}' element count overflows usize"))
+    })?;
+    elems_usize.checked_mul(dtype.byte_size()).ok_or_else(|| {
+        PyValueError::new_err(format!("tensor '{name}' byte length overflow"))
+    })
 }
 
 struct PyBufGuard(ffi::Py_buffer);
@@ -294,7 +318,7 @@ fn acquire_pep3118_buffer<'py>(obj: &Bound<'py, PyAny>) -> PyResult<PinnedReadBu
     if byte_len == 0 {
         return Ok(PinnedReadBuffer {
             _source: PinnedSource::Pep3118(guard),
-            ptr: std::ptr::null(),
+            ptr: NonNull::<u8>::dangling().as_ptr(),
             len: 0,
         });
     }
@@ -317,7 +341,7 @@ pub fn acquire_pinned_read_buffer<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Pinn
         let slice = b.as_bytes();
         let len = slice.len();
         let ptr = if len == 0 {
-            std::ptr::null()
+            NonNull::<u8>::dangling().as_ptr()
         } else {
             slice.as_ptr()
         };
@@ -336,14 +360,53 @@ pub fn acquire_pinned_read_buffer<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Pinn
                 "NumPy array must be C-contiguous (call np.ascontiguousarray(arr) first)",
             ));
         }
-        let byteorder: String = arr
-            .getattr("dtype")?
-            .getattr("byteorder")?
-            .extract()?;
-        if byteorder == ">" || (cfg!(target_endian = "big") && byteorder == "=") {
+        let dt = arr.dtype();
+        if dt.has_object() {
+            return Err(PyValueError::new_err(
+                "object-dtype PEP-3118 buffers ('O') containing Python pointers are unsupported",
+            ));
+        }
+        let bo = dt.byteorder();
+        if bo == b'>' || (cfg!(target_endian = "big") && bo == b'=') {
             return Err(PyValueError::new_err(
                 "big-endian NumPy arrays ('>') are unsupported; convert to little-endian/native order first",
             ));
+        }
+        if !dt.has_fields() && !dt.has_subarray() {
+            let mut view = std::mem::MaybeUninit::<ffi::Py_buffer>::zeroed();
+            // SAFETY: `obj.as_ptr()` is a valid C-contiguous non-object `ndarray` under the GIL.
+            let rc = unsafe {
+                ffi::PyObject_GetBuffer(obj.as_ptr(), view.as_mut_ptr(), ffi::PyBUF_SIMPLE)
+            };
+            if rc != 0 {
+                return Err(PyErr::fetch(obj.py()));
+            }
+            // SAFETY: `PyObject_GetBuffer` returned 0, so `view` is initialized until `guard` drops.
+            let guard = PyBufGuard(unsafe { view.assume_init() });
+            let buf_view = &guard.0;
+            if buf_view.len < 0 {
+                return Err(PyValueError::new_err("negative PEP-3118 buffer length"));
+            }
+            let byte_len = usize::try_from(buf_view.len)
+                .map_err(|_| PyValueError::new_err("buffer length overflows usize"))?;
+            if byte_len == 0 {
+                return Ok(PinnedReadBuffer {
+                    _source: PinnedSource::Pep3118(guard),
+                    ptr: NonNull::<u8>::dangling().as_ptr(),
+                    len: 0,
+                });
+            }
+            if buf_view.buf.is_null() {
+                return Err(PyValueError::new_err(
+                    "non-empty PEP-3118 buffer has null data pointer",
+                ));
+            }
+            let ptr = buf_view.buf.cast::<u8>().cast_const();
+            return Ok(PinnedReadBuffer {
+                _source: PinnedSource::Pep3118(guard),
+                ptr,
+                len: byte_len,
+            });
         }
         return acquire_pep3118_buffer(obj);
     }
@@ -357,9 +420,22 @@ pub fn acquire_pinned_read_buffer<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Pinn
 }
 
 #[derive(Clone, Copy)]
+struct SendConstPtr(*const u8);
+
+// SAFETY: Only constructed from pinned Python buffers held immutable under the GIL for the
+// duration of `copy_pinned_buffers_parallel`.
+unsafe impl Send for SendConstPtr {}
+
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut u8);
+
+// SAFETY: Each `CopyStripe` targets a disjoint byte range of uniquely owned destination `Vec<u8>`s.
+unsafe impl Send for SendMutPtr {}
+
+#[derive(Clone, Copy)]
 struct CopyStripe {
-    src: usize,
-    dst: usize,
+    src: SendConstPtr,
+    dst: SendMutPtr,
     len: usize,
 }
 
@@ -389,14 +465,16 @@ pub fn copy_pinned_buffers_parallel(pinned: &[PinnedReadBuffer<'_>]) -> Vec<Vec<
         if n == 0 {
             continue;
         }
-        let src_base = p.as_ptr() as usize;
-        let dst_base = dst_vec.as_mut_ptr() as usize;
+        let src_base = p.as_ptr();
+        let dst_base = dst_vec.as_mut_ptr();
         let mut off = 0usize;
         while off < n {
             let chunk = (n - off).min(COPY_STRIPE_BYTES);
+            // SAFETY: `off < n` keeps both pointers within the allocated bounds of `p` and `dst_vec`.
+            let (src, dst) = unsafe { (src_base.add(off), dst_base.add(off)) };
             stripes.push(CopyStripe {
-                src: src_base + off,
-                dst: dst_base + off,
+                src: SendConstPtr(src),
+                dst: SendMutPtr(dst),
                 len: chunk,
             });
             off += chunk;
@@ -408,7 +486,7 @@ pub fn copy_pinned_buffers_parallel(pinned: &[PinnedReadBuffer<'_>]) -> Vec<Vec<
             // SAFETY: `s.src` points to `s.len` readable pinned bytes while the GIL is held;
             // `s.dst` points into a disjoint writable region of `outputs` with capacity >= `n`.
             unsafe {
-                std::ptr::copy_nonoverlapping(s.src as *const u8, s.dst as *mut u8, s.len);
+                std::ptr::copy_nonoverlapping(s.src.0, s.dst.0, s.len);
             }
         }
     } else {
@@ -416,7 +494,7 @@ pub fn copy_pinned_buffers_parallel(pinned: &[PinnedReadBuffer<'_>]) -> Vec<Vec<
             // SAFETY: Each stripe targets a mutually disjoint range within uniquely owned
             // `outputs` allocations, and `pinned` keeps source Python memory alive under the GIL.
             unsafe {
-                std::ptr::copy_nonoverlapping(s.src as *const u8, s.dst as *mut u8, s.len);
+                std::ptr::copy_nonoverlapping(s.src.0, s.dst.0, s.len);
             }
         });
     }
@@ -454,6 +532,191 @@ pub fn extract_raw_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     Ok(out)
 }
 
+/// Shrinks `data` only when spare capacity exceeds 12.5% (intended to run inside `py.detach`).
+pub fn shrink_if_excess_capacity(data: &mut Vec<u8>) {
+    if data.capacity() > data.len().saturating_add(data.len() / 8) {
+        data.shrink_to_fit();
+    }
+}
+
+fn cached_le_dtype<'py>(py: Python<'py>, dtype: DType) -> PyResult<Bound<'py, PyArrayDescr>> {
+    static LE_DTYPES: PyOnceLock<[Py<PyArrayDescr>; 13]> = PyOnceLock::new();
+    let arr = LE_DTYPES.get_or_try_init(py, || -> PyResult<[Py<PyArrayDescr>; 13]> {
+        Ok([
+            PyArrayDescr::new(py, numpy_le_dtype_str(DType::F32))?.unbind(),
+            PyArrayDescr::new(py, numpy_le_dtype_str(DType::BF16))?.unbind(),
+            PyArrayDescr::new(py, numpy_le_dtype_str(DType::F16))?.unbind(),
+            PyArrayDescr::new(py, numpy_le_dtype_str(DType::F64))?.unbind(),
+            PyArrayDescr::new(py, numpy_le_dtype_str(DType::I8))?.unbind(),
+            PyArrayDescr::new(py, numpy_le_dtype_str(DType::U8))?.unbind(),
+            PyArrayDescr::new(py, numpy_le_dtype_str(DType::I16))?.unbind(),
+            PyArrayDescr::new(py, numpy_le_dtype_str(DType::U16))?.unbind(),
+            PyArrayDescr::new(py, numpy_le_dtype_str(DType::I32))?.unbind(),
+            PyArrayDescr::new(py, numpy_le_dtype_str(DType::U32))?.unbind(),
+            PyArrayDescr::new(py, numpy_le_dtype_str(DType::I64))?.unbind(),
+            PyArrayDescr::new(py, numpy_le_dtype_str(DType::U64))?.unbind(),
+            PyArrayDescr::new(py, numpy_le_dtype_str(DType::Bool))?.unbind(),
+        ])
+    })?;
+    let idx = match dtype {
+        DType::F32 => 0,
+        DType::BF16 => 1,
+        DType::F16 => 2,
+        DType::F64 => 3,
+        DType::I8 => 4,
+        DType::U8 => 5,
+        DType::I16 => 6,
+        DType::U16 => 7,
+        DType::I32 => 8,
+        DType::U32 => 9,
+        DType::I64 => 10,
+        DType::U64 => 11,
+        DType::Bool => 12,
+    };
+    Ok(arr[idx].bind(py).clone())
+}
+
+fn reshape_typed_array<'py, T: numpy::Element>(
+    arr: Bound<'py, PyArray1<T>>,
+    shape_usize: &[usize],
+) -> PyResult<Py<PyAny>> {
+    if shape_usize.len() == 1 {
+        return Ok(arr.into_any().unbind());
+    }
+    Ok(arr.reshape(IxDyn(shape_usize))?.into_any().unbind())
+}
+
+fn bytes_to_aligned_numpy(
+    py: Python<'_>,
+    data: &[u8],
+    dtype: DType,
+    shape_usize: &[usize],
+) -> PyResult<Py<PyAny>> {
+    #[cfg(target_endian = "little")]
+    {
+        match dtype {
+            DType::U16 | DType::BF16 => {
+                let typed: Vec<u16> = data
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
+            }
+            DType::I16 => {
+                let typed: Vec<i16> = data
+                    .chunks_exact(2)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
+            }
+            DType::F16 => {
+                let typed: Vec<u16> = data
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let arr = PyArray1::from_vec(py, typed);
+                let viewed = arr.call_method1(
+                    pyo3::intern!(py, "view"),
+                    (cached_le_dtype(py, DType::F16)?,),
+                )?;
+                if shape_usize.len() == 1 {
+                    Ok(viewed.unbind())
+                } else {
+                    Ok(viewed
+                        .call_method1(pyo3::intern!(py, "reshape"), (shape_usize.to_vec(),))?
+                        .unbind())
+                }
+            }
+            DType::F32 => {
+                let typed: Vec<f32> = data
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
+            }
+            DType::I32 => {
+                let typed: Vec<i32> = data
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
+            }
+            DType::U32 => {
+                let typed: Vec<u32> = data
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
+            }
+            DType::F64 => {
+                let typed: Vec<f64> = data
+                    .chunks_exact(8)
+                    .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .collect();
+                reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
+            }
+            DType::I64 => {
+                let typed: Vec<i64> = data
+                    .chunks_exact(8)
+                    .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .collect();
+                reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
+            }
+            DType::U64 => {
+                let typed: Vec<u64> = data
+                    .chunks_exact(8)
+                    .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .collect();
+                reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
+            }
+            DType::U8 | DType::I8 | DType::Bool => unreachable!("1-byte dtypes are always aligned"),
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let viewed = match dtype.byte_size() {
+            2 => {
+                let typed: Vec<u16> = data
+                    .chunks_exact(2)
+                    .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                    .collect();
+                PyArray1::from_vec(py, typed).call_method1(
+                    pyo3::intern!(py, "view"),
+                    (cached_le_dtype(py, dtype)?,),
+                )?
+            }
+            4 => {
+                let typed: Vec<u32> = data
+                    .chunks_exact(4)
+                    .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                PyArray1::from_vec(py, typed).call_method1(
+                    pyo3::intern!(py, "view"),
+                    (cached_le_dtype(py, dtype)?,),
+                )?
+            }
+            8 => {
+                let typed: Vec<u64> = data
+                    .chunks_exact(8)
+                    .map(|c| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .collect();
+                PyArray1::from_vec(py, typed).call_method1(
+                    pyo3::intern!(py, "view"),
+                    (cached_le_dtype(py, dtype)?,),
+                )?
+            }
+            _ => unreachable!("1-byte dtypes are always aligned"),
+        };
+        if shape_usize.len() == 1 {
+            Ok(viewed.unbind())
+        } else {
+            Ok(viewed
+                .call_method1(pyo3::intern!(py, "reshape"), (shape_usize.to_vec(),))?
+                .unbind())
+        }
+    }
+}
+
 /// Transfers ownership of decoded `Vec<u8>` into a typed little-endian NumPy `ndarray` without float reinterpretation (`PB-03`).
 pub fn bytes_to_numpy(
     py: Python<'_>,
@@ -476,11 +739,21 @@ pub fn bytes_to_numpy(
         );
     }
 
+    if dtype == DType::U8 {
+        return reshape_typed_array(PyArray1::from_vec(py, data), &shape_usize);
+    }
+
+    let req_align = dtype.byte_size();
+    if !data.is_empty() && !(data.as_ptr() as usize).is_multiple_of(req_align) {
+        return bytes_to_aligned_numpy(py, &data, dtype, &shape_usize);
+    }
+
     let u8_arr = PyArray1::from_vec(py, data);
-    let np = py.import("numpy")?;
-    let dtype_arg = np.call_method1("dtype", (numpy_le_dtype_str(dtype),))?;
-    let viewed = u8_arr.call_method1("view", (dtype_arg,))?;
-    let shaped = viewed.call_method1("reshape", (shape_usize,))?;
+    let viewed = u8_arr.call_method1(pyo3::intern!(py, "view"), (cached_le_dtype(py, dtype)?,))?;
+    if shape_usize.len() == 1 {
+        return Ok(viewed.unbind());
+    }
+    let shaped = viewed.call_method1(pyo3::intern!(py, "reshape"), (shape_usize,))?;
     Ok(shaped.unbind())
 }
 
@@ -503,12 +776,7 @@ pub fn f32_vec_to_numpy(py: Python<'_>, data: Vec<f32>, shape: &[u64]) -> PyResu
                     .map_err(|_| PyValueError::new_err("tensor dimension overflows usize"))?,
             );
         }
-        let arr = PyArray1::from_vec(py, data);
-        if shape_usize.len() == 1 {
-            return Ok(arr.into_any().unbind());
-        }
-        let shaped = arr.call_method1("reshape", (shape_usize,))?;
-        Ok(shaped.unbind())
+        reshape_typed_array(PyArray1::from_vec(py, data), &shape_usize)
     }
     #[cfg(not(target_endian = "little"))]
     {
