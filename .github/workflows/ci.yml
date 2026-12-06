@@ -33,7 +33,7 @@ jobs:
 
       - name: Create Python 3.12 venv and install dependencies
         run: |
-          uv venv --python 3.12
+          uv venv --clear --python 3.12
           uv pip install numpy pytest pytest-benchmark maturin safetensors
           uv pip install torch --index-url https://download.pytorch.org/whl/cpu
 
