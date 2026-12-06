@@ -1,6 +1,7 @@
 """Type stubs for the compiled `chronosdb._core` PyO3 extension module."""
 
-from typing import Any, final
+from os import PathLike
+from typing import Any, Self, final
 
 import numpy as np
 
@@ -37,7 +38,7 @@ type _RawTensorArg = tuple[str, str, str, list[int], Any]
 class PySeriesStore:
     @staticmethod
     def create(
-        path: str,
+        path: str | PathLike[str],
         schema: list[tuple[str, str, str, list[int]]] | None = None,
         segment_steps: int = 16,
         max_chain_depth: int = ...,
@@ -61,7 +62,7 @@ class PySeriesStore:
     ) -> PySeriesStore: ...
     @staticmethod
     def open(
-        path: str,
+        path: str | PathLike[str],
         fast_ingest: bool | None = None,
         max_view_cache_bytes: int | None = None,
         max_exact_prev_cache_bytes: int | str | None = None,
@@ -73,7 +74,7 @@ class PySeriesStore:
     ) -> PySeriesStore: ...
     @staticmethod
     def open_recover(
-        path: str,
+        path: str | PathLike[str],
         fast_ingest: bool | None = None,
         max_view_cache_bytes: int | None = None,
         max_exact_prev_cache_bytes: int | str | None = None,
@@ -85,6 +86,16 @@ class PySeriesStore:
     ) -> tuple[PySeriesStore, dict[str, Any]]: ...
     @property
     def path(self) -> str: ...
+    @property
+    def closed(self) -> bool: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self,
+        exc_type: Any = None,
+        exc_value: Any = None,
+        traceback: Any = None,
+    ) -> bool: ...
     def step_ids(self) -> list[int]: ...
     def segment_ids(self) -> list[int]: ...
     def wal_step_ids(self) -> list[int]: ...
@@ -142,7 +153,7 @@ class PySeriesStore:
     def average_steps(
         self,
         step_ids: list[int],
-        out_path: str,
+        out_path: str | PathLike[str],
         weights: list[float] | None = None,
         tensor_class: str = "derived",
     ) -> dict[str, Any]: ...

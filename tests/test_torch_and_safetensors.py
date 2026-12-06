@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -9,7 +10,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from chronosdb import SeriesStore, ViewConfig, adapters, io_safetensors
+from chronosdb import SeriesStore, TensorInput, ViewConfig, adapters, io_safetensors
 
 
 def test_torch_bfloat16_nan_and_neg_zero_preserved_in_wal_and_segment(tmp_path: Path) -> None:
@@ -375,3 +376,57 @@ def test_p6_safetensors_zero_copy_export_fast_path_and_adapters_endianness(tmp_p
     for _ in range(3):
         ti = adapters.from_torch_tensor("rep", torch.arange(4, dtype=torch.float32))
         assert ti.dtype == "f32"
+
+
+def test_p2_bytes_to_numpy_alignment_edge_shapes_and_torch_conversion(tmp_path: Path) -> None:
+    store = SeriesStore.create(tmp_path / "p2_align", segment_steps=4)
+    cases: list[tuple[str, np.ndarray, str, tuple[int, ...]]] = [
+        ("s_f64", np.array(3.141592653589793, dtype="<f8"), "f64", ()),
+        ("s_i64", np.array(-42, dtype="<i8"), "i64", ()),
+        ("s_f32", np.array(1.25, dtype="<f4"), "f32", ()),
+        ("s_bf16", np.array(0x3F80, dtype="<u2"), "bf16", ()),
+        ("s_f16", np.array(1.5, dtype="<f2"), "f16", ()),
+        ("s_u8", np.array(250, dtype=np.uint8), "u8", ()),
+        ("s_bool", np.array(True, dtype=np.bool_), "bool", ()),
+        ("o_f64", np.array([2.718281828459045], dtype="<f8"), "f64", (1,)),
+        ("o_i64", np.array([99], dtype="<i8"), "i64", (1,)),
+        ("o_f32", np.array([-0.5], dtype="<f4"), "f32", (1,)),
+        ("o_bf16", np.array([0x7FC1], dtype="<u2"), "bf16", (1,)),
+        ("o_f16", np.array([-2.25], dtype="<f2"), "f16", (1,)),
+        ("o_u8", np.array([7], dtype=np.uint8), "u8", (1,)),
+        ("o_bool", np.array([False], dtype=np.bool_), "bool", (1,)),
+        ("e_f64", np.zeros((0, 4), dtype="<f8"), "f64", (0, 4)),
+        ("e_i64", np.zeros((0, 4), dtype="<i8"), "i64", (0, 4)),
+        ("e_f32", np.zeros((0, 4), dtype="<f4"), "f32", (0, 4)),
+        ("e_bf16", np.zeros((0, 4), dtype="<u2"), "bf16", (0, 4)),
+        ("e_f16", np.zeros((0, 4), dtype="<f2"), "f16", (0, 4)),
+        ("e_u8", np.zeros((0, 4), dtype=np.uint8), "u8", (0, 4)),
+        ("e_bool", np.zeros((0, 4), dtype=np.bool_), "bool", (0, 4)),
+    ]
+
+    inputs = [
+        TensorInput(name, arr, tensor_class="buffer", dtype=dt, shape=shape)
+        for name, arr, dt, shape in cases
+    ]
+    store.ingest_step(0, inputs)
+    step0 = store.read_step(0)
+
+    for name, expected_arr, dt, shape in cases:
+        out = step0.get(name, tensor_class="buffer")
+        assert out.shape == shape
+        assert out.array.shape == shape
+        assert out.array.flags.aligned is True
+        assert out.array.flags.c_contiguous is True
+        assert out.array.flags.writeable is True
+        assert out.raw_bytes() == expected_arr.tobytes(order="C")
+
+        if expected_arr.size > 0:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                t = out.to_torch()
+            assert caught == [], f"unexpected warnings on to_torch() for {name}: {caught}"
+            if dt == "bf16":
+                assert t.dtype == torch.bfloat16
+                assert torch.equal(t.view(torch.uint16), torch.from_numpy(expected_arr.copy()))
+            else:
+                assert torch.equal(t, torch.from_numpy(expected_arr.copy()))

@@ -716,3 +716,142 @@ def test_p3_read_weights_tensor_class_pushdown_and_no_double_master_decode(tmp_p
     assert set(multi[0].keys()) == {"w"} and set(multi[1].keys()) == {"w"}
     expected_d1 = (torch.linspace(-2.0, 2.0, 64, dtype=torch.float32) + 0.25).to(torch.bfloat16).view(torch.uint16).numpy()
     assert multi[1]["w"].raw_bytes() == expected_d1.tobytes()
+
+
+def test_p4_dataclass_compatibility_and_interned_dicts(tmp_path: Path) -> None:
+    from chronosdb import AverageReport, PruneReport, RecoveryReport, TensorSpec, TensorSummary
+
+    store_dir = tmp_path / "p4_compat"
+    with SeriesStore.create(store_dir, segment_steps=4) as store:
+        for step in (0, 1):
+            w_t = torch.linspace(-1.0, 1.0, 32, dtype=torch.float32) + step * 0.5
+            d_t = w_t.to(torch.bfloat16)
+            store.ingest_step(
+                step,
+                [
+                    TensorInput("w", w_t.numpy(), tensor_class="master"),
+                    TensorInput("w", d_t.view(torch.uint16).numpy(), tensor_class="derived", dtype="bf16", shape=(32,)),
+                    TensorInput("w", w_t.numpy() * 0.1, tensor_class="m"),
+                    TensorInput("w", np.abs(w_t.numpy()) + 1e-3, tensor_class="v"),
+                ],
+                small_records={"meta": b"ok"},
+            )
+        store.flush()
+        step0 = store.read_step(0)
+        summary0 = store.read_summary([0])[0]["w"]
+        verify_rep = store.verify()
+        metrics = store.metrics()
+        blocks = store.inspect_blocks()
+        views = store.inspect_views()
+        breakdown = store.storage_breakdown()
+        prune_rep = store.prune_steps([1])
+        avg_rep = store.average_steps([1], tmp_path / "p4_avg.safetensors")
+
+    reopened, rec_rep = SeriesStore.open_recover(store_dir)
+    try:
+        spec = reopened.schema[0]
+        vcfg = reopened.view_config
+    finally:
+        reopened.close()
+
+    for dc_obj in (
+        vcfg,
+        summary0,
+        spec,
+        step0.tensors[0],
+        step0,
+        verify_rep,
+        rec_rep,
+        prune_rep,
+        avg_rep,
+        metrics,
+    ):
+        assert dataclasses.is_dataclass(dc_obj)
+        assert isinstance(dataclasses.asdict(dc_obj), dict)
+
+    assert isinstance(summary0, TensorSummary)
+    assert isinstance(spec, TensorSpec)
+    assert isinstance(step0, StepData)
+    assert isinstance(verify_rep, VerifyReport)
+    assert isinstance(rec_rep, RecoveryReport)
+    assert isinstance(prune_rep, PruneReport)
+    assert isinstance(avg_rep, AverageReport)
+    assert isinstance(metrics, StoreMetrics)
+
+    assert summary0.p1 <= summary0.p50 <= summary0.p99
+    assert summary0.quantile(0.5) == summary0.p50
+    nan_sum = TensorSummary(
+        step_id=summary0.step_id,
+        tensor_name=summary0.tensor_name,
+        tensor_id=summary0.tensor_id,
+        w_norm=float("nan"),
+        m_norm=summary0.m_norm,
+        m_absmax=summary0.m_absmax,
+        v_min=summary0.v_min,
+        v_max=summary0.v_max,
+        v_hist=summary0.v_hist.copy(),
+        v_zeros=summary0.v_zeros,
+        upd_norm=summary0.upd_norm,
+        upd_ref_step=summary0.upd_ref_step,
+        upd_ratio=summary0.upd_ratio,
+        nonfinite=summary0.nonfinite,
+        has_neg_v=summary0.has_neg_v,
+    )
+    assert nan_sum == nan_sum
+    assert len(blocks) > 0 and all("tensor_class" in b and "pred_mode" in b for b in blocks)
+    assert len(views) > 0 and all("is_keyframe" in v for v in views)
+    assert breakdown["total_bytes"] > 0
+
+
+def test_u3_pathlike_core_and_warning_propagation_on_reads(tmp_path: Path) -> None:
+    core_dir = tmp_path / "u3_pathlike"
+    raw = PySeriesStore.create(core_dir)
+    arr = np.arange(8, dtype="<f4")
+    raw.ingest_step(0, [("w", "master", "f32", [8], arr)], None)
+    raw.close()
+
+    reopened_raw = PySeriesStore.open(core_dir)
+    assert reopened_raw.step_ids() == [0]
+    reopened_raw.close()
+
+    recovered_raw, rep = PySeriesStore.open_recover(core_dir)
+    assert rep["used_prev_manifest"] is False
+    avg_path = tmp_path / "u3_avg.safetensors"
+    avg_rep = recovered_raw.average_steps([0], avg_path, tensor_class="master")
+    assert avg_rep["n_steps"] == 1 and avg_path.exists()
+    recovered_raw.close()
+
+    # Async warning (ChronosConfigWarning) is emitted on read_step() without prior wait_async(),
+    # with filename pointing to this test file (skip_file_prefixes skips chronosdb package).
+    bf16_arr = np.array([0x3F80, 0x4000, 0x4040, 0x4080], dtype="<u2")
+    s_read = SeriesStore.create(
+        tmp_path / "u3_warn_read",
+        view=ViewConfig(block_elems=4, dtypes=("f32", "bf16")),
+    )
+    try:
+        s_read.ingest_step_async(
+            0,
+            [TensorInput("w", bf16_arr, tensor_class="master", dtype="bf16", shape=(4,))],
+        )
+        with pytest.warns(chronosdb.ChronosConfigWarning, match="view_enabled_for_low_precision") as rec:
+            step_data = s_read.read_step(0)
+        assert step_data.get("w").raw_bytes() == bf16_arr.tobytes()
+        assert Path(rec[0].filename).resolve() == Path(__file__).resolve()
+    finally:
+        s_read.close()
+
+    s_verify = SeriesStore.create(
+        tmp_path / "u3_warn_verify",
+        view=ViewConfig(block_elems=4, dtypes=("f32", "bf16")),
+    )
+    try:
+        s_verify.ingest_step_async(
+            0,
+            [TensorInput("w", bf16_arr, tensor_class="master", dtype="bf16", shape=(4,))],
+        )
+        with pytest.warns(chronosdb.ChronosConfigWarning, match="view_enabled_for_low_precision") as rec2:
+            vrep = s_verify.verify()
+        assert vrep.n_steps == 1
+        assert Path(rec2[0].filename).resolve() == Path(__file__).resolve()
+    finally:
+        s_verify.close()

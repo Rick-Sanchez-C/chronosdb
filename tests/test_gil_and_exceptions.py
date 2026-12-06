@@ -424,3 +424,77 @@ def test_c5_pep3118_rejects_object_dtype_and_accepts_primitive_formats(tmp_path:
     for dt in (np.uint8, np.int8, np.bool_, np.float16, np.float32, np.float64, np.uint16, np.int32, np.int64):
         arr = np.array([1, 0, 1, 0], dtype=dt)
         assert zstd_decompress(zstd_compress(arr)) == arr.tobytes()
+
+
+def test_c2_close_context_manager_async_errors_and_gil_release(tmp_path: Path) -> None:
+    cm_dir = tmp_path / "c2_cm"
+    w = np.arange(16, dtype="<f4")
+    with SeriesStore.create(cm_dir, segment_steps=4) as store:
+        assert store.closed is False
+        store.ingest_step_async(0, [TensorInput("w", w)])
+
+    assert store.closed is True
+    assert store.path == cm_dir
+    store.close()  # idempotent
+    assert store.closed is True
+
+    for call in (
+        lambda: store.step_ids,
+        lambda: store.ingest_step(1, [TensorInput("w", w)]),
+        lambda: store.read_step(0),
+        lambda: store.flush(),
+        lambda: store.verify(),
+        lambda: store.metrics(),
+        lambda: store.read_weights([0]),
+    ):
+        with pytest.raises(ChronosStateError, match="closed"):
+            call()
+
+    with SeriesStore.open(cm_dir) as reopened:
+        assert reopened.step_ids == [0]
+        assert reopened.read_step(0).get("w").raw_bytes() == w.tobytes()
+
+    # Exception inside `with` is not suppressed and store is closed
+    exc_dir = tmp_path / "c2_exc"
+    s_exc = SeriesStore.create(exc_dir, segment_steps=4)
+    with pytest.raises(RuntimeError, match="boom"):
+        with s_exc:
+            raise RuntimeError("boom")
+    assert s_exc.closed is True
+
+    # Pending async error is propagated on close() / __exit__() and store ends closed
+    err_dir = tmp_path / "c2_async_err"
+    s_err = SeriesStore.create(err_dir, segment_steps=4)
+    s_err.ingest_step(0, [TensorInput("w", w)])
+    s_err.ingest_step_async(0, [TensorInput("w", w + 1.0)])
+    with pytest.raises(ChronosStateError, match="already exists"):
+        s_err.__exit__(None, None, None)
+    assert s_err.closed is True
+    s_err.close()
+
+    # close() releases the GIL while waiting for in-flight ingest_step_async
+    gil_dir = tmp_path / "c2_gil"
+    s_gil = SeriesStore.create(gil_dir, segment_steps=8, exact_zstd_level=16)
+    heavy = np.random.default_rng(13).standard_normal(2 * 1024 * 1024, dtype=np.float32)
+    ticks = 0
+    stop_flag = threading.Event()
+
+    def heartbeat() -> None:
+        nonlocal ticks
+        while not stop_flag.is_set():
+            ticks += 1
+            time.sleep(0.002)
+
+    t = threading.Thread(target=heartbeat, daemon=True)
+    t.start()
+    try:
+        s_gil.ingest_step_async(0, [TensorInput("heavy", heavy)])
+        ticks_before = ticks
+        s_gil.close()
+        close_ticks = ticks - ticks_before
+    finally:
+        stop_flag.set()
+        t.join(timeout=5.0)
+
+    assert s_gil.closed is True
+    assert close_ticks >= 2, f"expected close() to release GIL, got close_ticks={close_ticks}"
