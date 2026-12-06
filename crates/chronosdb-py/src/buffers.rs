@@ -597,22 +597,31 @@ fn bytes_to_aligned_numpy(
         match dtype {
             DType::U16 | DType::BF16 => {
                 let typed: Vec<u16> = data
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
                     .collect();
                 reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
             }
             DType::I16 => {
                 let typed: Vec<i16> = data
-                    .chunks_exact(2)
-                    .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(i16::from_le_bytes)
                     .collect();
                 reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
             }
             DType::F16 => {
                 let typed: Vec<u16> = data
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
                     .collect();
                 let arr = PyArray1::from_vec(py, typed);
                 let viewed = arr.call_method1(
@@ -629,43 +638,61 @@ fn bytes_to_aligned_numpy(
             }
             DType::F32 => {
                 let typed: Vec<f32> = data
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes)
                     .collect();
                 reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
             }
             DType::I32 => {
                 let typed: Vec<i32> = data
-                    .chunks_exact(4)
-                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(i32::from_le_bytes)
                     .collect();
                 reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
             }
             DType::U32 => {
                 let typed: Vec<u32> = data
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes)
                     .collect();
                 reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
             }
             DType::F64 => {
                 let typed: Vec<f64> = data
-                    .chunks_exact(8)
-                    .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f64::from_le_bytes)
                     .collect();
                 reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
             }
             DType::I64 => {
                 let typed: Vec<i64> = data
-                    .chunks_exact(8)
-                    .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(i64::from_le_bytes)
                     .collect();
                 reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
             }
             DType::U64 => {
                 let typed: Vec<u64> = data
-                    .chunks_exact(8)
-                    .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u64::from_le_bytes)
                     .collect();
                 reshape_typed_array(PyArray1::from_vec(py, typed), shape_usize)
             }
@@ -677,8 +704,11 @@ fn bytes_to_aligned_numpy(
         let viewed = match dtype.byte_size() {
             2 => {
                 let typed: Vec<u16> = data
-                    .chunks_exact(2)
-                    .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_ne_bytes)
                     .collect();
                 PyArray1::from_vec(py, typed).call_method1(
                     pyo3::intern!(py, "view"),
@@ -687,8 +717,11 @@ fn bytes_to_aligned_numpy(
             }
             4 => {
                 let typed: Vec<u32> = data
-                    .chunks_exact(4)
-                    .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes)
                     .collect();
                 PyArray1::from_vec(py, typed).call_method1(
                     pyo3::intern!(py, "view"),
@@ -697,8 +730,11 @@ fn bytes_to_aligned_numpy(
             }
             8 => {
                 let typed: Vec<u64> = data
-                    .chunks_exact(8)
-                    .map(|c| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u64::from_ne_bytes)
                     .collect();
                 PyArray1::from_vec(py, typed).call_method1(
                     pyo3::intern!(py, "view"),
