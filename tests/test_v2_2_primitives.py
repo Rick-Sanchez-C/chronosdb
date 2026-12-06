@@ -8,8 +8,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from chronosdb import ChronosStateError, SeriesStore, TensorInput, ViewConfig, adapters
 from safetensors.torch import load_file
+
+from chronosdb import ChronosStateError, SeriesStore, TensorInput, ViewConfig, adapters
 
 
 def _mp_slice_worker(args: tuple[str, int, str, int, int, str]) -> bytes:

@@ -1,0 +1,72 @@
+name: Python
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint (Ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Run Ruff
+        run: uvx ruff check python tests
+
+  test:
+    name: Build (abi3), Types & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Create Python 3.12 venv and install dependencies
+        run: |
+          uv venv --clear --python 3.12
+          uv pip install numpy pytest pytest-benchmark maturin safetensors pyright mypy
+          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Build Python extension with maturin (abi3)
+        run: uv run --no-sync maturin develop --release
+
+      - name: Verify abi3 extension module
+        run: uv run --no-sync python -c "import chronosdb._core as c; assert c.__file__.endswith('.abi3.so'), c.__file__"
+
+      - name: Run Pyright
+        run: uv run --no-sync pyright
+
+      - name: Run stubtest
+        run: uv run --no-sync stubtest chronosdb._core
+
+      - name: Run pytest
+        run: uv run --no-sync pytest

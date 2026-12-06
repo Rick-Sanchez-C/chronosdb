@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   coverage:
+    name: Rust Core Coverage (chronosdb-core)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -36,7 +37,7 @@ jobs:
       - name: Generate coverage reports
         run: |
           cargo llvm-cov report --lcov --output-path lcov.info
-          cargo llvm-cov report --html --output-dir target/llvm-cov/html
+          cargo llvm-cov report --html --output-dir target/llvm-cov
           cargo llvm-cov report --summary-only | tee coverage-summary.txt
           {
             echo '## Rust Core Coverage (`chronosdb-core`)'

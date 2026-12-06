@@ -6,9 +6,10 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from chronosdb import SeriesStore, ViewConfig, adapters, io_safetensors
 from safetensors import safe_open
 from safetensors.torch import save_file
+
+from chronosdb import SeriesStore, ViewConfig, adapters, io_safetensors
 
 
 def test_torch_bfloat16_nan_and_neg_zero_preserved_in_wal_and_segment(tmp_path: Path) -> None:
@@ -236,6 +237,7 @@ def test_default_view_config_skips_bf16_master_views(tmp_path: Path) -> None:
 
 def test_async_torch_ingest_inplace_overwrite_and_error_propagation(tmp_path: Path) -> None:
     import pytest
+
     from chronosdb import ChronosStateError
 
     series_dir = tmp_path / "async_torch"

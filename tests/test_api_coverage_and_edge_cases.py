@@ -7,10 +7,12 @@ import shutil
 import struct
 from pathlib import Path
 
-import chronosdb
 import numpy as np
 import pytest
 import torch
+from safetensors import safe_open
+
+import chronosdb
 from chronosdb import (
     ChronosCorruptionError,
     ChronosFormatError,
@@ -32,7 +34,6 @@ from chronosdb import (
     zstd_decompress,
 )
 from chronosdb.types import normalize_tensor_class
-from safetensors import safe_open
 
 
 def _parse_seg_entries(seg_bytes: bytes) -> dict[str, list[tuple[int, int]]]:

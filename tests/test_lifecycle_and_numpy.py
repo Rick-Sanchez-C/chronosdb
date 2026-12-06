@@ -6,9 +6,10 @@ import shutil
 import struct
 from pathlib import Path
 
-import chronosdb
 import numpy as np
 import pytest
+
+import chronosdb
 from chronosdb import (
     SeriesStore,
     TensorInput,

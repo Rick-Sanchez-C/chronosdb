@@ -1,17 +1,22 @@
-name: CI
+name: Rust
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
-  ci:
+  rust:
+    name: Clippy & Tests (nextest)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -30,17 +35,13 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Set up uv and Python 3.12
+      - name: Set up Python 3.12 (for PyO3 metadata)
         uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
-          enable-cache: true
 
-      - name: Create Python 3.12 venv and install dependencies
-        run: |
-          uv venv --clear --python 3.12
-          uv pip install numpy pytest pytest-benchmark maturin safetensors ruff pyright mypy
-          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Create minimal Python venv
+        run: uv venv --clear --python 3.12
 
       - name: Run Clippy
         env:
@@ -53,18 +54,3 @@ jobs:
         run: |
           cargo nextest run --workspace
           cargo test --doc --workspace
-
-      - name: Build Python extension with maturin
-        run: uv run --no-sync maturin develop --release
-
-      - name: Run Ruff
-        run: uv run --no-sync ruff check python tests
-
-      - name: Run Pyright
-        run: uv run --no-sync pyright
-
-      - name: Run stubtest
-        run: uv run --no-sync stubtest chronosdb._core
-
-      - name: Run pytest
-        run: uv run --no-sync pytest
