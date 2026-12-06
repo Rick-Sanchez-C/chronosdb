@@ -45,7 +45,7 @@ impl BatchTensorProvider for PyBatchProvider {
     }
 
     fn extract_batch(&mut self, indices: &[usize]) -> chronosdb_core::Result<Vec<Arc<Vec<u8>>>> {
-        Python::with_gil(|py| {
+        Python::attach(|py| {
             let mut pinned: Vec<PinnedReadBuffer<'_>> = Vec::with_capacity(indices.len());
             for &idx in indices {
                 let meta = &self.metas[idx];
@@ -83,7 +83,7 @@ impl BatchTensorProvider for PyBatchProvider {
 }
 
 /// Unified v2 store handle exposed to Python (`PB-v2-01`).
-/// All disk I/O, compression, decompression, hashing, flush, and verification calls release the Python GIL (`py.allow_threads`).
+/// All disk I/O, compression, decompression, hashing, flush, and verification calls release the Python GIL (`py.detach`).
 #[pyclass(name = "PySeriesStore", module = "chronosdb._core")]
 pub struct PySeriesStore {
     root_path: PathBuf,
@@ -172,7 +172,7 @@ impl PySeriesStore {
     }
 
     fn emit_pending_warnings(py: Python<'_>, store: &SeriesStore) -> PyResult<()> {
-        let pending = py.allow_threads(|| store.try_drain_pending_warnings());
+        let pending = py.detach(|| store.try_drain_pending_warnings());
         if pending.is_empty() {
             return Ok(());
         }
@@ -293,7 +293,7 @@ impl PySeriesStore {
 
         let dir = PathBuf::from(&path);
         let store = py
-            .allow_threads(|| SeriesStore::create_with_schema(&dir, cfg, &parsed_schemas))
+            .detach(|| SeriesStore::create_with_schema(&dir, cfg, &parsed_schemas))
             .map_err(map_chronos_err)?;
         Self::emit_pending_warnings(py, &store)?;
 
@@ -334,7 +334,7 @@ impl PySeriesStore {
         };
         let dir = PathBuf::from(&path);
         let store = py
-            .allow_threads(|| -> chronosdb_core::Result<SeriesStore> {
+            .detach(|| -> chronosdb_core::Result<SeriesStore> {
                 let s = SeriesStore::open(&dir, fast_ingest)?;
                 if max_view_cache_bytes.is_some()
                     || parsed_budget.is_some()
@@ -397,7 +397,7 @@ impl PySeriesStore {
         };
         let dir = PathBuf::from(&path);
         let (store, rep) = py
-            .allow_threads(|| -> chronosdb_core::Result<(SeriesStore, _)> {
+            .detach(|| -> chronosdb_core::Result<(SeriesStore, _)> {
                 let (s, rep) = SeriesStore::open_recover(&dir, fast_ingest)?;
                 if max_view_cache_bytes.is_some()
                     || parsed_budget.is_some()
@@ -446,22 +446,22 @@ impl PySeriesStore {
 
     pub fn step_ids(&self, py: Python<'_>) -> Vec<u64> {
         let store = Arc::clone(&self.inner);
-        py.allow_threads(|| store.step_ids())
+        py.detach(|| store.step_ids())
     }
 
     pub fn segment_ids(&self, py: Python<'_>) -> Vec<u32> {
         let store = Arc::clone(&self.inner);
-        py.allow_threads(|| store.segment_ids())
+        py.detach(|| store.segment_ids())
     }
 
     pub fn wal_step_ids(&self, py: Python<'_>) -> Vec<u64> {
         let store = Arc::clone(&self.inner);
-        py.allow_threads(|| store.wal_step_ids())
+        py.detach(|| store.wal_step_ids())
     }
 
     pub fn schema(&self, py: Python<'_>) -> PyResult<Vec<Py<PyDict>>> {
         let store = Arc::clone(&self.inner);
-        let manifest = py.allow_threads(|| store.manifest_snapshot());
+        let manifest = py.detach(|| store.manifest_snapshot());
         let mut out = Vec::with_capacity(manifest.tensors.len());
         for s in &manifest.tensors {
             let d = PyDict::new(py);
@@ -477,7 +477,7 @@ impl PySeriesStore {
 
     pub fn view_config(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let store = Arc::clone(&self.inner);
-        let vc = py.allow_threads(|| store.manifest_snapshot().view_config);
+        let vc = py.detach(|| store.manifest_snapshot().view_config);
         let d = PyDict::new(py);
         d.set_item("enabled", vc.enabled)?;
         d.set_item("block_elems", vc.block_elems)?;
@@ -539,7 +539,7 @@ impl PySeriesStore {
             last_py_err: None,
         };
         let store = Arc::clone(&self.inner);
-        let res = py.allow_threads(|| store.ingest_step_streaming(step_id, &mut provider, &parsed_smalls));
+        let res = py.detach(|| store.ingest_step_streaming(step_id, &mut provider, &parsed_smalls));
         let bytes_written = match res {
             Ok(n) => n,
             Err(core_err) => {
@@ -563,7 +563,7 @@ impl PySeriesStore {
     ) -> PyResult<()> {
         // Enforce max_inflight=1 backpressure and propagate prior async error BEFORE extracting new snapshots.
         let store_wait = Arc::clone(&self.inner);
-        py.allow_threads(|| store_wait.wait_async())
+        py.detach(|| store_wait.wait_async())
             .map_err(map_chronos_err)?;
         Self::emit_pending_warnings(py, &self.inner)?;
 
@@ -619,14 +619,14 @@ impl PySeriesStore {
         }
 
         let store = Arc::clone(&self.inner);
-        py.allow_threads(move || store.ingest_step_async(step_id, parsed_tensors, parsed_smalls))
+        py.detach(move || store.ingest_step_async(step_id, parsed_tensors, parsed_smalls))
             .map_err(map_chronos_err)?;
         Ok(())
     }
 
     pub fn wait_async(&self, py: Python<'_>) -> PyResult<()> {
         let store = Arc::clone(&self.inner);
-        py.allow_threads(|| store.wait_async())
+        py.detach(|| store.wait_async())
             .map_err(map_chronos_err)?;
         Self::emit_pending_warnings(py, &self.inner)?;
         Ok(())
@@ -634,7 +634,7 @@ impl PySeriesStore {
 
     pub fn diagnostics(&self, py: Python<'_>) -> PyResult<Vec<Py<PyDict>>> {
         let store = Arc::clone(&self.inner);
-        let items = py.allow_threads(|| store.diagnostics());
+        let items = py.detach(|| store.diagnostics());
         let mut out = Vec::with_capacity(items.len());
         for w in items {
             let d = PyDict::new(py);
@@ -657,7 +657,7 @@ impl PySeriesStore {
     pub fn flush(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
         let store = Arc::clone(&self.inner);
         let meta_opt = py
-            .allow_threads(|| store.flush())
+            .detach(|| store.flush())
             .map_err(map_chronos_err)?;
         Self::emit_pending_warnings(py, &self.inner)?;
         match meta_opt {
@@ -678,7 +678,7 @@ impl PySeriesStore {
     pub fn read_step(&self, py: Python<'_>, step_id: u64) -> PyResult<RawStepTuple> {
         let store = Arc::clone(&self.inner);
         let step_data = py
-            .allow_threads(|| store.read_step(step_id))
+            .detach(|| store.read_step(step_id))
             .map_err(map_chronos_err)?;
         Self::step_data_to_py(py, step_data)
     }
@@ -690,7 +690,7 @@ impl PySeriesStore {
     ) -> PyResult<Vec<(u64, Vec<RawTensorTuple>)>> {
         let store = Arc::clone(&self.inner);
         let rows = py
-            .allow_threads(|| store.read_weights(&step_ids))
+            .detach(|| store.read_weights(&step_ids))
             .map_err(map_chronos_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for (sid, tensors) in rows {
@@ -708,7 +708,7 @@ impl PySeriesStore {
     ) -> PyResult<Vec<(u64, Vec<ViewOutputTuple>)>> {
         let store = Arc::clone(&self.inner);
         let rows = py
-            .allow_threads(|| store.read_view(step_ids.as_deref(), tensors.as_deref()))
+            .detach(|| store.read_view(step_ids.as_deref(), tensors.as_deref()))
             .map_err(map_chronos_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for (sid, items) in rows {
@@ -731,7 +731,7 @@ impl PySeriesStore {
     ) -> PyResult<Vec<StepSummariesRow>> {
         let store = Arc::clone(&self.inner);
         let rows = py
-            .allow_threads(|| store.read_summary(step_ids.as_deref(), tensors.as_deref()))
+            .detach(|| store.read_summary(step_ids.as_deref(), tensors.as_deref()))
             .map_err(map_chronos_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for (sid, items) in rows {
@@ -755,7 +755,7 @@ impl PySeriesStore {
         let tc = parse_tensor_class(tensor_class)?;
         let store = Arc::clone(&self.inner);
         let rows = py
-            .allow_threads(|| store.read_tensor_trajectory(&tensor_name, tc, step_ids.as_deref()))
+            .detach(|| store.read_tensor_trajectory(&tensor_name, tc, step_ids.as_deref()))
             .map_err(map_chronos_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for (sid, dt, shape, data) in rows {
@@ -778,7 +778,7 @@ impl PySeriesStore {
         let tc = parse_tensor_class(tensor_class)?;
         let store = Arc::clone(&self.inner);
         let (dt, full_shape, data) = py
-            .allow_threads(|| {
+            .detach(|| {
                 store.read_tensor_slice(step_id, &tensor_name, tc, elem_start, elem_end)
             })
             .map_err(map_chronos_err)?;
@@ -790,7 +790,7 @@ impl PySeriesStore {
     pub fn prune_steps(&self, py: Python<'_>, keep_step_ids: Vec<u64>) -> PyResult<Py<PyDict>> {
         let store = Arc::clone(&self.inner);
         let rep = py
-            .allow_threads(|| store.prune_steps(&keep_step_ids))
+            .detach(|| store.prune_steps(&keep_step_ids))
             .map_err(map_chronos_err)?;
         let d = PyDict::new(py);
         d.set_item("kept_steps", rep.kept_steps)?;
@@ -817,7 +817,7 @@ impl PySeriesStore {
         let store = Arc::clone(&self.inner);
         let dest = PathBuf::from(out_path);
         let rep = py
-            .allow_threads(|| {
+            .detach(|| {
                 store.average_steps_to_safetensors(&step_ids, weights.as_deref(), tc, &dest)
             })
             .map_err(map_chronos_err)?;
@@ -831,7 +831,7 @@ impl PySeriesStore {
     pub fn verify(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let store = Arc::clone(&self.inner);
         let rep = py
-            .allow_threads(|| store.verify())
+            .detach(|| store.verify())
             .map_err(map_chronos_err)?;
         let d = PyDict::new(py);
         d.set_item("n_segments", rep.n_segments)?;
@@ -851,7 +851,7 @@ impl PySeriesStore {
     pub fn storage_breakdown(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let store = Arc::clone(&self.inner);
         let bd = py
-            .allow_threads(|| store.storage_breakdown())
+            .detach(|| store.storage_breakdown())
             .map_err(map_chronos_err)?;
         let d = PyDict::new(py);
         d.set_item("summary_bytes", bd.summary_bytes)?;
@@ -868,7 +868,7 @@ impl PySeriesStore {
 
     pub fn inspect_blocks(&self, py: Python<'_>) -> PyResult<Vec<Py<PyDict>>> {
         let store = Arc::clone(&self.inner);
-        let items = py.allow_threads(|| store.inspect_blocks());
+        let items = py.detach(|| store.inspect_blocks());
         let mut out = Vec::with_capacity(items.len());
         for (step_id, tensor_id, tc, pm, depth, ref_step_id) in items {
             let d = PyDict::new(py);
@@ -885,7 +885,7 @@ impl PySeriesStore {
 
     pub fn inspect_views(&self, py: Python<'_>) -> PyResult<Vec<Py<PyDict>>> {
         let store = Arc::clone(&self.inner);
-        let items = py.allow_threads(|| store.inspect_views());
+        let items = py.detach(|| store.inspect_views());
         let mut out = Vec::with_capacity(items.len());
         for (step_id, tensor_id, ref_step_id) in items {
             let d = PyDict::new(py);

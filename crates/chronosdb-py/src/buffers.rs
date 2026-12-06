@@ -280,7 +280,7 @@ fn acquire_pep3118_buffer<'py>(obj: &Bound<'py, PyAny>) -> PyResult<PinnedReadBu
 
 /// Acquires and validates a pinned read handle to `bytes`, `bytearray`, `np.ndarray`, or PEP-3118 buffer under the GIL.
 pub fn acquire_pinned_read_buffer<'py>(obj: &Bound<'py, PyAny>) -> PyResult<PinnedReadBuffer<'py>> {
-    if let Ok(b) = obj.downcast::<PyBytes>() {
+    if let Ok(b) = obj.cast::<PyBytes>() {
         let slice = b.as_bytes();
         let len = slice.len();
         let ptr = if len == 0 {
@@ -297,7 +297,7 @@ pub fn acquire_pinned_read_buffer<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Pinn
     if obj.is_instance_of::<PyByteArray>() {
         return acquire_pep3118_buffer(obj);
     }
-    if let Ok(arr) = obj.downcast::<PyUntypedArray>() {
+    if let Ok(arr) = obj.cast::<PyUntypedArray>() {
         if !arr.is_c_contiguous() {
             return Err(PyValueError::new_err(
                 "NumPy array must be C-contiguous (call np.ascontiguousarray(arr) first)",

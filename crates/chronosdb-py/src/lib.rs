@@ -68,7 +68,7 @@ fn bounded_zstd_decompress(comp: &[u8], max_bytes: usize) -> chronosdb_core::Res
 fn zstd_compress(py: Python<'_>, data: Bound<'_, PyAny>, level: i32) -> PyResult<Py<PyBytes>> {
     let raw = extract_raw_bytes(&data)?;
     let comp = py
-        .allow_threads(|| {
+        .detach(|| {
             zstd::bulk::compress(&raw, level)
                 .map_err(|e| CoreError::CodecError(e.to_string()))
         })
@@ -85,7 +85,7 @@ fn zstd_decompress(
 ) -> PyResult<Py<PyBytes>> {
     let comp = extract_raw_bytes(&data)?;
     let raw = py
-        .allow_threads(|| bounded_zstd_decompress(&comp, max_raw_bytes))
+        .detach(|| bounded_zstd_decompress(&comp, max_raw_bytes))
         .map_err(map_chronos_err)?;
     Ok(PyBytes::new(py, &raw).unbind())
 }
@@ -110,7 +110,7 @@ fn zipnn_compress_tensor(
         )));
     }
     let encoded = py
-        .allow_threads(|| -> chronosdb_core::Result<Vec<u8>> {
+        .detach(|| -> chronosdb_core::Result<Vec<u8>> {
             let mode = if dt.is_float() && elem_size <= 4 {
                 TransformMode::Rotl1BytePlanes
             } else {
@@ -147,7 +147,7 @@ fn zipnn_decompress_tensor(
     let dt = parse_dtype(dtype)?;
     let encoded = extract_raw_bytes(&data)?;
     let raw = py
-        .allow_threads(|| -> chronosdb_core::Result<Vec<u8>> {
+        .detach(|| -> chronosdb_core::Result<Vec<u8>> {
             let mode = if dt.is_float() && dt.byte_size() <= 4 {
                 TransformMode::Rotl1BytePlanes
             } else {
