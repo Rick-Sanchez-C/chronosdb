@@ -668,3 +668,51 @@ def test_store_metrics_immutable_and_tracks_lifecycle(tmp_path: Path) -> None:
     assert m1.steps_read == 1
     assert m1.slices_read == 1
     assert m1.blocks_decoded >= 2
+
+
+def test_p3_read_weights_tensor_class_pushdown_and_no_double_master_decode(tmp_path: Path) -> None:
+    store = SeriesStore.create(tmp_path / "p3_pushdown", segment_steps=4)
+    for step in (0, 1):
+        w_t = torch.linspace(-2.0, 2.0, 64, dtype=torch.float32) + step * 0.25
+        d_t = w_t.to(torch.bfloat16)
+        other = np.arange(64, dtype="<f4") + step
+        buf = np.arange(16, dtype="<i4") + step
+        store.ingest_step(
+            step,
+            [
+                TensorInput("w", w_t.numpy(), tensor_class="master"),
+                TensorInput("w", d_t.view(torch.uint16).numpy(), tensor_class="derived", dtype="bf16", shape=(64,)),
+                TensorInput("other", other, tensor_class="master"),
+                TensorInput("w", w_t.numpy() * 0.1, tensor_class="m"),
+                TensorInput("w", np.abs(w_t.numpy()) + 1e-4, tensor_class="v"),
+                TensorInput("buf", buf, tensor_class="buffer"),
+            ],
+        )
+
+    assert store.metrics().blocks_derived_rne >= 2
+
+    # 1. Filtered to derived: decodes only 1 Master + 1 Derived = 2 blocks
+    b0 = store.metrics().blocks_decoded
+    der0 = store.read_weights([0], tensor_class="derived")
+    assert store.metrics().blocks_decoded - b0 == 2
+    assert set(der0[0].keys()) == {"w"}
+    expected_d0 = (torch.linspace(-2.0, 2.0, 64, dtype=torch.float32)).to(torch.bfloat16).view(torch.uint16).numpy()
+    assert der0[0]["w"].raw_bytes() == expected_d0.tobytes()
+
+    # 2. Unfiltered read_weights: decodes Master "w" ONCE and shares it with Derived "w" => 4 blocks
+    b1 = store.metrics().blocks_decoded
+    all0 = store.read_weights([0])
+    assert store.metrics().blocks_decoded - b1 == 4
+    assert set(all0[0].keys()) == {"master:w", "derived:w", "other", "buf"}
+
+    # 3. Non-weights class returns empty dict with 0 blocks decoded
+    b2 = store.metrics().blocks_decoded
+    assert store.read_weights([0], tensor_class="m") == {0: {}}
+    assert store.metrics().blocks_decoded - b2 == 0
+
+    # 4. Multi-step filtered to derived
+    multi = store.read_weights([0, 1], tensor_class="derived")
+    assert set(multi.keys()) == {0, 1}
+    assert set(multi[0].keys()) == {"w"} and set(multi[1].keys()) == {"w"}
+    expected_d1 = (torch.linspace(-2.0, 2.0, 64, dtype=torch.float32) + 0.25).to(torch.bfloat16).view(torch.uint16).numpy()
+    assert multi[1]["w"].raw_bytes() == expected_d1.tobytes()

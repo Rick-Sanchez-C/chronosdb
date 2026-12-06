@@ -1632,3 +1632,216 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wal_rollback_truncates_partial_writes_on_multi_batch_error() {
+        struct FailingBatch2Provider {
+            metas: Vec<TensorBatchMeta>,
+            calls: usize,
+        }
+        impl BatchTensorProvider for FailingBatch2Provider {
+            fn len(&self) -> usize {
+                self.metas.len()
+            }
+            fn meta(&self, idx: usize) -> &TensorBatchMeta {
+                &self.metas[idx]
+            }
+            fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<Arc<Vec<u8>>>> {
+                self.calls += 1;
+                if self.calls >= 2 {
+                    return Err(ChronosError::InvalidState(
+                        "simulated batch 2 failure".to_string(),
+                    ));
+                }
+                Ok(indices
+                    .iter()
+                    .map(|&idx| Arc::new(vec![0u8; self.metas[idx].expected_bytes]))
+                    .collect())
+            }
+        }
+
+        let dir = temp_dir("wal_rollback");
+        let cfg = SeriesConfig {
+            segment_steps: 8,
+            direct_segment_threshold_bytes: 512 * 1024 * 1024,
+            view: ViewConfig {
+                enabled: false,
+                ..ViewConfig::default()
+            },
+            ..SeriesConfig::default()
+        };
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        let seed = TensorInput {
+            name: "seed".to_string(),
+            tensor_class: TensorClass::Master,
+            dtype: DType::F32,
+            shape: vec![64],
+            data: make_f32_bytes(&(0..64).map(|i| i as f32).collect::<Vec<_>>()),
+        };
+        store
+            .ingest_step_owned(0, vec![seed.clone()], vec![])
+            .unwrap();
+        let wal_len_after_0 = fs::metadata(dir.join(WAL_FILENAME)).unwrap().len();
+
+        // 2 x 56 MiB = 112 MiB (> 96 MiB INGEST_BATCH_TARGET_BYTES -> 2 batches)
+        let elem_count = 14 * 1024 * 1024u64;
+        let expected_bytes = (elem_count as usize) * 4;
+        let mut provider = FailingBatch2Provider {
+            metas: vec![
+                TensorBatchMeta {
+                    name: "big_a".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![elem_count],
+                    expected_bytes,
+                },
+                TensorBatchMeta {
+                    name: "big_b".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![elem_count],
+                    expected_bytes,
+                },
+            ],
+            calls: 0,
+        };
+
+        let err = store.ingest_step_streaming(1, &mut provider, &[]).unwrap_err();
+        assert!(matches!(err, ChronosError::InvalidState(_)));
+        assert_eq!(
+            fs::metadata(dir.join(WAL_FILENAME)).unwrap().len(),
+            wal_len_after_0
+        );
+        assert_eq!(store.step_ids(), vec![0]);
+
+        let step1 = TensorInput {
+            name: "seed".to_string(),
+            tensor_class: TensorClass::Master,
+            dtype: DType::F32,
+            shape: vec![64],
+            data: make_f32_bytes(&(0..64).map(|i| i as f32 + 1.0).collect::<Vec<_>>()),
+        };
+        store
+            .ingest_step_owned(1, vec![step1.clone()], vec![])
+            .unwrap();
+        assert_eq!(store.read_step(0).unwrap().tensors, vec![seed]);
+        assert_eq!(store.read_step(1).unwrap().tensors, vec![step1]);
+        assert_eq!(store.verify().unwrap().n_steps, 2);
+        drop(store);
+
+        let reopened = SeriesStore::open(&dir, None).unwrap();
+        assert_eq!(reopened.verify().unwrap().n_steps, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_weights_filtered_avoids_duplicate_master_decode_and_skips_unwanted_classes() {
+        let dir = temp_dir("read_weights_filtered");
+        let store = SeriesStore::create(&dir, SeriesConfig::default()).unwrap();
+
+        let mk_step = |step: u64| -> Vec<TensorInput> {
+            let n = 64usize;
+            let w_vals: Vec<f32> = (0..n)
+                .map(|i| 0.25 + (i as f32) * 0.03125 + (step as f32) * 0.125)
+                .collect();
+            let other_vals: Vec<f32> = (0..n).map(|i| -1.0 - (i as f32) * 0.05).collect();
+            let d_bytes: Vec<u8> = w_vals
+                .iter()
+                .flat_map(|&v| rne_f32_to_bf16(v.to_bits()).to_le_bytes())
+                .collect();
+            vec![
+                TensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![n as u64],
+                    data: make_f32_bytes(&w_vals),
+                },
+                TensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Derived,
+                    dtype: DType::BF16,
+                    shape: vec![n as u64],
+                    data: d_bytes,
+                },
+                TensorInput {
+                    name: "other".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![n as u64],
+                    data: make_f32_bytes(&other_vals),
+                },
+                TensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::M,
+                    dtype: DType::F32,
+                    shape: vec![n as u64],
+                    data: make_f32_bytes(&w_vals),
+                },
+                TensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::V,
+                    dtype: DType::F32,
+                    shape: vec![n as u64],
+                    data: make_f32_bytes(&other_vals),
+                },
+                TensorInput {
+                    name: "buf".to_string(),
+                    tensor_class: TensorClass::Buffer,
+                    dtype: DType::F32,
+                    shape: vec![n as u64],
+                    data: make_f32_bytes(&other_vals),
+                },
+            ]
+        };
+
+        let s0 = mk_step(0);
+        let s1 = mk_step(1);
+        store.ingest_step_owned(0, s0.clone(), vec![]).unwrap();
+        store.ingest_step_owned(1, s1.clone(), vec![]).unwrap();
+        assert!(store.metrics().blocks_derived_rne >= 2);
+
+        // 1. Derived-only single step: decodes 1 Master + 1 Derived = 2 blocks (no other/buf/M/V).
+        let before_der = store.metrics().blocks_decoded;
+        let der0 = store
+            .read_weights_filtered(&[0], Some(TensorClass::Derived))
+            .unwrap();
+        let delta_der = store.metrics().blocks_decoded - before_der;
+        assert_eq!(delta_der, 2);
+        assert_eq!(der0.len(), 1);
+        assert_eq!(der0[0].0, 0);
+        assert_eq!(der0[0].1, vec![s0[1].clone()]);
+
+        // 2. All weights single step: Master "w" decoded ONCE and shared with Derived "w" => 4 blocks total.
+        let before_all = store.metrics().blocks_decoded;
+        let all0 = store.read_weights_filtered(&[0], None).unwrap();
+        let delta_all = store.metrics().blocks_decoded - before_all;
+        assert_eq!(delta_all, 4);
+        assert_eq!(all0[0].1.len(), 4);
+        for exp in [&s0[0], &s0[1], &s0[2], &s0[5]] {
+            assert!(all0[0].1.contains(exp));
+        }
+
+        // 3. Non-weights class (M / V) returns empty tensor list for valid steps and errors on missing step.
+        let before_m = store.metrics().blocks_decoded;
+        let m0 = store
+            .read_weights_filtered(&[0], Some(TensorClass::M))
+            .unwrap();
+        assert_eq!(store.metrics().blocks_decoded - before_m, 0);
+        assert_eq!(m0, vec![(0, Vec::new())]);
+        assert!(store
+            .read_weights_filtered(&[99], Some(TensorClass::M))
+            .is_err());
+
+        // 4. Multi-step filtered to Derived.
+        let multi_der = store
+            .read_weights_filtered(&[0, 1], Some(TensorClass::Derived))
+            .unwrap();
+        assert_eq!(multi_der.len(), 2);
+        assert_eq!(multi_der[0], (0, vec![s0[1].clone()]));
+        assert_eq!(multi_der[1], (1, vec![s1[1].clone()]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }

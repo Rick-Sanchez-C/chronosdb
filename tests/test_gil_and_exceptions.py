@@ -345,3 +345,82 @@ def test_async_ingest_mid_batch_validation_error_releases_buffers(tmp_path: Path
             None,
         )
     ba.append(0x33)
+
+
+def test_c1_multi_batch_prevalidation_leaves_manifest_and_wal_untouched(tmp_path: Path) -> None:
+    from chronosdb import ViewConfig
+
+    series_dir = tmp_path / "c1_prevalidation"
+    store = SeriesStore.create(
+        series_dir,
+        segment_steps=8,
+        direct_segment_threshold_bytes=512 * 1024 * 1024,
+        view=ViewConfig(enabled=False),
+    )
+    seed = np.arange(64, dtype="<f4")
+    store.ingest_step(0, [TensorInput("seed", seed)])
+
+    manifest_before = (series_dir / "manifest.bin").read_bytes()
+    schema_before = list(store.schema)
+    wal_len_before = (series_dir / "wal.log").stat().st_size
+
+    # > 96 MiB across batch 1 (2 x 52 MiB) + invalid tensor in batch 2
+    big_a = np.zeros(13 * 1024 * 1024, dtype="<f4")
+    big_b = np.zeros(13 * 1024 * 1024, dtype="<f4")
+    bad_len = np.zeros(4, dtype="<f4")
+    with pytest.raises(ValueError, match="expected 32 bytes"):
+        store._core.ingest_step(
+            1,
+            [
+                ("big_a", "master", "f32", [len(big_a)], big_a),
+                ("big_b", "master", "f32", [len(big_b)], big_b),
+                ("new_bad_len", "master", "f32", [8], bad_len),
+            ],
+            None,
+        )
+
+    assert (series_dir / "manifest.bin").read_bytes() == manifest_before
+    assert store.schema == schema_before
+    assert (series_dir / "wal.log").stat().st_size == wal_len_before
+    assert store.step_ids == [0]
+
+    non_contig = np.arange(12, dtype="<f4").reshape(3, 4).T
+    with pytest.raises(ValueError, match="C-contiguous"):
+        store._core.ingest_step(
+            1,
+            [
+                ("big_a", "master", "f32", [len(big_a)], big_a),
+                ("big_b", "master", "f32", [len(big_b)], big_b),
+                ("new_bad_stride", "master", "f32", [4, 3], non_contig),
+            ],
+            None,
+        )
+
+    assert (series_dir / "manifest.bin").read_bytes() == manifest_before
+    assert store.schema == schema_before
+    assert (series_dir / "wal.log").stat().st_size == wal_len_before
+    assert store.step_ids == [0]
+
+    step1 = np.arange(64, dtype="<f4") + 10.0
+    store.ingest_step(1, [TensorInput("seed", step1)])
+    assert store.read_step(0).get("seed").raw_bytes() == seed.tobytes()
+    assert store.read_step(1).get("seed").raw_bytes() == step1.tobytes()
+    assert store.verify().n_steps == 2
+
+
+def test_c5_pep3118_rejects_object_dtype_and_accepts_primitive_formats(tmp_path: Path) -> None:
+    obj_arr = np.array(["a", "b"], dtype=object)
+    with pytest.raises(ValueError, match="object-dtype PEP-3118"):
+        zstd_compress(obj_arr)
+    with pytest.raises(ValueError, match="object-dtype PEP-3118"):
+        zstd_compress(memoryview(obj_arr))
+
+    store = SeriesStore.create(tmp_path / "c5_obj")
+    with pytest.raises(ValueError, match="object-dtype PEP-3118"):
+        store._core.ingest_step(0, [("obj", "buffer", "u64", [2], obj_arr)], None)
+    with pytest.raises(ValueError, match="object-dtype PEP-3118"):
+        store._core.ingest_step_async(0, [("obj", "buffer", "u64", [2], obj_arr)], None)
+
+    for dt in (np.uint8, np.int8, np.bool_, np.float16, np.float32, np.float64, np.uint16, np.int32, np.int64):
+        arr = np.array([1, 0, 1, 0], dtype=dt)
+        assert zstd_decompress(zstd_compress(arr)) == arr.tobytes()

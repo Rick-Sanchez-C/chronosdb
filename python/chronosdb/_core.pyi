@@ -110,7 +110,9 @@ class PySeriesStore:
         self, step_id: int
     ) -> tuple[list[_RawTensorTuple], list[tuple[str, bytes]]]: ...
     def read_weights(
-        self, step_ids: list[int]
+        self,
+        step_ids: list[int],
+        tensor_class: str | None = None,
     ) -> list[tuple[int, list[_RawTensorTuple]]]: ...
     def read_view(
         self,

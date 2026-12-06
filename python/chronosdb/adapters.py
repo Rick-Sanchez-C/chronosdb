@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Mapping
 from typing import Any
 
@@ -9,30 +10,30 @@ import numpy as np
 
 from .types import StepData, TensorInput, TensorOutput, normalize_tensor_class
 
+_TORCH_MODULE: Any = None
+_TORCH_DTYPE_MAP: dict[Any, str] | None = None
+_NATIVE_BYTEORDERS = ("=", "|", "<" if sys.byteorder == "little" else ">")
+
 
 def _require_torch():
+    global _TORCH_MODULE
+    if _TORCH_MODULE is not None:
+        return _TORCH_MODULE
     try:
         import torch
     except ImportError as exc:  # pragma: no cover - depends on optional ml extra
         raise ImportError(
             "PyTorch is required for chronosdb.adapters (install the `ml` extra)"
         ) from exc
+    _TORCH_MODULE = torch
     return torch
 
 
-def from_torch_tensor(
-    name: str,
-    tensor: Any,
-    tensor_class: str = "master",
-) -> TensorInput:
-    """Converts a `torch.Tensor` into a `TensorInput` without any `bfloat16 -> float32` cast (`PB-03`)."""
+def _get_torch_dtype_map() -> dict[Any, str]:
+    global _TORCH_DTYPE_MAP
+    if _TORCH_DTYPE_MAP is not None:
+        return _TORCH_DTYPE_MAP
     torch = _require_torch()
-    tc = normalize_tensor_class(tensor_class)
-    t = tensor.detach().cpu().contiguous()
-    if t.dtype == torch.bfloat16:
-        arr = t.view(torch.uint16).numpy()
-        return TensorInput(name, arr, tensor_class=tc, dtype="bf16", shape=tuple(t.shape))
-
     dtype_map: dict[Any, str] = {
         torch.float32: "f32",
         torch.float16: "f16",
@@ -48,7 +49,24 @@ def from_torch_tensor(
         tdt = getattr(torch, attr_name, None)
         if tdt is not None:
             dtype_map[tdt] = chronos_name
-    chronos_dt = dtype_map.get(t.dtype)
+    _TORCH_DTYPE_MAP = dtype_map
+    return dtype_map
+
+
+def from_torch_tensor(
+    name: str,
+    tensor: Any,
+    tensor_class: str = "master",
+) -> TensorInput:
+    """Converts a `torch.Tensor` into a `TensorInput` without any `bfloat16 -> float32` cast (`PB-03`)."""
+    torch = _require_torch()
+    tc = normalize_tensor_class(tensor_class)
+    t = tensor.detach().cpu().contiguous()
+    if t.dtype == torch.bfloat16:
+        arr = t.view(torch.uint16).numpy()
+        return TensorInput(name, arr, tensor_class=tc, dtype="bf16", shape=tuple(t.shape))
+
+    chronos_dt = _get_torch_dtype_map().get(t.dtype)
     if chronos_dt is None:
         raise ValueError(f"unsupported torch.dtype {t.dtype!r} for tensor {name!r}")
     return TensorInput(name, t.numpy(), tensor_class=tc, dtype=chronos_dt, shape=tuple(t.shape))
@@ -58,10 +76,16 @@ def to_torch_tensor(out: TensorOutput):
     """Converts a `TensorOutput` back into a PyTorch tensor preserving exact `bfloat16` bit patterns (`PB-03`)."""
     torch = _require_torch()
     arr = out.array
-    if not arr.flags.writeable or not arr.flags.c_contiguous:
+    if arr.dtype.byteorder not in _NATIVE_BYTEORDERS:
+        arr = np.ascontiguousarray(arr.astype(arr.dtype.newbyteorder("=")))
+    elif not arr.flags.writeable or not arr.flags.c_contiguous:
         arr = np.array(arr, copy=True, order="C")
     if out.dtype == "bf16":
         if arr.dtype != np.uint16:
+            if arr.dtype.itemsize != 2 and arr.dtype != np.uint8:
+                raise ValueError(
+                    f"cannot view bf16 array with dtype {arr.dtype} as uint16"
+                )
             arr = arr.view(np.uint16)
         return torch.from_numpy(arr).view(torch.bfloat16)
     return torch.from_numpy(arr)

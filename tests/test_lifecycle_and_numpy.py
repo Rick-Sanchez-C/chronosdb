@@ -543,3 +543,46 @@ def test_auto_cache_warnings_deduplication_and_diagnostics(tmp_path: Path) -> No
         for w in caught_oom
     )
     assert any(d["code"] == "cache_oom_risk" and d["severity"] == "resource" for d in s_oom.diagnostics())
+
+
+def test_p1_zero_copy_view_and_summary_numpy_arrays(tmp_path: Path) -> None:
+    store = SeriesStore.create(
+        tmp_path / "p1_zero_copy",
+        segment_steps=4,
+        view=ViewConfig(block_elems=16, dtypes=("f32",)),
+    )
+    w_0d = np.array(3.25, dtype="<f4")
+    w_1d = np.linspace(-1.0, 1.0, 16, dtype="<f4")
+    w_2d = np.arange(24, dtype="<f4").reshape(4, 6) * 0.1
+    v_2d = np.linspace(1e-4, 1e-2, 24, dtype="<f4").reshape(4, 6)
+
+    store.ingest_step(
+        0,
+        [
+            TensorInput("w0", w_0d),
+            TensorInput("w1", w_1d),
+            TensorInput("w2", w_2d),
+            TensorInput("w2", v_2d, tensor_class="v"),
+        ],
+    )
+
+    views = store.read_view([0])[0]
+    for name, expected in (("w0", w_0d), ("w1", w_1d), ("w2", w_2d)):
+        arr = views[name]
+        assert arr.dtype == np.float32
+        assert arr.shape == expected.shape
+        assert arr.flags.c_contiguous is True
+        assert arr.flags.writeable is True
+        assert np.allclose(arr, expected, atol=2e-3)
+        arr[...] = -7.0
+        assert np.all(arr == -7.0)
+
+    sums = store.read_summary([0])[0]
+    v_hist = sums["w2"].v_hist
+    assert v_hist.shape == (64,)
+    assert v_hist.dtype == np.uint32
+    assert v_hist.flags.c_contiguous is True
+    assert v_hist.flags.writeable is True
+    assert int(v_hist.sum()) == v_2d.size
+    v_hist[0] += 1
+    assert int(v_hist.sum()) == v_2d.size + 1

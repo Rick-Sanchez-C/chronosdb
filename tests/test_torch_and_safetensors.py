@@ -295,3 +295,83 @@ def test_async_torch_ingest_inplace_overwrite_and_error_propagation(tmp_path: Pa
         got, _ = adapters.read_torch_checkpoint(reopened, step)
         assert torch.equal(got[("w", "master")].view(torch.uint16), exp_w_u16)
         assert torch.equal(got[("w", "v")].view(torch.uint16), exp_v_u16)
+
+
+def test_p6_safetensors_zero_copy_export_fast_path_and_adapters_endianness(tmp_path: Path) -> None:
+    from chronosdb.types import TensorInput, TensorOutput
+
+    # 1. write_safetensors_raw roundtrip across all buffer types & edge shapes
+    contig_f32 = np.arange(6, dtype="<f4").reshape(2, 3)
+    non_contig_f32 = np.arange(6, dtype="<f4").reshape(3, 2).T
+    bf16_u2 = np.array([0x3F80, 0x8000, 0x7FC1, 0xFFFF], dtype="<u2")
+    raw_bytes = b"\x01\x02\x03\x04"
+    raw_ba = bytearray(b"\x0a\x0b\x0c\x0d")
+    mv_contig = memoryview(np.arange(6, dtype="<i4").reshape(2, 3))
+    mv_non_contig = memoryview(np.arange(6, dtype="<i4").reshape(3, 2).T)
+    scalar_f32 = np.array(2.5, dtype="<f4")
+    empty_2d = np.zeros((0, 4), dtype="<f4")
+
+    st_path = tmp_path / "p6_roundtrip.safetensors"
+    io_safetensors.write_safetensors_raw(
+        st_path,
+        {
+            "contig": TensorInput("contig", contig_f32),
+            "non_contig": TensorOutput("non_contig", "master", "f32", (2, 3), non_contig_f32),
+            "bf16": TensorInput("bf16", bf16_u2, dtype="bf16", shape=(4,)),
+            "bytes_u8": TensorInput("bytes_u8", raw_bytes, dtype="u8", shape=(4,)),
+            "ba_u8": TensorInput("ba_u8", raw_ba, dtype="u8", shape=(4,)),
+            "mv_c": TensorInput("mv_c", mv_contig, dtype="i32", shape=(2, 3)),
+            "mv_nc": TensorOutput("mv_nc", "buffer", "i32", (2, 3), np.asarray(mv_non_contig)),
+            "scalar": TensorInput("scalar", scalar_f32),
+            "empty2d": TensorInput("empty2d", empty_2d),
+        },
+    )
+    inputs, _ = io_safetensors.read_safetensors_raw(st_path)
+    by_name = {t.name: t for t in inputs}
+    assert by_name["contig"].data == contig_f32.tobytes(order="C")
+    assert by_name["non_contig"].data == non_contig_f32.tobytes(order="C")
+    assert by_name["bf16"].data == bf16_u2.tobytes(order="C")
+    assert by_name["bytes_u8"].data == raw_bytes
+    assert by_name["ba_u8"].data == bytes(raw_ba)
+    assert by_name["mv_c"].data == mv_contig.tobytes(order="C")
+    assert by_name["mv_nc"].data == mv_non_contig.tobytes(order="C")
+    assert by_name["scalar"].shape == () and by_name["scalar"].data == scalar_f32.tobytes(order="C")
+    assert by_name["empty2d"].shape == (0, 4) and by_name["empty2d"].data == b""
+
+    # 2. export_step_to_safetensors uses read_weights fast path for derived/master/buffer
+    s = SeriesStore.create(tmp_path / "p6_export", segment_steps=4)
+    w_t = torch.linspace(-1.0, 1.0, 32, dtype=torch.float32)
+    d_t = w_t.to(torch.bfloat16)
+    m_t = torch.zeros(32, dtype=torch.float32)
+    v_t = torch.ones(32, dtype=torch.float32) * 1e-3
+    adapters.ingest_torch_checkpoint(
+        s,
+        0,
+        {("w", "master"): w_t, ("w", "derived"): d_t, ("w", "m"): m_t, ("w", "v"): v_t},
+    )
+
+    before = s.metrics().blocks_decoded
+    exp_der = io_safetensors.export_step_to_safetensors(
+        s, 0, tmp_path / "exp_der.safetensors", tensor_class="derived"
+    )
+    assert s.metrics().blocks_decoded - before == 2
+    with safe_open(str(exp_der), framework="pt", device="cpu") as sf:
+        assert list(sf.keys()) == ["w"]
+        assert torch.equal(sf.get_tensor("w").view(torch.uint16), d_t.view(torch.uint16))
+
+    exp_m = io_safetensors.export_step_to_safetensors(
+        s, 0, tmp_path / "exp_m.safetensors", tensor_class="m"
+    )
+    with safe_open(str(exp_m), framework="pt", device="cpu") as sf:
+        assert list(sf.keys()) == ["w"]
+        assert torch.equal(sf.get_tensor("w"), m_t)
+
+    # 3. adapters.to_torch_tensor normalizes big-endian bf16 and caches torch/dtype_map safely
+    be_u16 = np.array([0x3F80, 0x8000, 0x7FC1], dtype=">u2")
+    be_out = TensorOutput("be", "derived", "bf16", (3,), be_u16)
+    t_be = adapters.to_torch_tensor(be_out)
+    assert t_be.dtype == torch.bfloat16
+    assert torch.equal(t_be.view(torch.uint16), torch.tensor([0x3F80, 0x8000, 0x7FC1], dtype=torch.uint16))
+    for _ in range(3):
+        ti = adapters.from_torch_tensor("rep", torch.arange(4, dtype=torch.float32))
+        assert ti.dtype == "f32"

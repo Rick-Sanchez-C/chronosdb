@@ -507,6 +507,15 @@ impl PySeriesStore {
             let tc = parse_tensor_class(&tc_s)?;
             let dt = parse_dtype(&dt_s)?;
             let expected_bytes = checked_expected_bytes(&name, dt, &shape)?;
+            {
+                let buf = acquire_pinned_read_buffer(&data_obj)?;
+                if buf.len() != expected_bytes {
+                    return Err(PyValueError::new_err(format!(
+                        "tensor '{name}' ({tc_s}, {dt_s}, shape={shape:?}) expected {expected_bytes} bytes, got {}",
+                        buf.len()
+                    )));
+                }
+            }
             metas.push(TensorBatchMeta {
                 name,
                 tensor_class: tc,
@@ -708,14 +717,20 @@ impl PySeriesStore {
         Self::step_data_to_py(py, step_data)
     }
 
+    #[pyo3(signature = (step_ids, tensor_class=None))]
     pub fn read_weights(
         &self,
         py: Python<'_>,
         step_ids: Vec<u64>,
+        tensor_class: Option<&str>,
     ) -> PyResult<Vec<(u64, Vec<RawTensorTuple>)>> {
+        let tc = match tensor_class {
+            Some(s) => Some(parse_tensor_class(s)?),
+            None => None,
+        };
         let store = Arc::clone(&self.inner);
         let rows = py
-            .detach(|| store.read_weights(&step_ids))
+            .detach(|| store.read_weights_filtered(&step_ids, tc))
             .map_err(map_chronos_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for (sid, tensors) in rows {
