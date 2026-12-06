@@ -263,6 +263,54 @@ def _rne_f64_to_bf16_u16(arr_f64: np.ndarray) -> np.ndarray:
     return out
 
 
+def _rne_f64_to_fp16_u16(arr_f64: np.ndarray) -> np.ndarray:
+    """Strict IEEE-754 RNE directly from float64 bits to float16 uint16 (no f32 double rounding)."""
+    bits = np.ascontiguousarray(arr_f64, dtype=np.float64).view(np.uint64)
+    sign = ((bits >> 48) & np.uint64(0x8000)).astype(np.uint16)
+    exp = ((bits >> 52) & np.uint64(0x7FF)).astype(np.int32)
+    mant = bits & np.uint64(0x000F_FFFF_FFFF_FFFF)
+
+    out = np.empty(bits.shape, dtype=np.uint16)
+    flat_sign = sign.ravel()
+    flat_exp = exp.ravel()
+    flat_mant = mant.ravel()
+    flat_out = out.ravel()
+
+    is_special = flat_exp == 0x7FF
+    is_inf = is_special & (flat_mant == 0)
+    is_nan = is_special & (flat_mant != 0)
+    flat_out[is_inf] = flat_sign[is_inf] | np.uint16(0x7C00)
+    flat_out[is_nan] = flat_sign[is_nan] | np.uint16(0x7E00) | (flat_mant[is_nan] >> 42).astype(np.uint16)
+
+    h_exp = flat_exp - 1008
+    is_ovf = (~is_special) & (h_exp >= 31)
+    flat_out[is_ovf] = flat_sign[is_ovf] | np.uint16(0x7C00)
+
+    is_norm = (~is_special) & (h_exp >= 1) & (h_exp < 31)
+    if np.any(is_norm):
+        q = flat_mant[is_norm] >> 42
+        rem = flat_mant[is_norm] & np.uint64(0x0000_03FF_FFFF_FFFF)
+        half = np.uint64(1 << 41)
+        round_up = (rem > half) | ((rem == half) & ((q & 1) == 1))
+        h_bits = ((h_exp[is_norm].astype(np.uint32) << 10) | q.astype(np.uint32)) + round_up.astype(np.uint32)
+        flat_out[is_norm] = flat_sign[is_norm] | h_bits.astype(np.uint16)
+
+    is_under = (~is_special) & (h_exp < -10)
+    flat_out[is_under] = flat_sign[is_under]
+
+    is_sub = (~is_special) & (h_exp >= -10) & (h_exp <= 0)
+    if np.any(is_sub):
+        sig = np.uint64(1 << 52) | flat_mant[is_sub]
+        shift = (43 - h_exp[is_sub]).astype(np.uint64)
+        q = sig >> shift
+        half = np.uint64(1) << (shift - np.uint64(1))
+        rem = sig & ((np.uint64(1) << shift) - np.uint64(1))
+        round_up = (rem > half) | ((rem == half) & ((q & 1) == 1))
+        flat_out[is_sub] = flat_sign[is_sub] | (q + round_up.astype(np.uint64)).astype(np.uint16)
+
+    return out
+
+
 def test_average_steps_streaming_matches_fp64_reference(tmp_path: Path) -> None:
     series_dir = tmp_path / "avg_series"
     rng = np.random.default_rng(99)
@@ -330,8 +378,9 @@ def test_average_steps_ten_step_zero_sum_bf16_bit_exact(tmp_path: Path) -> None:
     out_st = tmp_path / "avg10.safetensors"
     store.average_steps(list(range(10)), out_st, tensor_class="master")
     got = load_file(str(out_st))["w"]
-    ref = (sum(x.to(torch.float64) for x in tensors) / 10.0).to(torch.bfloat16)
-    assert torch.equal(got.view(torch.uint16), ref.view(torch.uint16))
+    ref_f64 = sum(x.to(torch.float64) for x in tensors) / 10.0
+    ref_u16 = _rne_f64_to_bf16_u16(ref_f64.numpy())
+    assert np.array_equal(got.view(torch.uint16).numpy(), ref_u16)
 
 
 def test_average_steps_weighted_multichunk_dtypes_and_errors(tmp_path: Path) -> None:
@@ -385,11 +434,12 @@ def test_average_steps_weighted_multichunk_dtypes_and_errors(tmp_path: Path) -> 
     ref_bf16_f64 = sum(w * t.to(torch.float64) for w, t in zip(weights, bf16_steps)) / w_sum
     ref_bf16_u16 = _rne_f64_to_bf16_u16(ref_bf16_f64.numpy())
     ref_f32 = (sum(w * t.to(torch.float64) for w, t in zip(weights, f32_steps)) / w_sum).to(torch.float32)
-    ref_f16 = (sum(w * t.to(torch.float64) for w, t in zip(weights, f16_steps)) / w_sum).to(torch.float16)
+    ref_f16_f64 = sum(w * t.to(torch.float64) for w, t in zip(weights, f16_steps)) / w_sum
+    ref_f16_u16 = _rne_f64_to_fp16_u16(ref_f16_f64.numpy())
     ref_f64 = sum(w * t for w, t in zip(weights, f64_steps)) / w_sum
     assert np.array_equal(loaded["w_bf16"].view(torch.uint16).numpy(), ref_bf16_u16)
     assert torch.allclose(loaded["w_f32"], ref_f32, atol=1e-6, rtol=0)
-    assert torch.equal(loaded["w_f16"].view(torch.uint16), ref_f16.view(torch.uint16))
+    assert np.array_equal(loaded["w_f16"].view(torch.uint16).numpy(), ref_f16_u16)
     assert torch.allclose(loaded["w_f64"], ref_f64, atol=1e-12, rtol=0)
     # Non-float integer tensor takes last step
     assert torch.equal(loaded["w_i32"], i32_steps[-1])
