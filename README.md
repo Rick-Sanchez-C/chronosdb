@@ -2,10 +2,47 @@
 
 Lossless checkpoint & controlled-lossy weight view binary storage engine (`CKMF`/`CKSG`/`CKCM`/`CKBK`/`CKVW`/`CKSU`/`CKSM`) for ML training, implemented in Rust with Python bindings via PyO3/Maturin.
 
+**[Documentation (Wiki)](https://github.com/Rick-Sanchez-C/chronosdb/wiki)** · **[Quickstart](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Quickstart)** · **[Integrations](#ecosystem-integrations)** · **[Python API](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Python-API-Reference)** · **[Benchmarks](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Benchmarks)** · **[PyPI](https://pypi.org/project/chronosdb/)**
+
+---
+
+## Installation
+
+ChronosDB requires **Python >= 3.12** and ships pre-built `abi3` wheels for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x64`). The only base runtime dependency is `numpy>=1.26`.
+
+```bash
+# Core storage engine (NumPy arrays)
+pip install chronosdb
+
+# With PyTorch & safetensors support (adapters, DCP, FSDP2, Megatron-Core)
+pip install "chronosdb[ml]"
+
+# With Hugging Face ecosystem (transformers, accelerate, huggingface_hub)
+pip install "chronosdb[hf]"
+
+# With LoRA / PEFT checkpointing
+pip install "chronosdb[peft]"
+
+# Or install all ML / Hugging Face extras together
+pip install "chronosdb[ml,hf,peft]"
+```
+
+Using [`uv`](https://docs.astral.sh/uv/):
+
+```bash
+uv add chronosdb
+# or with extras:
+uv add "chronosdb[ml,hf]"
+```
+
+For building from source and environment verification, see the [Installation and Setup](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Installation-and-Setup) guide in the Wiki.
+
+---
+
 ## Features
 
 - **Bit-exact checkpoint series (`SeriesStore`):** Temporal delta encoding (`SUB_PREV` / `SUB_KEYFRAME`), `ROTL1_BYTEPLANES` / `BYTEPLANES` + `zstd` compression, and exact `DERIVED_RNE` representation (`fp32 -> bf16`/`fp16` with sparse exceptions).
-- **Unified segment storage & WAL recovery:** Append-only WAL (`wal.log`), multi-section segment files (`sNNNNNN.seg`), schema registry (`manifest.bin`), CRC32C + xxh3_64 integrity checks, and crash recovery via `SeriesStore.open_recover(...)`.
+- **Unified segment storage & WAL recovery:** Append-only WAL (`wal.log`), multi-section segment files (`sNNNNNN.seg`), schema registry (`manifest.bin`), CRC32C + `xxh3_64` integrity checks, and crash recovery via `SeriesStore.open_recover(...)`.
 - **Two-phase async snapshot ingestion:** `ingest_step_async(...)` / `wait_async()` and `flush()` to overlap training compute with checkpoint serialization and disk writes.
 - **Selective & streaming reads:**
   - Full checkpoint restore (`read_step`)
@@ -13,7 +50,34 @@ Lossless checkpoint & controlled-lossy weight view binary storage engine (`CKMF`
   - Single-tensor longitudinal trajectories (`read_tensor_trajectory`)
   - Streaming checkpoint averaging / EMA (`average_steps`) and retention pruning (`prune_steps`)
 - **Controlled-lossy weight views & O(1) summaries:** Optional quantized weight views (`ViewConfig` / `read_view`) and per-tensor exact `f64` statistics + `v_hist` histograms (`TensorSummary` / `read_summary`).
-- **Python & ML ecosystem integration:** NumPy arrays, PyTorch tensors including bit-exact `bfloat16` (`chronosdb.adapters`), and `safetensors` (`chronosdb.io_safetensors`).
+- **Lightweight observability:** Lock-free atomic store metrics exposed via `store.metrics()` (`StoreMetrics`) for logging to W&B, TensorBoard, Prometheus, or OpenTelemetry.
+
+---
+
+## Ecosystem Integrations
+
+ChronosDB provides native integrations across PyTorch, distributed training frameworks, and the Hugging Face ecosystem:
+
+| Integration | Module | Extra | Guide |
+| :--- | :--- | :--- | :--- |
+| **PyTorch & Safetensors** | `chronosdb.adapters`, `chronosdb.io_safetensors` | `[ml]` | [PyTorch & Safetensors](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Integration-PyTorch-and-Safetensors) |
+| **PyTorch DCP** | `chronosdb.integrations.dcp` | `[ml]` | [PyTorch DCP](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Integration-PyTorch-DCP) |
+| **PyTorch FSDP2** | `chronosdb.integrations.fsdp2` | `[ml]` | [PyTorch FSDP2](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Integration-FSDP2) |
+| **Megatron-Core** | `chronosdb.integrations.megatron` | `[ml]` | [Megatron-Core](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Integration-Megatron-Core) |
+| **Hugging Face** (`Trainer`, `Accelerate`, `PEFT`, Hub, sharded `safetensors`) | `chronosdb.integrations.hf` | `[hf]` / `[peft]` | [Hugging Face](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Integration-Hugging-Face) |
+
+---
+
+## Documentation (Wiki)
+
+Full documentation lives in the **[ChronosDB GitHub Wiki](https://github.com/Rick-Sanchez-C/chronosdb/wiki)**:
+
+- **Getting Started:** [Home](https://github.com/Rick-Sanchez-C/chronosdb/wiki) · [When to Use ChronosDB](https://github.com/Rick-Sanchez-C/chronosdb/wiki/When-to-Use-ChronosDB) · [Installation and Setup](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Installation-and-Setup) · [Quickstart](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Quickstart)
+- **Architecture & Durability:** [Architecture Overview](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Architecture-Overview) · [Compression and Encoding](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Compression-and-Encoding) · [Storage Engine and Durability](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Storage-Engine-and-Durability)
+- **Workflows & Performance:** [Async Checkpointing & Tuning](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Async-Checkpointing-and-Performance-Tuning) · [Forensics, Summaries & Views](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Forensics-Summaries-and-Weight-Views) · [Lifecycle: Pruning & Averaging](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Lifecycle-Pruning-and-Checkpoint-Averaging)
+- **Reference & Benchmarks:** [Python API Reference](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Python-API-Reference) · [Binary Format Specification](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Binary-Format-Specification) · [Benchmarks (GCP B1–B8)](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Benchmarks) · [Troubleshooting & FAQ](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Troubleshooting-and-FAQ)
+
+---
 
 ## Repository Layout
 
@@ -26,10 +90,14 @@ chronosdb/
 │   └── chronosdb-py/           # PyO3 extension module (`chronosdb._core`)
 ├── python/
 │   └── chronosdb/              # Python package (SeriesStore, types, adapters, safetensors IO)
+│       └── integrations/       # PyTorch DCP, FSDP2, Megatron-Core, and Hugging Face integrations
+├── docs/wiki/                  # Source Markdown for the GitHub Wiki
 └── tests/                      # Python integration tests & pytest-benchmark suite
 ```
 
-## Build & Test
+---
+
+## Building from Source & Testing
 
 ### Prerequisites
 
@@ -40,11 +108,11 @@ chronosdb/
 ### Rust core
 
 ```bash
-cargo test --workspace
+cargo nextest run --workspace
 cargo bench -p chronosdb-core
 
 # Optional local coverage (limited to chronosdb-core; requires llvm-tools-preview + cargo-llvm-cov)
-cargo llvm-cov -p chronosdb-core --summary-only
+cargo llvm-cov nextest -p chronosdb-core --summary-only
 ```
 
 ### Python extension & tests
@@ -61,6 +129,10 @@ To run the low-level Python micro-benchmarks (`tests/benchmarks/test_low_level_b
 uv run pytest -m benchmark
 ```
 
+See [Contributing & Development](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Contributing-and-Development) for full development guidelines.
+
+---
+
 ## License
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
+Licensed under the Apache License, Version 2.0. See [LICENSE](https://github.com/Rick-Sanchez-C/chronosdb/blob/main/LICENSE) and [NOTICE](https://github.com/Rick-Sanchez-C/chronosdb/blob/main/NOTICE) for details.
