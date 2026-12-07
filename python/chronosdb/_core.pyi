@@ -13,6 +13,7 @@ __all__ = [
     "ChronosIoError",
     "ChronosStateError",
     "PySeriesStore",
+    "_SealedPinnedBuffer",
     "available_host_ram_bytes",
     "available_ram_per_rank_bytes",
     "local_world_size",
@@ -39,6 +40,15 @@ def local_world_size() -> int: ...
 
 type _RawTensorTuple = tuple[str, str, str, list[int], np.ndarray[Any, Any]]
 type _RawTensorArg = tuple[str, str, str, list[int], Any]
+
+@final
+class _SealedPinnedBuffer:
+    def __new__(cls, buffer: Any, pool: Any = None, handle: Any = None) -> Self: ...
+    def release(self) -> None: ...
+    @property
+    def nbytes(self) -> int: ...
+    @property
+    def consumed(self) -> bool: ...
 
 @final
 class PySeriesStore:
@@ -138,6 +148,13 @@ class PySeriesStore:
         entries: list[tuple[str, str, str, list[int], int, int]],
         small_records: list[tuple[str, Any]] | None = None,
     ) -> int: ...
+    def ingest_multi_file_ranges(
+        self,
+        step_id: int,
+        paths: list[str | PathLike[str]],
+        entries: list[tuple[str, str, str, list[int], int, int, int]],
+        small_records: list[tuple[str, Any]] | None = None,
+    ) -> int: ...
     def async_staging_pool_stats(self) -> dict[str, int]: ...
     def wait_async(self) -> None: ...
     def diagnostics(self) -> list[dict[str, Any]]: ...
@@ -173,6 +190,21 @@ class PySeriesStore:
         tensor_name: str,
         elem_start: int,
         elem_end: int,
+        tensor_class: str = "master",
+    ) -> tuple[str, list[int], np.ndarray[Any, Any]]: ...
+    def read_small_records(self, step_id: int) -> list[tuple[str, bytes]]: ...
+    def list_step_tensors(self, step_id: int) -> list[dict[str, Any]]: ...
+    def read_tensors(
+        self,
+        step_id: int,
+        keys: list[tuple[str, str]],
+    ) -> list[_RawTensorTuple]: ...
+    def read_tensor_nd_slice(
+        self,
+        step_id: int,
+        tensor_name: str,
+        offsets: list[int],
+        lengths: list[int],
         tensor_class: str = "master",
     ) -> tuple[str, list[int], np.ndarray[Any, Any]]: ...
     def prune_steps(self, keep_step_ids: list[int]) -> dict[str, Any]: ...

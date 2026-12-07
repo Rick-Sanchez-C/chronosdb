@@ -34,9 +34,9 @@ pub use segment::{
 };
 pub use series::{
     AverageReport, BatchTensorProvider, CacheBudget, ConfigWarning, ConfigWarningKind,
-    FileRangeSpec, PruneReport, RecoveryReport, SeriesConfig, SeriesStore, SharedTensorInput,
-    StepData, StorageBreakdown, StoreMetrics, TensorBatchMeta, TensorBytes, TensorInput,
-    VerifyReport, ViewOutput, WarningSeverity, DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES,
+    FileRangeSpec, MultiFileRangeSpec, PruneReport, RecoveryReport, SeriesConfig, SeriesStore,
+    SharedTensorInput, StepData, StorageBreakdown, StoreMetrics, TensorBatchMeta, TensorBytes,
+    TensorInput, VerifyReport, ViewOutput, WarningSeverity, DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES,
     DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT, DEFAULT_ASYNC_STAGING_POOL_BYTES,
     DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF, DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES,
     DEFAULT_MAX_EXACT_PREV_CACHE_BYTES, DEFAULT_MAX_KEYFRAME_SPAN, DEFAULT_MAX_VIEW_CACHE_BYTES,

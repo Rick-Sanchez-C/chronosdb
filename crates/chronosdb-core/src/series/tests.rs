@@ -54,6 +54,28 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     }
 
     #[test]
+    fn priority_cache_can_accept_matches_pin_same_priority_and_lru() {
+        let mut pinned = PriorityByteLruCache::new_scan_resistant(20);
+        assert!(pinned.can_accept_with_priority(&1u32, 0, 10));
+        assert_eq!(pinned.insert_with_priority(1u32, 0, 10, vec![1u8; 10]), (true, 0));
+        assert!(pinned.can_accept_with_priority(&2u32, 0, 10));
+        assert_eq!(pinned.insert_with_priority(2u32, 0, 10, vec![2u8; 10]), (true, 0));
+
+        // Same-priority incoming key 3 cannot evict pinned key 1 or 2
+        assert!(!pinned.can_accept_with_priority(&3u32, 0, 10));
+        // Updating existing key 1 with same size fits because key 1's existing bytes are freed
+        assert!(pinned.can_accept_with_priority(&1u32, 0, 10));
+        assert!(!pinned.can_accept_with_priority(&1u32, 0, 15));
+
+        // Lower-priority key 4 (priority 1) can be evicted by higher-priority key 5 (priority 0)
+        assert_eq!(pinned.insert_with_priority(1u32, 0, 10, vec![1u8; 10]), (true, 0));
+        pinned.remove(&2u32);
+        assert_eq!(pinned.insert_with_priority(4u32, 1, 10, vec![4u8; 10]), (true, 0));
+        assert!(pinned.can_accept_with_priority(&5u32, 0, 10));
+        assert!(!pinned.can_accept_with_priority(&6u32, 1, 10));
+    }
+
+    #[test]
     fn series_v2_wal_flush_reopen_append_view_and_summary_end_to_end() {
         let dir = temp_dir("e2e");
         let mut cfg = SeriesConfig {
@@ -2030,5 +2052,236 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
             diags.iter().any(|w| w.code == "staging_pool_oom_risk" && w.severity == WarningSeverity::Resource),
             "expected staging_pool_oom_risk in diagnostics, got: {diags:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase0_read_small_list_selective_nd_slice_and_multi_file_ranges() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = temp_dir("phase0_primitives");
+        let store_dir = dir.join("store");
+        let store = SeriesStore::create(&store_dir, SeriesConfig::default()).unwrap();
+
+        // Multi-chunk 2D/3D/4D tensors + Derived RNE + SmallRecords
+        let rows = 300usize;
+        let cols = 256usize; // 76,800 elems > 65,536 -> 2 chunks
+        let mut w0_f32 = Vec::with_capacity(rows * cols * 4);
+        let mut w0_bf16 = Vec::with_capacity(rows * cols * 2);
+        for i in 0..(rows * cols) {
+            let val = ((i % 97) as f32 - 48.0) * 0.03125;
+            w0_f32.extend_from_slice(&val.to_le_bytes());
+            let bf = crate::derived::rne_f32_to_bf16(val.to_bits());
+            w0_bf16.extend_from_slice(&bf.to_le_bytes());
+        }
+        let t3d: Vec<u8> = (0..(4 * 6 * 8)).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let t4d: Vec<u8> = (0..(2 * 3 * 4 * 5))
+            .flat_map(|i| ((i as i16) * 3).to_le_bytes())
+            .collect();
+
+        store
+            .ingest_step(
+                0,
+                &[
+                    TensorInput {
+                        name: "mat".to_string(),
+                        tensor_class: TensorClass::Master,
+                        dtype: DType::F32,
+                        shape: vec![rows as u64, cols as u64],
+                        data: w0_f32.clone(),
+                    },
+                    TensorInput {
+                        name: "mat".to_string(),
+                        tensor_class: TensorClass::Derived,
+                        dtype: DType::BF16,
+                        shape: vec![rows as u64, cols as u64],
+                        data: w0_bf16.clone(),
+                    },
+                    TensorInput {
+                        name: "t3d".to_string(),
+                        tensor_class: TensorClass::Master,
+                        dtype: DType::F32,
+                        shape: vec![4, 6, 8],
+                        data: t3d.clone(),
+                    },
+                    TensorInput {
+                        name: "t4d".to_string(),
+                        tensor_class: TensorClass::Buffer,
+                        dtype: DType::I16,
+                        shape: vec![2, 3, 4, 5],
+                        data: t4d.clone(),
+                    },
+                ],
+                &[SmallRecord {
+                    step_id: 0,
+                    name: "meta".to_string(),
+                    data: b"{\"step\":0}".to_vec(),
+                }],
+            )
+            .unwrap();
+        store.flush().unwrap();
+
+        // 1. read_small_records & list_step_tensors
+        let smalls = store.read_small_records(0).unwrap();
+        assert_eq!(smalls.len(), 1);
+        assert_eq!(smalls[0].name, "meta");
+        assert_eq!(smalls[0].data, b"{\"step\":0}");
+
+        let schemas = store.list_step_tensors(0).unwrap();
+        assert_eq!(schemas.len(), 4);
+
+        // 2. read_tensors selecting ONLY Derived without Master (verifies fallback fix)
+        let sel = store
+            .read_tensors(
+                0,
+                &[
+                    ("t4d".to_string(), TensorClass::Buffer),
+                    ("mat".to_string(), TensorClass::Derived),
+                ],
+            )
+            .unwrap();
+        assert_eq!(sel.len(), 2);
+        assert_eq!(sel[0].name, "t4d");
+        assert_eq!(sel[0].data, t4d);
+        assert_eq!(sel[1].name, "mat");
+        assert_eq!(sel[1].tensor_class, TensorClass::Derived);
+        assert_eq!(sel[1].data, w0_bf16);
+
+        // 3. read_tensor_nd_slice across chunk boundary on Derived BF16 (2D column slice)
+        let (dt, sl_shape, sl_bytes) = store
+            .read_tensor_nd_slice(0, "mat", TensorClass::Derived, &[240, 100], &[30, 50])
+            .unwrap();
+        assert_eq!(dt, DType::BF16);
+        assert_eq!(sl_shape, vec![30, 50]);
+        let mut expected_2d = Vec::with_capacity(30 * 50 * 2);
+        for r in 240..270 {
+            let row_off = (r * cols + 100) * 2;
+            expected_2d.extend_from_slice(&w0_bf16[row_off..row_off + 50 * 2]);
+        }
+        assert_eq!(sl_bytes, expected_2d);
+
+        // 4. 3D & 4D slices
+        let (_, s3, b3) = store
+            .read_tensor_nd_slice(0, "t3d", TensorClass::Master, &[1, 2, 3], &[2, 3, 4])
+            .unwrap();
+        assert_eq!(s3, vec![2, 3, 4]);
+        let mut exp3 = Vec::new();
+        for i0 in 1..3 {
+            for i1 in 2..5 {
+                for i2 in 3..7 {
+                    let off = ((i0 * 6 + i1) * 8 + i2) * 4;
+                    exp3.extend_from_slice(&t3d[off..off + 4]);
+                }
+            }
+        }
+        assert_eq!(b3, exp3);
+
+        let (_, s4, b4) = store
+            .read_tensor_nd_slice(0, "t4d", TensorClass::Buffer, &[0, 1, 2, 1], &[2, 1, 2, 3])
+            .unwrap();
+        assert_eq!(s4, vec![2, 1, 2, 3]);
+        let mut exp4 = Vec::new();
+        for i0 in 0..2 {
+            for i1 in 1..2 {
+                for i2 in 2..4 {
+                    for i3 in 1..4 {
+                        let off = (((i0 * 3 + i1) * 4 + i2) * 5 + i3) * 2;
+                        exp4.extend_from_slice(&t4d[off..off + 2]);
+                    }
+                }
+            }
+        }
+        assert_eq!(b4, exp4);
+
+        // 5. MultiFileRangeBatchProvider
+        let f0 = dir.join("shard0.bin");
+        let f1 = dir.join("shard1.bin");
+        let mut b_f0 = vec![0xAAu8; 32];
+        b_f0.extend_from_slice(&t3d);
+        let mut b_f1 = vec![0xBBu8; 16];
+        b_f1.extend_from_slice(&t4d);
+        fs::write(&f0, &b_f0).unwrap();
+        fs::write(&f1, &b_f1).unwrap();
+
+        let multi_specs = vec![
+            MultiFileRangeSpec {
+                meta: TensorBatchMeta {
+                    name: "t3d".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![4, 6, 8],
+                    expected_bytes: t3d.len(),
+                },
+                file_idx: 0,
+                file_offset: 32,
+            },
+            MultiFileRangeSpec {
+                meta: TensorBatchMeta {
+                    name: "t4d".to_string(),
+                    tensor_class: TensorClass::Buffer,
+                    dtype: DType::I16,
+                    shape: vec![2, 3, 4, 5],
+                    expected_bytes: t4d.len(),
+                },
+                file_idx: 1,
+                file_offset: 16,
+            },
+        ];
+        store
+            .ingest_step_from_multi_file_ranges(1, &[f0, f1], multi_specs, &[])
+            .unwrap();
+        let got1 = store
+            .read_tensors(
+                1,
+                &[
+                    ("t3d".to_string(), TensorClass::Master),
+                    ("t4d".to_string(), TensorClass::Buffer),
+                ],
+            )
+            .unwrap();
+        assert_eq!(got1[0].data, t3d);
+        assert_eq!(got1[1].data, t4d);
+
+        // 6. PinnedExternal drops promptly without leaking into exact_prev_cache
+        struct DropTracker {
+            data: Vec<u8>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl AsRef<[u8]> for DropTracker {
+            fn as_ref(&self) -> &[u8] {
+                &self.data
+            }
+        }
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pinned_tb = TensorBytes::from_pinned_external(DropTracker {
+            data: t3d.clone(),
+            dropped: Arc::clone(&dropped),
+        });
+        store
+            .ingest_step_async_shared(
+                2,
+                vec![SharedTensorInput {
+                    name: "t3d".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![4, 6, 8],
+                    data: pinned_tb,
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+        store.wait_async().unwrap();
+        assert!(dropped.load(Ordering::SeqCst), "PinnedExternal was retained in cache or leaked");
+        let got2 = store
+            .read_tensors(2, &[("t3d".to_string(), TensorClass::Master)])
+            .unwrap();
+        assert_eq!(got2[0].data, t3d);
+
         let _ = fs::remove_dir_all(&dir);
     }

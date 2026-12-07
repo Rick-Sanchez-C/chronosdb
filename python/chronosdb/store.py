@@ -477,6 +477,58 @@ class SeriesStore:
             array=arr,
         )
 
+    def read_small_records(self, step_id: int) -> dict[str, bytes]:
+        """Reads only `SmallRecord` (`CKSM`) entries for `step_id` without decoding tensor blocks."""
+        return dict(self._core.read_small_records(int(step_id)))
+
+    def list_step_tensors(self, step_id: int) -> list[TensorSpec]:
+        """Returns schema entries for all tensors present at `step_id` without decoding payloads."""
+        return [
+            TensorSpec(
+                name=entry["name"],
+                tensor_class=entry["tensor_class"],
+                dtype=entry["dtype"],
+                shape=tuple(entry["shape"]),
+            )
+            for entry in self._core.list_step_tensors(int(step_id))
+        ]
+
+    def read_tensors(
+        self,
+        step_id: int,
+        keys: Sequence[tuple[str, str]],
+    ) -> list[TensorOutput]:
+        """Selectively decodes `(name, tensor_class)` entries at `step_id` sharing `Master` blocks."""
+        norm_keys = [(str(name), normalize_tensor_class(tc)) for name, tc in keys]
+        raw_items = self._core.read_tensors(int(step_id), norm_keys)
+        return [_tuple_to_output(t) for t in raw_items]
+
+    def read_tensor_nd_slice(
+        self,
+        step_id: int,
+        tensor_name: str,
+        offsets: Sequence[int],
+        lengths: Sequence[int],
+        *,
+        tensor_class: str = "master",
+    ) -> TensorOutput:
+        """Reads an arbitrary N-D sub-box `[offsets[d] .. offsets[d] + lengths[d])` via chunk-selective decoding."""
+        tc = normalize_tensor_class(tensor_class)
+        dt, sl_shape, arr = self._core.read_tensor_nd_slice(
+            int(step_id),
+            tensor_name,
+            [int(o) for o in offsets],
+            [int(ln) for ln in lengths],
+            tensor_class=tc,
+        )
+        return TensorOutput(
+            name=tensor_name,
+            tensor_class=tc,
+            dtype=dt,
+            shape=tuple(sl_shape),
+            array=arr,
+        )
+
     def prune_steps(self, keep_step_ids: Sequence[int]) -> PruneReport:
         rep = self._core.prune_steps([int(s) for s in keep_step_ids])
         return PruneReport(

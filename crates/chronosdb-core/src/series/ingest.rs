@@ -208,6 +208,18 @@ impl SeriesStore {
         self.ingest_step_streaming(step_id, &mut provider, small_records)
     }
 
+    /// Streams one checkpoint step directly from multiple files' byte ranges in bounded `<= 96 MiB` `pread` batches.
+    pub fn ingest_step_from_multi_file_ranges(
+        &self,
+        step_id: u64,
+        paths: &[std::path::PathBuf],
+        specs: Vec<MultiFileRangeSpec>,
+        small_records: &[SmallRecord],
+    ) -> Result<usize> {
+        let mut provider = MultiFileRangeBatchProvider::open(paths, specs)?;
+        self.ingest_step_streaming(step_id, &mut provider, small_records)
+    }
+
     pub(super) fn ingest_step_shared_no_wait(
         &self,
         step_id: u64,
@@ -231,6 +243,9 @@ impl SeriesStore {
         small_records: &[SmallRecord],
     ) -> Result<usize> {
         let ingest_start = Instant::now();
+        // Declared BEFORE `ws` so Rust's reverse-declaration drop order guarantees any external
+        // pinned Python owners are dropped strictly AFTER `write_state` is unlocked.
+        let mut deferred_drops: Vec<TensorBytes> = Vec::new();
         let mut ws = self.write_state.lock().map_err(|_| {
             ChronosError::InvalidState("write_state mutex poisoned".to_string())
         })?;
@@ -383,6 +398,7 @@ impl SeriesStore {
                 small_records,
                 working_manifest,
                 &master_by_name,
+                &mut deferred_drops,
             )
         } else {
             self.ingest_step_to_wal(
@@ -393,6 +409,7 @@ impl SeriesStore {
                 &tensor_ids,
                 small_records,
                 &master_by_name,
+                &mut deferred_drops,
             )
         };
         let out = match res {
@@ -419,6 +436,8 @@ impl SeriesStore {
             ws.exact_prev_cache.used_bytes() as u64,
             ws.view_prev_cache.used_bytes() as u64,
         );
+        drop(ws);
+        drop(deferred_drops);
         out
     }
 
@@ -974,7 +993,9 @@ impl SeriesStore {
         pred_mode: PredMode,
         chain_depth: u8,
         skip_cache: bool,
+        deferred_drops: &mut Vec<TensorBytes>,
     ) {
+        let mut pinned_to_defer: Option<TensorBytes> = None;
         if !skip_cache {
             if pred_mode == PredMode::None {
                 ws.last_keyframe.insert(tid, (step_id, 0));
@@ -986,21 +1007,58 @@ impl SeriesStore {
             if should_cache {
                 let prio = class_cache_priority(m.tensor_class);
                 let byte_len = raw_arc.len();
-                let (_, evicted) = ws.exact_prev_cache.insert_with_priority(
-                    tid,
-                    prio,
-                    byte_len,
-                    ExactCacheItem {
-                        step_id,
-                        chain_depth,
-                        raw_bytes: raw_arc,
-                    },
-                );
-                metrics.add_exact_cache_evictions(evicted);
+                if raw_arc.is_pinned_external() {
+                    if ws.exact_prev_cache.can_accept_with_priority(&tid, prio, byte_len) {
+                        // Copy pinned external buffer to pageable Vec on background Rust thread so
+                        // `mlock` host slots return promptly to `PinnedBufferPool`.
+                        let copied = TensorBytes::from_vec(raw_arc.as_slice().to_vec());
+                        pinned_to_defer = Some(raw_arc);
+                        let (_, evicted) = ws.exact_prev_cache.insert_with_priority(
+                            tid,
+                            prio,
+                            byte_len,
+                            ExactCacheItem {
+                                step_id,
+                                chain_depth,
+                                raw_bytes: copied,
+                            },
+                        );
+                        metrics.add_exact_cache_evictions(evicted);
+                    } else {
+                        ws.exact_prev_cache.remove(&tid);
+                        pinned_to_defer = Some(raw_arc);
+                    }
+                } else {
+                    let (_, evicted) = ws.exact_prev_cache.insert_with_priority(
+                        tid,
+                        prio,
+                        byte_len,
+                        ExactCacheItem {
+                            step_id,
+                            chain_depth,
+                            raw_bytes: raw_arc,
+                        },
+                    );
+                    metrics.add_exact_cache_evictions(evicted);
+                }
+            } else if raw_arc.is_pinned_external() {
+                pinned_to_defer = Some(raw_arc);
             }
+        } else if raw_arc.is_pinned_external() {
+            pinned_to_defer = Some(raw_arc);
+        }
+        if let Some(p) = pinned_to_defer {
+            deferred_drops.push(p);
         }
         ws.last_saved
             .insert((m.name.clone(), m.tensor_class), (step_id, tid));
+    }
+
+    #[inline]
+    fn defer_pinned_bytes(bytes: TensorBytes, deferred_drops: &mut Vec<TensorBytes>) {
+        if bytes.is_pinned_external() {
+            deferred_drops.push(bytes);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1014,6 +1072,7 @@ impl SeriesStore {
         small_records: &[SmallRecord],
         master_by_name: &HashMap<&str, (usize, u32)>,
         orig_wal_len: u64,
+        deferred_drops: &mut Vec<TensorBytes>,
     ) -> Result<(u64, usize, IngestBlockCounts, WalCommittedStep)> {
         let exact_zstd_level = i32::from(ws.config.exact_zstd_level);
 
@@ -1041,28 +1100,30 @@ impl SeriesStore {
                 ChronosError::InvalidState("state lock poisoned".to_string())
             })?;
             for batch in batches {
-                let extracted =
+                let mut scope = DeferredBatchScope::new(deferred_drops);
+                scope.extracted =
                     Self::extract_batch_map(provider, &batch, metas, master_by_name, true)?;
-                let jobs = Self::prepare_batch_jobs(
+                scope.jobs = Self::prepare_batch_jobs(
                     ws,
                     &st,
                     &self.metrics,
                     &batch,
                     metas,
-                    &extracted,
+                    &scope.extracted,
                     tensor_ids,
                     master_by_name,
                     true,
                     true,
                 )?;
-                let encoded = jobs
+                let encoded = scope
+                    .jobs
                     .par_iter()
                     .map(|job| Self::encode_tensor_job(&st, step_id, job, true))
                     .collect::<Result<Vec<BatchEncodedOutput>>>()?;
 
-                for (job, item) in jobs.into_iter().zip(encoded) {
-                    let t = job.meta;
-                    let tid = job.tid;
+                for (job_idx, item) in encoded.into_iter().enumerate() {
+                    let t = scope.jobs[job_idx].meta;
+                    let tid = scope.jobs[job_idx].tid;
                     if let Some(ex) = item.exact {
                         let block_len = ex.block_bytes.len() as u64;
                         ws.wal_file.write_all(&ex.block_bytes)?;
@@ -1087,17 +1148,25 @@ impl SeriesStore {
                         });
                         cursor += block_len;
 
+                        let job_data = std::mem::replace(
+                            &mut scope.jobs[job_idx].data,
+                            TensorBytes::from_vec(Vec::new()),
+                        );
                         Self::commit_exact_cache_update(
                             ws,
                             &self.metrics,
                             step_id,
                             t,
-                            job.data,
+                            job_data,
                             tid,
                             ex.pred_mode,
                             ex.chain_depth,
                             ex.skip_cache,
+                            scope.deferred,
                         );
+                        if let Some((master_b, _)) = scope.jobs[job_idx].derived_pair.take() {
+                            Self::defer_pinned_bytes(master_b, scope.deferred);
+                        }
 
                         if let Some(acc) = ex.summary_acc {
                             master_order.push(t.name.as_str());
@@ -1108,6 +1177,15 @@ impl SeriesStore {
                         }
                         if let Some(vs) = ex.v_stats {
                             v_stats_by_name.insert(t.name.as_str(), vs);
+                        }
+                    } else {
+                        let job_data = std::mem::replace(
+                            &mut scope.jobs[job_idx].data,
+                            TensorBytes::from_vec(Vec::new()),
+                        );
+                        Self::defer_pinned_bytes(job_data, scope.deferred);
+                        if let Some((master_b, _)) = scope.jobs[job_idx].derived_pair.take() {
+                            Self::defer_pinned_bytes(master_b, scope.deferred);
                         }
                     }
 
@@ -1232,6 +1310,7 @@ impl SeriesStore {
         tensor_ids: &[u32],
         small_records: &[SmallRecord],
         master_by_name: &HashMap<&str, (usize, u32)>,
+        deferred_drops: &mut Vec<TensorBytes>,
     ) -> Result<(usize, IngestBlockCounts)> {
         let orig_wal_len = ws.wal_len;
         let write_res = self.write_step_records_to_wal(
@@ -1243,6 +1322,7 @@ impl SeriesStore {
             small_records,
             master_by_name,
             orig_wal_len,
+            deferred_drops,
         );
         let (cursor, total_written, block_counts, wal_step) = match write_res {
             Ok(res) => res,
@@ -1292,6 +1372,7 @@ impl SeriesStore {
         small_records: &[SmallRecord],
         mut next_manifest: SeriesManifest,
         master_by_name: &HashMap<&str, (usize, u32)>,
+        deferred_drops: &mut Vec<TensorBytes>,
     ) -> Result<(usize, IngestBlockCounts)> {
         let has_wal_steps = {
             let st = self.state.read().map_err(|_| {
@@ -1338,31 +1419,34 @@ impl SeriesStore {
                 .map(|(i, _)| i)
                 .collect();
             for batch in partition_index_batches(&view_indices, metas, master_by_name, false) {
-                let extracted =
+                let mut scope = DeferredBatchScope::new(deferred_drops);
+                scope.extracted =
                     Self::extract_batch_map(provider, &batch, metas, master_by_name, false)?;
-                let jobs = Self::prepare_batch_jobs(
+                scope.jobs = Self::prepare_batch_jobs(
                     ws,
                     &st,
                     &self.metrics,
                     &batch,
                     metas,
-                    &extracted,
+                    &scope.extracted,
                     tensor_ids,
                     master_by_name,
                     false,
                     true,
                 )?;
-                let encoded = jobs
+                let encoded = scope
+                    .jobs
                     .par_iter()
                     .map(|job| Self::encode_tensor_job(&st, step_id, job, false))
                     .collect::<Result<Vec<BatchEncodedOutput>>>()?;
-                for (job, item) in jobs.into_iter().zip(encoded) {
+                for (job_idx, item) in encoded.into_iter().enumerate() {
+                    let tid = scope.jobs[job_idx].tid;
                     if let Some((ref_step_or_max, units_since_kf, view_bytes, w_hat)) = item.view
                     {
-                        writer.write_view(job.tid, ref_step_or_max, &view_bytes)?;
+                        writer.write_view(tid, ref_step_or_max, &view_bytes)?;
                         let sz = w_hat.len() * 4;
                         ws.view_prev_cache.insert(
-                            job.tid,
+                            tid,
                             sz,
                             ViewCacheItem {
                                 step_id,
@@ -1370,6 +1454,14 @@ impl SeriesStore {
                                 w_hat,
                             },
                         );
+                    }
+                    let job_data = std::mem::replace(
+                        &mut scope.jobs[job_idx].data,
+                        TensorBytes::from_vec(Vec::new()),
+                    );
+                    Self::defer_pinned_bytes(job_data, scope.deferred);
+                    if let Some((master_b, _)) = scope.jobs[job_idx].derived_pair.take() {
+                        Self::defer_pinned_bytes(master_b, scope.deferred);
                     }
                 }
             }
@@ -1382,28 +1474,30 @@ impl SeriesStore {
                 .map(|(i, _)| i)
                 .collect();
             for batch in partition_index_batches(&weight_indices, metas, master_by_name, true) {
-                let extracted =
+                let mut scope = DeferredBatchScope::new(deferred_drops);
+                scope.extracted =
                     Self::extract_batch_map(provider, &batch, metas, master_by_name, true)?;
-                let jobs = Self::prepare_batch_jobs(
+                scope.jobs = Self::prepare_batch_jobs(
                     ws,
                     &st,
                     &self.metrics,
                     &batch,
                     metas,
-                    &extracted,
+                    &scope.extracted,
                     tensor_ids,
                     master_by_name,
                     true,
                     false,
                 )?;
-                let encoded = jobs
+                let encoded = scope
+                    .jobs
                     .par_iter()
                     .map(|job| Self::encode_tensor_job(&st, step_id, job, true))
                     .collect::<Result<Vec<BatchEncodedOutput>>>()?;
-                for (job, item) in jobs.into_iter().zip(encoded) {
+                for (job_idx, item) in encoded.into_iter().enumerate() {
                     if let Some(ex) = item.exact {
-                        let t = job.meta;
-                        let tid = job.tid;
+                        let t = scope.jobs[job_idx].meta;
+                        let tid = scope.jobs[job_idx].tid;
                         block_counts.record(ex.pred_mode, ex.skip_cache);
                         writer.write_weight_block(
                             tid,
@@ -1413,19 +1507,36 @@ impl SeriesStore {
                             ex.ref_step_id,
                             &ex.block_bytes,
                         )?;
+                        let job_data = std::mem::replace(
+                            &mut scope.jobs[job_idx].data,
+                            TensorBytes::from_vec(Vec::new()),
+                        );
                         Self::commit_exact_cache_update(
                             ws,
                             &self.metrics,
                             step_id,
                             t,
-                            job.data,
+                            job_data,
                             tid,
                             ex.pred_mode,
                             ex.chain_depth,
                             ex.skip_cache,
+                            scope.deferred,
                         );
+                        if let Some((master_b, _)) = scope.jobs[job_idx].derived_pair.take() {
+                            Self::defer_pinned_bytes(master_b, scope.deferred);
+                        }
                         if let Some(acc) = ex.summary_acc {
                             summary_accs.insert(t.name.as_str(), (tid, acc));
+                        }
+                    } else {
+                        let job_data = std::mem::replace(
+                            &mut scope.jobs[job_idx].data,
+                            TensorBytes::from_vec(Vec::new()),
+                        );
+                        Self::defer_pinned_bytes(job_data, scope.deferred);
+                        if let Some((master_b, _)) = scope.jobs[job_idx].derived_pair.take() {
+                            Self::defer_pinned_bytes(master_b, scope.deferred);
                         }
                     }
                 }
@@ -1439,28 +1550,30 @@ impl SeriesStore {
                 .map(|(i, _)| i)
                 .collect();
             for batch in partition_index_batches(&opt_indices, metas, master_by_name, false) {
-                let extracted =
+                let mut scope = DeferredBatchScope::new(deferred_drops);
+                scope.extracted =
                     Self::extract_batch_map(provider, &batch, metas, master_by_name, false)?;
-                let jobs = Self::prepare_batch_jobs(
+                scope.jobs = Self::prepare_batch_jobs(
                     ws,
                     &st,
                     &self.metrics,
                     &batch,
                     metas,
-                    &extracted,
+                    &scope.extracted,
                     tensor_ids,
                     master_by_name,
                     true,
                     false,
                 )?;
-                let encoded = jobs
+                let encoded = scope
+                    .jobs
                     .par_iter()
                     .map(|job| Self::encode_tensor_job(&st, step_id, job, true))
                     .collect::<Result<Vec<BatchEncodedOutput>>>()?;
-                for (job, item) in jobs.into_iter().zip(encoded) {
+                for (job_idx, item) in encoded.into_iter().enumerate() {
                     if let Some(ex) = item.exact {
-                        let t = job.meta;
-                        let tid = job.tid;
+                        let t = scope.jobs[job_idx].meta;
+                        let tid = scope.jobs[job_idx].tid;
                         block_counts.record(ex.pred_mode, ex.skip_cache);
                         writer.write_optimizer_block(
                             tid,
@@ -1470,17 +1583,25 @@ impl SeriesStore {
                             ex.ref_step_id,
                             &ex.block_bytes,
                         )?;
+                        let job_data = std::mem::replace(
+                            &mut scope.jobs[job_idx].data,
+                            TensorBytes::from_vec(Vec::new()),
+                        );
                         Self::commit_exact_cache_update(
                             ws,
                             &self.metrics,
                             step_id,
                             t,
-                            job.data,
+                            job_data,
                             tid,
                             ex.pred_mode,
                             ex.chain_depth,
                             ex.skip_cache,
+                            scope.deferred,
                         );
+                        if let Some((master_b, _)) = scope.jobs[job_idx].derived_pair.take() {
+                            Self::defer_pinned_bytes(master_b, scope.deferred);
+                        }
                         if let Some((_, acc)) = summary_accs.get_mut(t.name.as_str()) {
                             if let Some(ref ms) = ex.m_stats {
                                 acc.apply_m_stats(ms);
@@ -1488,6 +1609,15 @@ impl SeriesStore {
                             if let Some(ref vs) = ex.v_stats {
                                 acc.apply_v_stats(vs);
                             }
+                        }
+                    } else {
+                        let job_data = std::mem::replace(
+                            &mut scope.jobs[job_idx].data,
+                            TensorBytes::from_vec(Vec::new()),
+                        );
+                        Self::defer_pinned_bytes(job_data, scope.deferred);
+                        if let Some((master_b, _)) = scope.jobs[job_idx].derived_pair.take() {
+                            Self::defer_pinned_bytes(master_b, scope.deferred);
                         }
                     }
                 }
@@ -1702,6 +1832,115 @@ impl BatchTensorProvider for FileRangeBatchProvider {
     }
 }
 
+/// File byte-range descriptor targeting one file in a multi-file sharded checkpoint.
+#[derive(Debug, Clone)]
+pub struct MultiFileRangeSpec {
+    pub meta: TensorBatchMeta,
+    pub file_idx: usize,
+    pub file_offset: u64,
+}
+
+/// Native Rust `pread`-backed provider streaming bounded `<= 96 MiB` batches across multiple files.
+pub(super) struct MultiFileRangeBatchProvider {
+    files: Vec<File>,
+    specs: Vec<MultiFileRangeSpec>,
+}
+
+impl MultiFileRangeBatchProvider {
+    pub(super) fn open(paths: &[std::path::PathBuf], specs: Vec<MultiFileRangeSpec>) -> Result<Self> {
+        let mut files = Vec::with_capacity(paths.len());
+        let mut file_lens = Vec::with_capacity(paths.len());
+        for p in paths {
+            let f = File::open(p)?;
+            let len = f.metadata()?.len();
+            files.push(f);
+            file_lens.push(len);
+        }
+        for spec in &specs {
+            if spec.file_idx >= files.len() {
+                return Err(ChronosError::InvalidState(format!(
+                    "tensor '{}' file_idx {} out of range ({} files)",
+                    spec.meta.name,
+                    spec.file_idx,
+                    files.len()
+                )));
+            }
+            let tmp_schema = TensorSchema {
+                tensor_id: 0,
+                tensor_class: spec.meta.tensor_class,
+                dtype: spec.meta.dtype,
+                shape: spec.meta.shape.clone(),
+                name: spec.meta.name.clone(),
+            };
+            let expected_bytes = tmp_schema.byte_len()?;
+            if spec.meta.expected_bytes != expected_bytes {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "tensor '{}' ({:?}) expected_bytes {} != schema len {expected_bytes}",
+                    spec.meta.name, spec.meta.tensor_class, spec.meta.expected_bytes
+                )));
+            }
+            let end = spec
+                .file_offset
+                .checked_add(expected_bytes as u64)
+                .ok_or_else(|| {
+                    ChronosError::CorruptBlock(format!(
+                        "file range overflow for tensor '{}'",
+                        spec.meta.name
+                    ))
+                })?;
+            let file_len = file_lens[spec.file_idx];
+            if end > file_len {
+                return Err(ChronosError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "tensor '{}' byte range [{}, {}) exceeds file[{}] length {}",
+                        spec.meta.name, spec.file_offset, end, spec.file_idx, file_len
+                    ),
+                )));
+            }
+        }
+        Ok(Self { files, specs })
+    }
+}
+
+impl BatchTensorProvider for MultiFileRangeBatchProvider {
+    fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    fn meta(&self, idx: usize) -> &TensorBatchMeta {
+        &self.specs[idx].meta
+    }
+
+    fn extract_batch(&mut self, indices: &[usize]) -> Result<Vec<TensorBytes>> {
+        if indices.len() <= 1 {
+            let mut out = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                let spec = &self.specs[idx];
+                let raw = crate::segment::read_exact_at(
+                    &self.files[spec.file_idx],
+                    spec.file_offset,
+                    spec.meta.expected_bytes,
+                )?;
+                out.push(TensorBytes::from_vec(raw));
+            }
+            return Ok(out);
+        }
+        indices
+            .par_iter()
+            .map(|&idx| {
+                let spec = &self.specs[idx];
+                let raw = crate::segment::read_exact_at(
+                    &self.files[spec.file_idx],
+                    spec.file_offset,
+                    spec.meta.expected_bytes,
+                )?;
+                Ok(TensorBytes::from_vec(raw))
+            })
+            .collect()
+    }
+}
+
 /// Helper adapter wrapping borrowed `&[TensorInput]` for batched ingestion.
 pub(super) struct SliceBatchProvider<'a> {
     tensors: &'a [TensorInput],
@@ -1852,6 +2091,42 @@ impl BatchTensorProvider for OwnedBatchProvider {
             }
         }
         Ok(out)
+    }
+}
+
+struct DeferredBatchScope<'a, 'm> {
+    extracted: HashMap<usize, TensorBytes>,
+    jobs: Vec<BatchEncodeJob<'m>>,
+    deferred: &'a mut Vec<TensorBytes>,
+}
+
+impl<'a, 'm> DeferredBatchScope<'a, 'm> {
+    fn new(deferred: &'a mut Vec<TensorBytes>) -> Self {
+        Self {
+            extracted: HashMap::new(),
+            jobs: Vec::new(),
+            deferred,
+        }
+    }
+}
+
+impl Drop for DeferredBatchScope<'_, '_> {
+    fn drop(&mut self) {
+        for mut job in self.jobs.drain(..) {
+            if job.data.is_pinned_external() {
+                self.deferred.push(job.data);
+            }
+            if let Some((master_b, _)) = job.derived_pair.take() {
+                if master_b.is_pinned_external() {
+                    self.deferred.push(master_b);
+                }
+            }
+        }
+        for (_, b) in self.extracted.drain() {
+            if b.is_pinned_external() {
+                self.deferred.push(b);
+            }
+        }
     }
 }
 

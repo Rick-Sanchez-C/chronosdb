@@ -1,6 +1,6 @@
 """ChronosDB for ML (`chronosdb`) Python package."""
 
-from . import adapters, io_safetensors, verify
+from . import adapters, integrations, io_safetensors, verify
 from ._core import (
     ChronosConfigWarning,
     ChronosCorruptionError,
@@ -50,6 +50,7 @@ __all__ = [
     "RecoveryReport",
     "StoreMetrics",
     "adapters",
+    "integrations",
     "io_safetensors",
     "verify",
     "zstd_compress",

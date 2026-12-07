@@ -7,10 +7,10 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
 
 use chronosdb_core::{
-    BatchTensorProvider, CacheBudget, ChronosError, ConfigWarning, DType, FileRangeSpec, PredMode,
-    SeriesConfig, SeriesStore, SharedTensorInput, StepData, TensorBatchMeta, TensorBytes,
-    TensorClass, TensorInput, TensorSummary, ViewConfig, WarningSeverity,
-    DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES, DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT,
+    BatchTensorProvider, CacheBudget, ChronosError, ConfigWarning, DType, FileRangeSpec,
+    MultiFileRangeSpec, PredMode, SeriesConfig, SeriesStore, SharedTensorInput, StepData,
+    TensorBatchMeta, TensorBytes, TensorClass, TensorInput, TensorSummary, ViewConfig,
+    WarningSeverity, DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES, DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT,
     DEFAULT_ASYNC_STAGING_POOL_BYTES, DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF,
     DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES, DEFAULT_MAX_CHAIN_DEPTH,
     DEFAULT_MAX_EXACT_PREV_CACHE_BYTES, DEFAULT_MAX_KEYFRAME_SPAN, DEFAULT_MAX_VIEW_CACHE_BYTES,
@@ -22,7 +22,7 @@ use crate::buffers::{
     acquire_pinned_read_buffer, bytes_to_numpy, checked_expected_bytes,
     copy_pinned_buffers_parallel, copy_pinned_buffers_parallel_into_payloads, extract_raw_bytes,
     f32_vec_to_numpy, parse_dtype, parse_tensor_class, shrink_if_excess_capacity,
-    u32_hist_to_numpy, PinnedReadBuffer, PyBytesOwner,
+    u32_hist_to_numpy, PinnedReadBuffer, PyBytesOwner, PySealedPinnedBuffer,
 };
 use crate::map_chronos_err;
 use crate::staging::{StagingPool, StagingPoolConfig};
@@ -34,6 +34,7 @@ type StepSummariesRow = (u64, Vec<(String, Py<PyDict>)>);
 type TrajectoryRow = (u64, Py<PyString>, Vec<u64>, Py<PyAny>);
 type SchemaTuple = (String, String, String, Vec<u64>);
 type ViewOutputTuple = (String, u32, Vec<u64>, Py<PyAny>);
+type MultiFileRangeEntryArg = (String, String, String, Vec<u64>, usize, u64, usize);
 
 fn intern_tensor_class(py: Python<'_>, class: TensorClass) -> Py<PyString> {
     match class {
@@ -71,8 +72,13 @@ fn intern_pred_mode(py: Python<'_>, mode: PredMode) -> Py<PyString> {
     }
 }
 
+enum PyBatchSource {
+    PyObj(Py<PyAny>),
+    Pinned(TensorBytes),
+}
+
 struct PyBatchProvider {
-    objs: Vec<Py<PyAny>>,
+    sources: Vec<PyBatchSource>,
     metas: Vec<TensorBatchMeta>,
     last_py_err: Option<PyErr>,
 }
@@ -87,13 +93,36 @@ impl BatchTensorProvider for PyBatchProvider {
     }
 
     fn extract_batch(&mut self, indices: &[usize]) -> chronosdb_core::Result<Vec<TensorBytes>> {
+        let mut out: Vec<Option<TensorBytes>> = vec![None; indices.len()];
+        let mut need_gil = false;
+        for (pos, &idx) in indices.iter().enumerate() {
+            match &self.sources[idx] {
+                PyBatchSource::Pinned(tb) => {
+                    out[pos] = Some(tb.clone());
+                }
+                PyBatchSource::PyObj(_) => {
+                    need_gil = true;
+                }
+            }
+        }
+        if !need_gil {
+            return Ok(out
+                .into_iter()
+                .map(|item| item.expect("all batch positions populated"))
+                .collect());
+        }
         Python::attach(|py| {
-            let mut out: Vec<Option<TensorBytes>> = vec![None; indices.len()];
             let mut copy_slots: Vec<usize> = Vec::with_capacity(indices.len());
             let mut pinned: Vec<PinnedReadBuffer<'_>> = Vec::with_capacity(indices.len());
             for (pos, &idx) in indices.iter().enumerate() {
+                if out[pos].is_some() {
+                    continue;
+                }
+                let PyBatchSource::PyObj(ref py_obj) = self.sources[idx] else {
+                    continue;
+                };
                 let meta = &self.metas[idx];
-                let obj = self.objs[idx].bind(py);
+                let obj = py_obj.bind(py);
                 if let Ok(b) = obj.cast::<PyBytes>() {
                     let slice = b.as_bytes();
                     if slice.len() != meta.expected_bytes {
@@ -827,7 +856,7 @@ impl PySeriesStore {
     ) -> PyResult<usize> {
         let store = self.get_inner()?;
         let mut metas = Vec::with_capacity(tensors.len());
-        let mut objs = Vec::with_capacity(tensors.len());
+        let mut sources = Vec::with_capacity(tensors.len());
         for (name, tc_s, dt_s, shape, data_obj) in tensors {
             if name.is_empty() {
                 return Err(PyValueError::new_err("tensor name cannot be empty"));
@@ -835,6 +864,20 @@ impl PySeriesStore {
             let tc = parse_tensor_class(&tc_s)?;
             let dt = parse_dtype(&dt_s)?;
             let expected_bytes = checked_expected_bytes(&name, dt, &shape)?;
+            if let Ok(sealed) = data_obj.cast::<PySealedPinnedBuffer>() {
+                let pinned_owner = sealed.get().take_owner(expected_bytes)?;
+                metas.push(TensorBatchMeta {
+                    name,
+                    tensor_class: tc,
+                    dtype: dt,
+                    shape,
+                    expected_bytes,
+                });
+                sources.push(PyBatchSource::Pinned(TensorBytes::from_pinned_external(
+                    pinned_owner,
+                )));
+                continue;
+            }
             {
                 let buf = acquire_pinned_read_buffer(&data_obj)?;
                 if buf.len() != expected_bytes {
@@ -851,7 +894,7 @@ impl PySeriesStore {
                 shape,
                 expected_bytes,
             });
-            objs.push(data_obj.unbind());
+            sources.push(PyBatchSource::PyObj(data_obj.unbind()));
         }
 
         let mut parsed_smalls = Vec::new();
@@ -871,7 +914,7 @@ impl PySeriesStore {
         }
 
         let mut provider = PyBatchProvider {
-            objs,
+            sources,
             metas,
             last_py_err: None,
         };
@@ -941,6 +984,12 @@ impl PySeriesStore {
                 }
                 metas.push((name, tc, dt, shape));
                 payloads[pos] = Some(TensorBytes::from_shared(PyBytesOwner::from_bound(b)));
+                continue;
+            }
+            if let Ok(sealed) = data_obj.cast::<PySealedPinnedBuffer>() {
+                let pinned_owner = sealed.get().take_owner(expected_bytes)?;
+                metas.push((name, tc, dt, shape));
+                payloads[pos] = Some(TensorBytes::from_pinned_external(pinned_owner));
                 continue;
             }
             let buf = acquire_pinned_read_buffer(&data_obj)?;
@@ -1050,6 +1099,76 @@ impl PySeriesStore {
         let (bytes_written, pending) = py
             .detach(|| -> chronosdb_core::Result<(usize, Vec<ConfigWarning>)> {
                 let n = store.ingest_step_from_file_ranges(step_id, &path, specs, &parsed_smalls)?;
+                let pending = store.drain_pending_warnings();
+                Ok((n, pending))
+            })
+            .map_err(map_chronos_err)?;
+        Self::emit_warnings_vec(py, pending)?;
+        Ok(bytes_written)
+    }
+
+    #[pyo3(signature = (step_id, paths, entries, small_records=None))]
+    pub fn ingest_multi_file_ranges(
+        &self,
+        py: Python<'_>,
+        step_id: u64,
+        paths: Vec<PathBuf>,
+        entries: Vec<MultiFileRangeEntryArg>,
+        small_records: Option<Vec<(String, Bound<'_, PyAny>)>>,
+    ) -> PyResult<usize> {
+        let store = self.get_inner()?;
+        let mut specs = Vec::with_capacity(entries.len());
+        for (name, tc_s, dt_s, shape, file_idx, file_offset, expected_len) in entries {
+            if name.is_empty() {
+                return Err(PyValueError::new_err("tensor name cannot be empty"));
+            }
+            if file_idx >= paths.len() {
+                return Err(PyValueError::new_err(format!(
+                    "tensor '{name}' file_idx {file_idx} out of range ({} paths)",
+                    paths.len()
+                )));
+            }
+            let tc = parse_tensor_class(&tc_s)?;
+            let dt = parse_dtype(&dt_s)?;
+            let expected_bytes = checked_expected_bytes(&name, dt, &shape)?;
+            if expected_len != expected_bytes {
+                return Err(PyValueError::new_err(format!(
+                    "tensor '{name}' ({tc_s}, {dt_s}, shape={shape:?}) expected {expected_bytes} bytes, got {expected_len}"
+                )));
+            }
+            specs.push(MultiFileRangeSpec {
+                meta: TensorBatchMeta {
+                    name,
+                    tensor_class: tc,
+                    dtype: dt,
+                    shape,
+                    expected_bytes,
+                },
+                file_idx,
+                file_offset,
+            });
+        }
+
+        let mut parsed_smalls = Vec::new();
+        if let Some(items) = small_records {
+            parsed_smalls.reserve(items.len());
+            for (name, data_obj) in items {
+                if name.is_empty() {
+                    return Err(PyValueError::new_err("small_record name cannot be empty"));
+                }
+                let data = extract_raw_bytes(&data_obj)?;
+                parsed_smalls.push(chronosdb_core::SmallRecord {
+                    step_id,
+                    name,
+                    data,
+                });
+            }
+        }
+
+        let (bytes_written, pending) = py
+            .detach(|| -> chronosdb_core::Result<(usize, Vec<ConfigWarning>)> {
+                let n =
+                    store.ingest_step_from_multi_file_ranges(step_id, &paths, specs, &parsed_smalls)?;
                 let pending = store.drain_pending_warnings();
                 Ok((n, pending))
             })
@@ -1347,6 +1466,109 @@ impl PySeriesStore {
         let slice_elems = elem_end.saturating_sub(elem_start);
         let arr = bytes_to_numpy(py, data, dt, &[slice_elems])?;
         Ok((intern_dtype(py, dt), full_shape, arr))
+    }
+
+    pub fn read_small_records(
+        &self,
+        py: Python<'_>,
+        step_id: u64,
+    ) -> PyResult<Vec<(String, Py<PyBytes>)>> {
+        let store = self.get_inner()?;
+        let (records, pending) = py
+            .detach(|| -> chronosdb_core::Result<(_, Vec<ConfigWarning>)> {
+                let recs = store.read_small_records(step_id)?;
+                let pending = store.drain_pending_warnings();
+                Ok((recs, pending))
+            })
+            .map_err(map_chronos_err)?;
+        Self::emit_warnings_vec(py, pending)?;
+        let mut out = Vec::with_capacity(records.len());
+        for s in records {
+            out.push((s.name, PyBytes::new(py, &s.data).unbind()));
+        }
+        Ok(out)
+    }
+
+    pub fn list_step_tensors(&self, py: Python<'_>, step_id: u64) -> PyResult<Vec<Py<PyDict>>> {
+        let store = self.get_inner()?;
+        let (schemas, pending) = py
+            .detach(|| -> chronosdb_core::Result<(_, Vec<ConfigWarning>)> {
+                let schemas = store.list_step_tensors(step_id)?;
+                let pending = store.drain_pending_warnings();
+                Ok((schemas, pending))
+            })
+            .map_err(map_chronos_err)?;
+        Self::emit_warnings_vec(py, pending)?;
+        let mut out = Vec::with_capacity(schemas.len());
+        for s in schemas {
+            let d = PyDict::new(py);
+            d.set_item(pyo3::intern!(py, "tensor_id"), s.tensor_id)?;
+            d.set_item(pyo3::intern!(py, "name"), s.name)?;
+            d.set_item(
+                pyo3::intern!(py, "tensor_class"),
+                intern_tensor_class(py, s.tensor_class),
+            )?;
+            d.set_item(pyo3::intern!(py, "dtype"), intern_dtype(py, s.dtype))?;
+            d.set_item(pyo3::intern!(py, "shape"), s.shape)?;
+            out.push(d.unbind());
+        }
+        Ok(out)
+    }
+
+    pub fn read_tensors(
+        &self,
+        py: Python<'_>,
+        step_id: u64,
+        keys: Vec<(String, String)>,
+    ) -> PyResult<Vec<RawTensorTuple>> {
+        let store = self.get_inner()?;
+        let mut parsed_keys = Vec::with_capacity(keys.len());
+        for (name, tc_s) in keys {
+            parsed_keys.push((name, parse_tensor_class(&tc_s)?));
+        }
+        let (tensors, pending) = py
+            .detach(|| -> chronosdb_core::Result<(_, Vec<ConfigWarning>)> {
+                let mut tensors = store.read_tensors(step_id, &parsed_keys)?;
+                for t in &mut tensors {
+                    shrink_if_excess_capacity(&mut t.data);
+                }
+                let pending = store.drain_pending_warnings();
+                Ok((tensors, pending))
+            })
+            .map_err(map_chronos_err)?;
+        Self::emit_warnings_vec(py, pending)?;
+        Self::tensor_inputs_to_py(py, tensors)
+    }
+
+    #[pyo3(signature = (step_id, tensor_name, offsets, lengths, tensor_class="master"))]
+    pub fn read_tensor_nd_slice(
+        &self,
+        py: Python<'_>,
+        step_id: u64,
+        tensor_name: String,
+        offsets: Vec<u64>,
+        lengths: Vec<u64>,
+        tensor_class: &str,
+    ) -> PyResult<(Py<PyString>, Vec<u64>, Py<PyAny>)> {
+        let store = self.get_inner()?;
+        let tc = parse_tensor_class(tensor_class)?;
+        let ((dt, sl_shape, data), pending) = py
+            .detach(|| -> chronosdb_core::Result<(_, Vec<ConfigWarning>)> {
+                let (dt, sl_shape, mut data) = store.read_tensor_nd_slice(
+                    step_id,
+                    &tensor_name,
+                    tc,
+                    &offsets,
+                    &lengths,
+                )?;
+                shrink_if_excess_capacity(&mut data);
+                let pending = store.drain_pending_warnings();
+                Ok(((dt, sl_shape, data), pending))
+            })
+            .map_err(map_chronos_err)?;
+        Self::emit_warnings_vec(py, pending)?;
+        let arr = bytes_to_numpy(py, data, dt, &sl_shape)?;
+        Ok((intern_dtype(py, dt), sl_shape, arr))
     }
 
     pub fn prune_steps(&self, py: Python<'_>, keep_step_ids: Vec<u64>) -> PyResult<Py<PyDict>> {

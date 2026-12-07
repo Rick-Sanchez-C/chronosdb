@@ -9,8 +9,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import struct
 import sys
+import threading
 from collections.abc import Callable, Mapping
 from os import PathLike
 from pathlib import Path
@@ -21,6 +23,7 @@ import numpy as np
 from .types import StepData, TensorInput, TensorOutput, normalize_tensor_class
 
 _WEIGHT_TENSOR_CLASSES = frozenset({"master", "derived", "buffer"})
+_EXT_DTYPES_RECORD_KEY = "__chronos_ext_dtypes__"
 
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 
@@ -38,6 +41,18 @@ _ST_TO_CHRONOS_DTYPE: dict[str, tuple[str, int]] = {
     "I64": ("i64", 8),
     "U64": ("u64", 8),
     "BOOL": ("bool", 1),
+}
+
+_EXT_ST_TO_TORCH_DTYPE: dict[str, str] = {
+    "F8_E4M3": "float8_e4m3fn",
+    "F8_E5M2": "float8_e5m2",
+}
+
+_TORCH_EXT_TO_ST_DTYPE: dict[str, str] = {
+    "float8_e4m3fn": "F8_E4M3",
+    "float8_e5m2": "F8_E5M2",
+    "F8_E4M3": "F8_E4M3",
+    "F8_E5M2": "F8_E5M2",
 }
 
 _CHRONOS_TO_ST_DTYPE: dict[str, str] = {
@@ -71,6 +86,7 @@ def _parse_safetensors_header_from_file(
     file_size: int,
     *,
     class_resolver: Callable[[str], str] | None = None,
+    ext_dtypes_out: dict[tuple[str, str], str] | None = None,
 ) -> tuple[list[tuple[int, int, str, str, str, list[int]]], dict[str, str]]:
     if file_size < 8:
         raise ValueError(f"truncated safetensors file {file_path} ({file_size} bytes)")
@@ -89,7 +105,7 @@ def _parse_safetensors_header_from_file(
     data_base = 8 + header_len
 
     metadata: dict[str, str] = {}
-    parsed_entries: list[tuple[int, int, str, str, list[int]]] = []
+    parsed_entries: list[tuple[int, int, str, str, str | None, list[int]]] = []
     for name, meta in header.items():
         if name == "__metadata__":
             if isinstance(meta, dict):
@@ -102,10 +118,14 @@ def _parse_safetensors_header_from_file(
         st_dt = meta["dtype"]
         if not isinstance(st_dt, str):
             raise ValueError(f"safetensors dtype for {name!r} must be a string")
-        dt_info = _ST_TO_CHRONOS_DTYPE.get(st_dt)
-        if dt_info is None:
-            raise ValueError(f"unsupported safetensors dtype {st_dt!r} for {name!r}")
-        chronos_dt, elem_size = dt_info
+        ext_torch_dt = _EXT_ST_TO_TORCH_DTYPE.get(st_dt)
+        if ext_torch_dt is not None:
+            chronos_dt, elem_size = "u8", 1
+        else:
+            dt_info = _ST_TO_CHRONOS_DTYPE.get(st_dt)
+            if dt_info is None:
+                raise ValueError(f"unsupported safetensors dtype {st_dt!r} for {name!r}")
+            chronos_dt, elem_size = dt_info
 
         raw_shape = meta["shape"]
         if not isinstance(raw_shape, list) or any(
@@ -133,10 +153,10 @@ def _parse_safetensors_header_from_file(
             raise ValueError(
                 f"safetensors byte length {end - start} != shape {shape} * {elem_size} for {name!r}"
             )
-        parsed_entries.append((start, end, str(name), chronos_dt, shape))
+        parsed_entries.append((start, end, str(name), chronos_dt, ext_torch_dt, shape))
 
     # Reject overlapping tensor spans in data section (`M3`)
-    spans = sorted((s, e, nm) for s, e, nm, _, _ in parsed_entries)
+    spans = sorted((s, e, nm) for s, e, nm, _, _, _ in parsed_entries)
     for idx in range(1, len(spans)):
         prev_s, prev_e, prev_nm = spans[idx - 1]
         cur_s, _, cur_nm = spans[idx]
@@ -146,9 +166,11 @@ def _parse_safetensors_header_from_file(
             )
 
     resolved: list[tuple[int, int, str, str, str, list[int]]] = []
-    for start, end, raw_name, chronos_dt, shape in parsed_entries:
+    for start, end, raw_name, chronos_dt, ext_torch_dt, shape in parsed_entries:
         tc = normalize_tensor_class(resolver(raw_name))
         canonical_name = _strip_class_prefix(raw_name) if class_resolver is None else raw_name
+        if ext_torch_dt is not None and ext_dtypes_out is not None:
+            ext_dtypes_out[(canonical_name, tc)] = ext_torch_dt
         resolved.append((data_base + start, end - start, canonical_name, tc, chronos_dt, shape))
     return resolved, metadata
 
@@ -157,13 +179,18 @@ def read_safetensors_raw(
     path: str | PathLike[str],
     *,
     class_resolver: Callable[[str], str] | None = None,
+    ext_dtypes_out: dict[tuple[str, str], str] | None = None,
 ) -> tuple[list[TensorInput], dict[str, str]]:
     """Reads all tensors in a `.safetensors` file verbatim into `TensorInput` entries."""
     file_path = Path(path)
     file_size = file_path.stat().st_size
     with file_path.open("rb") as f:
         resolved, metadata = _parse_safetensors_header_from_file(
-            f, file_path, file_size, class_resolver=class_resolver
+            f,
+            file_path,
+            file_size,
+            class_resolver=class_resolver,
+            ext_dtypes_out=ext_dtypes_out,
         )
         inputs: list[TensorInput] = []
         for file_offset, byte_len, canonical_name, tc, chronos_dt, shape in resolved:
@@ -238,6 +265,7 @@ def write_safetensors_raw(
     tensors: Mapping[str, TensorInput | TensorOutput] | list[TensorOutput],
     *,
     metadata: Mapping[str, str] | None = None,
+    ext_dtypes: Mapping[str, str] | None = None,
 ) -> Path:
     """Writes raw tensors cleanly into canonical `.safetensors` format without `bf16` conversion."""
     items: list[tuple[str, str, tuple[int, ...], Any]] = []
@@ -271,9 +299,19 @@ def write_safetensors_raw(
 
     offset = 0
     for key, chronos_dt, shape, payload in items:
-        st_dt = _CHRONOS_TO_ST_DTYPE.get(chronos_dt)
-        if st_dt is None:
-            raise ValueError(f"unsupported dtype {chronos_dt!r} for safetensors export")
+        ext_name = ext_dtypes.get(key) if ext_dtypes is not None else None
+        if ext_name is not None:
+            st_dt = _TORCH_EXT_TO_ST_DTYPE.get(ext_name)
+            if st_dt is None:
+                raise ValueError(f"unsupported extended dtype {ext_name!r} for safetensors export")
+            if chronos_dt != "u8":
+                raise ValueError(
+                    f"extended FP8 dtype {ext_name!r} requires 'u8' storage, got {chronos_dt!r}"
+                )
+        else:
+            st_dt = _CHRONOS_TO_ST_DTYPE.get(chronos_dt)
+            if st_dt is None:
+                raise ValueError(f"unsupported dtype {chronos_dt!r} for safetensors export")
         end = offset + _payload_byte_len(payload)
         header[key] = {
             "dtype": st_dt,
@@ -288,7 +326,9 @@ def write_safetensors_raw(
 
     dest = Path(out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(dest.name + ".tmp")
+    tmp = dest.with_name(
+        f"{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+    )
     try:
         with tmp.open("wb") as f:
             f.write(struct.pack("<Q", len(header_padded)))
@@ -298,10 +338,49 @@ def write_safetensors_raw(
             f.flush()
             os.fsync(f.fileno())
         tmp.replace(dest)
+        try:
+            fd = os.open(dest.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
     return dest
+
+
+def _merge_ext_dtypes_record(
+    merged_smalls: dict[str, bytes],
+    fp8_ext: Mapping[tuple[str, str], str],
+) -> None:
+    if not fp8_ext:
+        return
+    ext_map: dict[str, str] = {}
+    existing = merged_smalls.get(_EXT_DTYPES_RECORD_KEY)
+    if existing is not None:
+        ext_map.update(json.loads(existing.decode("utf-8")))
+    for (canonical_name, tc), dt_name in fp8_ext.items():
+        ext_map[f"{tc}:{canonical_name}"] = dt_name
+    merged_smalls[_EXT_DTYPES_RECORD_KEY] = json.dumps(
+        ext_map, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def _decode_ext_dtypes_record(
+    smalls: Mapping[str, bytes],
+) -> dict[tuple[str, str], str]:
+    raw = smalls.get(_EXT_DTYPES_RECORD_KEY)
+    if raw is None:
+        return {}
+    parsed = json.loads(raw.decode("utf-8"))
+    out: dict[tuple[str, str], str] = {}
+    for key, dt_name in parsed.items():
+        tc, canonical_name = str(key).split(":", 1)
+        out[(canonical_name, normalize_tensor_class(tc))] = str(dt_name)
+    return out
 
 
 def ingest_safetensors_file(
@@ -318,18 +397,24 @@ def ingest_safetensors_file(
     when `store` exposes `_core.ingest_file_ranges`.
     """
     core: Any = getattr(store, "_core", None)
+    fp8_ext: dict[tuple[str, str], str] = {}
     if core is not None and callable(getattr(core, "ingest_file_ranges", None)):
         file_path = Path(path)
         file_size = file_path.stat().st_size
         with file_path.open("rb") as f:
             resolved, metadata = _parse_safetensors_header_from_file(
-                f, file_path, file_size, class_resolver=class_resolver
+                f,
+                file_path,
+                file_size,
+                class_resolver=class_resolver,
+                ext_dtypes_out=fp8_ext,
             )
         merged_smalls = dict(small_records or {})
         if metadata and "__safetensors_metadata__" not in merged_smalls:
             merged_smalls["__safetensors_metadata__"] = json.dumps(
                 metadata, sort_keys=True
             ).encode("utf-8")
+        _merge_ext_dtypes_record(merged_smalls, fp8_ext)
         entries = [
             (canonical_name, tc, chronos_dt, shape, file_offset, byte_len)
             for file_offset, byte_len, canonical_name, tc, chronos_dt, shape in resolved
@@ -337,12 +422,15 @@ def ingest_safetensors_file(
         small_items = list(merged_smalls.items()) if merged_smalls else None
         return int(core.ingest_file_ranges(step_id, file_path, entries, small_items))
 
-    inputs, metadata = read_safetensors_raw(path, class_resolver=class_resolver)
+    inputs, metadata = read_safetensors_raw(
+        path, class_resolver=class_resolver, ext_dtypes_out=fp8_ext
+    )
     merged_smalls = dict(small_records or {})
     if metadata and "__safetensors_metadata__" not in merged_smalls:
         merged_smalls["__safetensors_metadata__"] = json.dumps(
             metadata, sort_keys=True
         ).encode("utf-8")
+    _merge_ext_dtypes_record(merged_smalls, fp8_ext)
     return store.ingest_step(step_id, inputs, small_records=merged_smalls or None)
 
 
@@ -382,14 +470,48 @@ def export_step_to_safetensors(
     tensor_class: str | None = None,
 ) -> Path:
     """Exports reconstructed tensors from `store` at `step_id` into a bit-exact `.safetensors` file."""
+    sid = int(step_id)
     if tensor_class is not None:
         tc = normalize_tensor_class(tensor_class)
         if tc in _WEIGHT_TENSOR_CLASSES:
-            sid = int(step_id)
+            smalls = store.read_small_records(sid)
+            ext_map = _decode_ext_dtypes_record(smalls)
             tensors = store.read_weights([sid], tensor_class=tc)[sid]
-            return write_safetensors_raw(out_path, tensors)
-        step: StepData = store.read_step(step_id)
-        tensors = {t.name: t for t in step.tensors if t.tensor_class == tc}
-        return write_safetensors_raw(out_path, tensors)
-    step = store.read_step(step_id)
-    return write_safetensors_raw(out_path, step.tensors)
+            export_ext = {
+                t.name: ext_map[(t.name, normalize_tensor_class(t.tensor_class))]
+                for t in tensors.values()
+                if (t.name, normalize_tensor_class(t.tensor_class)) in ext_map
+            }
+            return write_safetensors_raw(
+                out_path, tensors, ext_dtypes=export_ext or None
+            )
+        step: StepData = store.read_step(sid)
+        ext_map = _decode_ext_dtypes_record(step.small_records)
+        tensors_map = {t.name: t for t in step.tensors if t.tensor_class == tc}
+        export_ext = {
+            t.name: ext_map[(t.name, normalize_tensor_class(t.tensor_class))]
+            for t in tensors_map.values()
+            if (t.name, normalize_tensor_class(t.tensor_class)) in ext_map
+        }
+        return write_safetensors_raw(
+            out_path, tensors_map, ext_dtypes=export_ext or None
+        )
+    step = store.read_step(sid)
+    ext_map = _decode_ext_dtypes_record(step.small_records)
+    counts: dict[str, int] = {}
+    for t in step.tensors:
+        counts[t.name] = counts.get(t.name, 0) + 1
+    used_keys: set[str] = set()
+    export_ext = {}
+    for t in step.tensors:
+        base_key = t.name if counts[t.name] == 1 else f"{t.tensor_class}:{t.name}"
+        key = base_key
+        suffix = 1
+        while key in used_keys:
+            key = f"{base_key}#{suffix}"
+            suffix += 1
+        used_keys.add(key)
+        ext_dt = ext_map.get((t.name, normalize_tensor_class(t.tensor_class)))
+        if ext_dt is not None:
+            export_ext[key] = ext_dt
+    return write_safetensors_raw(out_path, step.tensors, ext_dtypes=export_ext or None)

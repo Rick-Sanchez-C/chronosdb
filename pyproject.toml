@@ -22,6 +22,17 @@ ml = [
     "torch>=2.3",
     "safetensors>=0.4",
 ]
+hf = [
+    "torch>=2.3",
+    "safetensors>=0.4",
+    "transformers>=4.40",
+    "accelerate>=0.30",
+    "huggingface_hub>=0.23",
+]
+peft = [
+    "peft>=0.11",
+    "transformers>=4.40",
+]
 dev = [
     "pytest>=8.0",
     "pytest-benchmark>=4.0",
