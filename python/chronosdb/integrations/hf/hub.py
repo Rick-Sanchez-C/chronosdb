@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ...store import SeriesStore
-from ...types import TensorSpec
+from ...types import TensorSpec, normalize_tensor_class
 from .._classifier import chronos_output_to_torch, decode_fqn_map_records
 from .._distributed import list_committed_steps
 from ..dcp import DCP_METADATA_FILENAME
@@ -32,14 +32,15 @@ def _open_store_or_borrow(store_or_path: SeriesStore | str | PathLike[str]) -> t
 
 
 def _resolve_empty_weights_ctx(use_empty_weights: bool) -> Any:
-    if use_empty_weights:
-        try:
-            acc = importlib.import_module("accelerate")
-            ctx_fn = getattr(acc, "init_empty_weights", None)
-            if callable(ctx_fn):
-                return ctx_fn()
-        except ImportError:
-            pass
+    if not use_empty_weights:
+        return contextlib.nullcontext()
+    try:
+        acc = importlib.import_module("accelerate")
+        ctx_fn = getattr(acc, "init_empty_weights", None)
+        if callable(ctx_fn):
+            return ctx_fn()
+    except ImportError:
+        pass
     try:
         import torch
 
@@ -120,33 +121,52 @@ def load_hf_model_from_chronos(
             **from_config_kwargs,
         )
 
-        _, ext_dtypes = decode_fqn_map_records(smalls)
+        fqn_map, ext_dtypes = decode_fqn_map_records(smalls)
+        reverse_fqn = {pair: fqn for fqn, pair in fqn_map.items()}
         specs: Sequence[TensorSpec] = _select_export_specs(
             store.list_step_tensors(sid),
             tensor_class=tensor_class,
+            reverse_fqn=reverse_fqn,
         )
         batch_sz = max(1, int(chunk_tensors))
         loaded_keys: set[str] = set()
+        loaded_ptrs: set[int] = set()
         for start in range(0, len(specs), batch_sz):
             batch = specs[start : start + batch_sz]
             outputs = store.read_tensors(sid, [(s.name, s.tensor_class) for s in batch])
             chunk_sd: dict[str, torch.Tensor] = {}
             for out in outputs:
+                tc = normalize_tensor_class(out.tensor_class)
                 t = chronos_output_to_torch(
                     out,
-                    ext_dtype=ext_dtypes.get((out.name, out.tensor_class)),
+                    ext_dtype=ext_dtypes.get((out.name, tc)),
                 )
                 if dtype is not None and t.is_floating_point():
                     t = t.to(dtype=dtype)
                 if device != "cpu":
                     t = t.to(device=device)
-                chunk_sd[out.name] = t
-                loaded_keys.add(out.name)
+                export_name = reverse_fqn.get((out.name, tc), out.name)
+                chunk_sd[export_name] = t
+                loaded_keys.add(export_name)
+                loaded_ptrs.add(int(t.data_ptr()))
             model.load_state_dict(chunk_sd, strict=False, assign=True)
 
+        if hasattr(model, "tie_weights") and callable(model.tie_weights):
+            model.tie_weights()
+
         if strict:
-            expected = set(model.state_dict().keys())
-            missing = expected - loaded_keys
+            cur_sd = model.state_dict()
+            expected = set(cur_sd.keys())
+            unexpected = loaded_keys - expected
+            if unexpected:
+                raise RuntimeError(
+                    f"unexpected {len(unexpected)} parameters when strictly loading HF model: {sorted(unexpected)[:5]}"
+                )
+            missing = [
+                k
+                for k in (expected - loaded_keys)
+                if cur_sd[k].device.type == "meta" or int(cur_sd[k].data_ptr()) not in loaded_ptrs
+            ]
             if missing:
                 raise RuntimeError(
                     f"missing {len(missing)} parameters when strictly loading HF model: {sorted(missing)[:5]}"

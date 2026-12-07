@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner, DefaultSavePlanner
@@ -269,21 +269,21 @@ def test_dcp_multi_rank_resharding_2_to_4_and_1(tmp_path: Path) -> None:
             read_items.extend(
                 create_read_items_for_chunk_list(
                     "model.w_master",
-                    loaded_md.state_dict_metadata["model.w_master"],
+                    cast(TensorStorageMetadata, loaded_md.state_dict_metadata["model.w_master"]),
                     [ChunkStorageMetadata(torch.Size((r0, c0)), torch.Size((4, 8)))],
                 )
             )
             read_items.extend(
                 create_read_items_for_chunk_list(
                     "model.w_bf16",
-                    loaded_md.state_dict_metadata["model.w_bf16"],
+                    cast(TensorStorageMetadata, loaded_md.state_dict_metadata["model.w_bf16"]),
                     [ChunkStorageMetadata(torch.Size((r0, c0)), torch.Size((4, 8)))],
                 )
             )
             read_items.extend(
                 create_read_items_for_chunk_list(
                     "model.bias",
-                    loaded_md.state_dict_metadata["model.bias"],
+                    cast(TensorStorageMetadata, loaded_md.state_dict_metadata["model.bias"]),
                     [ChunkStorageMetadata(torch.Size((0,)), torch.Size((16,)))],
                 )
             )

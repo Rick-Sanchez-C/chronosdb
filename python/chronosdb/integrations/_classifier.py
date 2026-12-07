@@ -23,9 +23,18 @@ _EXT_FP8_ATTRS = (
 _MEGATRON_MAIN_PARAM_RE = re.compile(
     r"^(?:app\.)?(?:optimizer\.|optim\.)?(?:fp32_from_fp16_params|fp32_from_bf16_params|main_params?)\.(.+)$"
 )
-_OPTIM_EXP_AVG_RE = re.compile(r"^(?:app\.)?(?:optim(?:izer)?\.)?(?:state\.)?(.+?)\.exp_avg$")
-_OPTIM_EXP_AVG_SQ_RE = re.compile(r"^(?:app\.)?(?:optim(?:izer)?\.)?(?:state\.)?(.+?)\.exp_avg_sq$")
-_OPTIM_STEP_RE = re.compile(r"^(?:app\.)?(?:optim(?:izer)?\.)?(?:state\.)?(.+?)\.step$")
+_OPTIM_EXP_AVG_RE = re.compile(
+    r"^(?:app\.)?(?:optim(?:izer)?\.)(?:state\.)?(.+?)\.exp_avg$"
+)
+_OPTIM_EXP_AVG_SQ_RE = re.compile(
+    r"^(?:app\.)?(?:optim(?:izer)?\.)(?:state\.)?(.+?)\.(?:exp_avg_sq|square_avg)$"
+)
+_OPTIM_MOMENTUM_BUF_RE = re.compile(
+    r"^(?:app\.)?(?:optim(?:izer)?\.)(?:state\.)?(.+?)\.momentum_buffer$"
+)
+_OPTIM_STEP_RE = re.compile(
+    r"^(?:app\.)?(?:optim(?:izer)?\.)(?:state\.)?(.+?)\.step$"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +78,7 @@ def torch_tensor_to_chronos_view(tensor: Any) -> tuple[Any, str | None]:
 
     ext_dt = detect_ext_dtype_name(tensor)
     if ext_dt is not None:
-        return tensor.detach().view(torch.uint8), ext_dt
+        return tensor.detach().contiguous().view(torch.uint8), ext_dt
     return tensor, None
 
 
@@ -87,10 +96,16 @@ def chronos_output_to_torch(out: TensorOutput, ext_dtype: str | None = None) -> 
 
 
 def _strip_model_prefix(fqn: str) -> str:
-    for prefix in ("model.", "module.", "app.model."):
-        if fqn.startswith(prefix):
-            return fqn[len(prefix) :]
-    return fqn
+    cur = fqn
+    while True:
+        changed = False
+        for prefix in ("app.model.", "model.", "module."):
+            if cur.startswith(prefix):
+                cur = cur[len(prefix) :]
+                changed = True
+                break
+        if not changed:
+            return cur
 
 
 def _is_fp32_tensor(tensor: Any) -> bool:
@@ -122,7 +137,11 @@ class DefaultFrameworkClassifier:
         buffer_names: set[str] | None = None,
         prefer_derived_for_low_prec: bool = False,
     ) -> None:
-        self._default_buffers = set(buffer_names) if buffer_names else set()
+        self._default_buffers: set[str] = set()
+        if buffer_names:
+            for b in buffer_names:
+                self._default_buffers.add(b)
+                self._default_buffers.add(_strip_model_prefix(b))
         self._prefer_derived = prefer_derived_for_low_prec
 
     def _classify_single(
@@ -136,16 +155,16 @@ class DefaultFrameworkClassifier:
         stripped = _strip_model_prefix(fqn)
 
         if fqn in buffer_set or stripped in buffer_set or fqn.startswith("buffer:"):
-            clean = fqn[len("buffer:") :] if fqn.startswith("buffer:") else stripped
+            clean = _strip_model_prefix(fqn[len("buffer:") :]) if fqn.startswith("buffer:") else stripped
             return clean, "buffer"
         if fqn.startswith("master:"):
-            return fqn[len("master:") :], "master"
+            return _strip_model_prefix(fqn[len("master:") :]), "master"
         if fqn.startswith("derived:"):
-            return fqn[len("derived:") :], "derived"
+            return _strip_model_prefix(fqn[len("derived:") :]), "derived"
         if fqn.startswith("m:"):
-            return fqn[len("m:") :], "m"
+            return _strip_model_prefix(fqn[len("m:") :]), "m"
         if fqn.startswith("v:"):
-            return fqn[len("v:") :], "v"
+            return _strip_model_prefix(fqn[len("v:") :]), "v"
 
         m_main = _MEGATRON_MAIN_PARAM_RE.match(fqn)
         if m_main is not None:
@@ -155,6 +174,10 @@ class DefaultFrameworkClassifier:
         if m_exp is not None:
             return _strip_model_prefix(m_exp.group(1)), "m"
 
+        m_mom = _OPTIM_MOMENTUM_BUF_RE.match(fqn)
+        if m_mom is not None:
+            return _strip_model_prefix(m_mom.group(1)), "m"
+
         m_exp_sq = _OPTIM_EXP_AVG_SQ_RE.match(fqn)
         if m_exp_sq is not None:
             return _strip_model_prefix(m_exp_sq.group(1)), "v"
@@ -162,13 +185,6 @@ class DefaultFrameworkClassifier:
         m_step = _OPTIM_STEP_RE.match(fqn)
         if m_step is not None:
             return f"{_strip_model_prefix(m_step.group(1))}.__optim_step", "buffer"
-
-        if fqn.startswith("m.") and fqn.count(".") >= 1:
-            return fqn[2:], "m"
-        if fqn.startswith("v.") and fqn.count(".") >= 1:
-            return fqn[2:], "v"
-        if fqn.startswith("derived.") and fqn.count(".") >= 1:
-            return fqn[len("derived.") :], "derived"
 
         shape = _tensor_shape(tensor)
         if _is_low_prec_float(tensor):
@@ -201,7 +217,7 @@ class DefaultFrameworkClassifier:
             if m_main is not None:
                 fp32_master_shapes[_strip_model_prefix(m_main.group(1))] = _tensor_shape(tensor)
             elif fqn.startswith("master:"):
-                fp32_master_shapes[fqn[len("master:") :]] = _tensor_shape(tensor)
+                fp32_master_shapes[_strip_model_prefix(fqn[len("master:") :])] = _tensor_shape(tensor)
 
         # Pass 2: assign (canonical_name, tensor_class) while guaranteeing uniqueness
         used_keys: set[tuple[str, str]] = set()

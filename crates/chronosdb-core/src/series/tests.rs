@@ -54,6 +54,28 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
     }
 
     #[test]
+    fn priority_cache_can_accept_matches_pin_same_priority_and_lru() {
+        let mut pinned = PriorityByteLruCache::new_scan_resistant(20);
+        assert!(pinned.can_accept_with_priority(&1u32, 0, 10));
+        assert_eq!(pinned.insert_with_priority(1u32, 0, 10, vec![1u8; 10]), (true, 0));
+        assert!(pinned.can_accept_with_priority(&2u32, 0, 10));
+        assert_eq!(pinned.insert_with_priority(2u32, 0, 10, vec![2u8; 10]), (true, 0));
+
+        // Same-priority incoming key 3 cannot evict pinned key 1 or 2
+        assert!(!pinned.can_accept_with_priority(&3u32, 0, 10));
+        // Updating existing key 1 with same size fits because key 1's existing bytes are freed
+        assert!(pinned.can_accept_with_priority(&1u32, 0, 10));
+        assert!(!pinned.can_accept_with_priority(&1u32, 0, 15));
+
+        // Lower-priority key 4 (priority 1) can be evicted by higher-priority key 5 (priority 0)
+        assert_eq!(pinned.insert_with_priority(1u32, 0, 10, vec![1u8; 10]), (true, 0));
+        pinned.remove(&2u32);
+        assert_eq!(pinned.insert_with_priority(4u32, 1, 10, vec![4u8; 10]), (true, 0));
+        assert!(pinned.can_accept_with_priority(&5u32, 0, 10));
+        assert!(!pinned.can_accept_with_priority(&6u32, 1, 10));
+    }
+
+    #[test]
     fn series_v2_wal_flush_reopen_append_view_and_summary_end_to_end() {
         let dir = temp_dir("e2e");
         let mut cfg = SeriesConfig {

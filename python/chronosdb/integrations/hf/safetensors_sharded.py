@@ -14,12 +14,18 @@ import numpy as np
 
 from ...io_safetensors import (
     _ST_TO_CHRONOS_DTYPE,
+    _merge_ext_dtypes_record,
     _parse_safetensors_header_from_file,
     read_safetensors_raw,
     write_safetensors_raw,
 )
 from ...store import SeriesStore
 from ...types import TensorInput, TensorOutput, TensorSpec, normalize_tensor_class
+from .._classifier import (
+    chronos_output_to_torch,
+    decode_fqn_map_records,
+    torch_tensor_to_chronos_view,
+)
 from .._distributed import atomic_write_bytes, atomic_write_json
 
 HF_FILE_RECORD_PREFIX = "__hf_file__:"
@@ -197,6 +203,7 @@ def ingest_hf_checkpoint_dir(
         small_records.update(extra_small_records)
 
     merged_st_meta: dict[str, str] = {}
+    fp8_ext: dict[tuple[str, str], str] = {}
     core: Any = getattr(store, "_core", None)
     if core is not None and callable(getattr(core, "ingest_multi_file_ranges", None)):
         entries: list[tuple[str, str, str, list[int], int, int, int]] = []
@@ -205,7 +212,11 @@ def ingest_hf_checkpoint_dir(
             file_size = spath.stat().st_size
             with spath.open("rb") as f:
                 resolved, shard_meta = _parse_safetensors_header_from_file(
-                    f, spath, file_size, class_resolver=class_resolver
+                    f,
+                    spath,
+                    file_size,
+                    class_resolver=class_resolver,
+                    ext_dtypes_out=fp8_ext,
                 )
             merged_st_meta.update(shard_meta)
             for file_offset, byte_len, canonical_name, tc, chronos_dt, shape in resolved:
@@ -222,43 +233,66 @@ def ingest_hf_checkpoint_dir(
             meta_bytes = json.dumps(merged_st_meta, sort_keys=True).encode("utf-8")
             small_records.setdefault(SAFETENSORS_METADATA_KEY, meta_bytes)
             small_records.setdefault(HF_METADATA_RECORD_KEY, meta_bytes)
+        _merge_ext_dtypes_record(small_records, fp8_ext)
         small_items = list(small_records.items()) if small_records else None
         return int(core.ingest_multi_file_ranges(int(step_id), shard_paths, entries, small_items))
 
     all_inputs: list[TensorInput] = []
     for spath in shard_paths:
-        inputs, shard_meta = read_safetensors_raw(spath, class_resolver=class_resolver)
+        inputs, shard_meta = read_safetensors_raw(
+            spath, class_resolver=class_resolver, ext_dtypes_out=fp8_ext
+        )
         merged_st_meta.update(shard_meta)
         all_inputs.extend(inputs)
     if merged_st_meta:
         meta_bytes = json.dumps(merged_st_meta, sort_keys=True).encode("utf-8")
         small_records.setdefault(SAFETENSORS_METADATA_KEY, meta_bytes)
         small_records.setdefault(HF_METADATA_RECORD_KEY, meta_bytes)
+    _merge_ext_dtypes_record(small_records, fp8_ext)
     return store.ingest_step(int(step_id), all_inputs, small_records=small_records or None)
+
+
+def _is_optimizer_spec(spec: TensorSpec, reverse_fqn: Mapping[tuple[str, str], str] | None) -> bool:
+    if spec.name.endswith(".__optim_step"):
+        return True
+    if reverse_fqn is not None:
+        orig = reverse_fqn.get((spec.name, spec.tensor_class))
+        if orig is not None and (
+            orig.startswith("optim.state.") or orig.startswith("optimizer.state.")
+        ):
+            return True
+    return False
 
 
 def _select_export_specs(
     specs: Sequence[TensorSpec],
     *,
     tensor_class: str | None,
+    reverse_fqn: Mapping[tuple[str, str], str] | None = None,
 ) -> list[TensorSpec]:
+    def _sort_key(s: TensorSpec) -> str:
+        if reverse_fqn is not None:
+            return reverse_fqn.get((s.name, s.tensor_class), s.name)
+        return s.name
+
+    filtered = [s for s in specs if not _is_optimizer_spec(s, reverse_fqn)]
     if tensor_class is not None:
         tc = normalize_tensor_class(tensor_class)
-        selected = [s for s in specs if s.tensor_class == tc]
-        return sorted(selected, key=lambda s: s.name)
+        selected = [s for s in filtered if s.tensor_class == tc]
+        return sorted(selected, key=_sort_key)
 
     by_name: dict[str, TensorSpec] = {}
-    for spec in specs:
+    for spec in filtered:
         if spec.tensor_class not in _WEIGHT_CLASS_PRIORITY:
             continue
         cur = by_name.get(spec.name)
         if cur is None or _WEIGHT_CLASS_PRIORITY[spec.tensor_class] < _WEIGHT_CLASS_PRIORITY[cur.tensor_class]:
             by_name[spec.name] = spec
     if not by_name:
-        for spec in specs:
+        for spec in filtered:
             if spec.name not in by_name:
                 by_name[spec.name] = spec
-    return sorted(by_name.values(), key=lambda s: s.name)
+    return sorted(by_name.values(), key=_sort_key)
 
 
 def _spec_byte_len(spec: TensorSpec) -> int:
@@ -332,21 +366,43 @@ def export_hf_checkpoint(
     dest.mkdir(parents=True, exist_ok=True)
 
     max_bytes = parse_max_shard_size(max_shard_size)
-    specs = _select_export_specs(store.list_step_tensors(sid), tensor_class=tensor_class)
+    smalls = store.read_small_records(sid)
+    fqn_map, ext_dtypes = decode_fqn_map_records(smalls)
+    reverse_fqn = {pair: fqn for fqn, pair in fqn_map.items()}
+    specs = _select_export_specs(
+        store.list_step_tensors(sid),
+        tensor_class=tensor_class,
+        reverse_fqn=reverse_fqn,
+    )
     if not specs:
         raise ValueError(f"no tensors selected for HF export at step {sid}")
     shards = _pack_specs_into_shards(specs, max_bytes)
-    smalls = store.read_small_records(sid)
     st_meta = _extract_safetensors_meta(smalls, sid)
+
+    def _build_shard_payload(
+        outputs: Sequence[TensorOutput],
+    ) -> tuple[dict[str, TensorOutput], dict[str, str]]:
+        shard_tensors: dict[str, TensorOutput] = {}
+        shard_ext: dict[str, str] = {}
+        for o in outputs:
+            tc = normalize_tensor_class(o.tensor_class)
+            export_name = reverse_fqn.get((o.name, tc), o.name)
+            shard_tensors[export_name] = o
+            ext_dt = ext_dtypes.get((o.name, tc))
+            if ext_dt is not None:
+                shard_ext[export_name] = ext_dt
+        return shard_tensors, shard_ext
 
     result_path: Path
     if len(shards) == 1:
         keys = [(s.name, s.tensor_class) for s in shards[0]]
         outputs = store.read_tensors(sid, keys)
+        shard_tensors, shard_ext = _build_shard_payload(outputs)
         result_path = write_safetensors_raw(
             dest / "model.safetensors",
-            {o.name: o for o in outputs},
+            shard_tensors,
             metadata=st_meta,
+            ext_dtypes=shard_ext or None,
         )
     else:
         total_size = sum(_spec_byte_len(s) for s in specs)
@@ -355,13 +411,16 @@ def export_hf_checkpoint(
         for idx, shard_specs in enumerate(shards, start=1):
             fname = f"model-{idx:05d}-of-{n_shards:05d}.safetensors"
             outputs = store.read_tensors(sid, [(s.name, s.tensor_class) for s in shard_specs])
+            shard_tensors, shard_ext = _build_shard_payload(outputs)
             write_safetensors_raw(
                 dest / fname,
-                {o.name: o for o in outputs},
+                shard_tensors,
                 metadata=st_meta,
+                ext_dtypes=shard_ext or None,
             )
             for s in shard_specs:
-                weight_map[s.name] = fname
+                export_name = reverse_fqn.get((s.name, s.tensor_class), s.name)
+                weight_map[export_name] = fname
 
         index_meta: dict[str, Any] = {"total_size": total_size}
         raw_idx_meta = smalls.get(HF_INDEX_METADATA_KEY)
@@ -445,24 +504,68 @@ def average_steps_to_hf(
     dest.mkdir(parents=True, exist_ok=True)
     max_bytes = parse_max_shard_size(max_shard_size)
 
-    specs = _select_export_specs(store.list_step_tensors(sids[0]), tensor_class=tensor_class)
+    meta_sid = sids[-1] if config_step_id is None else int(config_step_id)
+    smalls = store.read_small_records(meta_sid)
+    fqn_map, ext_dtypes = decode_fqn_map_records(smalls)
+    if not fqn_map and meta_sid != sids[0]:
+        smalls_0 = store.read_small_records(sids[0])
+        fqn_map, ext_dtypes_0 = decode_fqn_map_records(smalls_0)
+        if not ext_dtypes:
+            ext_dtypes = ext_dtypes_0
+    reverse_fqn = {pair: fqn for fqn, pair in fqn_map.items()}
+
+    specs = _select_export_specs(
+        store.list_step_tensors(sids[0]),
+        tensor_class=tensor_class,
+        reverse_fqn=reverse_fqn,
+    )
     if not specs:
         raise ValueError(f"no tensors selected for HF averaging at step {sids[0]}")
     shards = _pack_specs_into_shards(specs, max_bytes)
 
-    meta_sid = sids[-1] if config_step_id is None else int(config_step_id)
-    smalls = store.read_small_records(meta_sid)
     st_meta = _extract_safetensors_meta(smalls, sids[-1])
     st_meta["chronosdb_averaged_steps"] = json.dumps(sids)
 
-    def _compute_shard_inputs(shard_specs: Sequence[TensorSpec]) -> dict[str, TensorInput]:
+    def _compute_shard_inputs(
+        shard_specs: Sequence[TensorSpec],
+    ) -> tuple[dict[str, TensorInput], dict[str, str]]:
         out_map: dict[str, TensorInput] = {}
+        shard_ext: dict[str, str] = {}
         for spec in shard_specs:
             key = [(spec.name, spec.tensor_class)]
+            export_name = reverse_fqn.get((spec.name, spec.tensor_class), spec.name)
+            ext_dt = ext_dtypes.get((spec.name, spec.tensor_class))
+            if ext_dt is not None:
+                import torch
+
+                torch_ext_name = {"F8_E4M3": "float8_e4m3fn", "F8_E5M2": "float8_e5m2"}.get(
+                    ext_dt, ext_dt
+                )
+                target_dt = getattr(torch, torch_ext_name, None)
+                if target_dt is None:
+                    raise ValueError(f"current PyTorch build does not support {ext_dt!r}")
+                acc_t: torch.Tensor | None = None
+                for sid, w in zip(sids, norm_w, strict=True):
+                    t_out = store.read_tensors(sid, key)[0]
+                    term_t = chronos_output_to_torch(t_out, ext_dtype=torch_ext_name).to(torch.float64) * w
+                    acc_t = term_t if acc_t is None else (acc_t + term_t)
+                assert acc_t is not None
+                avg_fp8 = acc_t.to(target_dt)
+                storage_t, _ = torch_tensor_to_chronos_view(avg_fp8)
+                out_map[export_name] = TensorInput(
+                    export_name,
+                    np.ascontiguousarray(storage_t.numpy()),
+                    tensor_class=spec.tensor_class,
+                    dtype="u8",
+                    shape=tuple(avg_fp8.shape),
+                )
+                shard_ext[export_name] = ext_dt
+                continue
+
             if spec.dtype not in _FLOAT_DTYPES:
                 last_out = store.read_tensors(sids[-1], key)[0]
-                out_map[spec.name] = TensorInput(
-                    spec.name,
+                out_map[export_name] = TensorInput(
+                    export_name,
                     np.ascontiguousarray(last_out.array),
                     tensor_class=spec.tensor_class,
                     dtype=last_out.dtype,
@@ -476,21 +579,22 @@ def average_steps_to_hf(
                 term = _output_to_f64_numpy(t_out) * w
                 acc = term if acc is None else (acc + term)
             assert acc is not None
-            out_map[spec.name] = _f64_to_tensor_input(
-                spec.name,
+            out_map[export_name] = _f64_to_tensor_input(
+                export_name,
                 acc,
                 dtype=spec.dtype,
                 tensor_class=spec.tensor_class,
             )
-        return out_map
+        return out_map, shard_ext
 
     result_path: Path
     if len(shards) == 1:
-        shard_inputs = _compute_shard_inputs(shards[0])
+        shard_inputs, shard_ext = _compute_shard_inputs(shards[0])
         result_path = write_safetensors_raw(
             dest / "model.safetensors",
             shard_inputs,
             metadata=st_meta,
+            ext_dtypes=shard_ext or None,
         )
     else:
         total_size = sum(_spec_byte_len(s) for s in specs)
@@ -498,10 +602,16 @@ def average_steps_to_hf(
         n_shards = len(shards)
         for idx, shard_specs in enumerate(shards, start=1):
             fname = f"model-{idx:05d}-of-{n_shards:05d}.safetensors"
-            shard_inputs = _compute_shard_inputs(shard_specs)
-            write_safetensors_raw(dest / fname, shard_inputs, metadata=st_meta)
+            shard_inputs, shard_ext = _compute_shard_inputs(shard_specs)
+            write_safetensors_raw(
+                dest / fname,
+                shard_inputs,
+                metadata=st_meta,
+                ext_dtypes=shard_ext or None,
+            )
             for s in shard_specs:
-                weight_map[s.name] = fname
+                export_name = reverse_fqn.get((s.name, s.tensor_class), s.name)
+                weight_map[export_name] = fname
         index_obj = {
             "metadata": {"total_size": total_size},
             "weight_map": weight_map,

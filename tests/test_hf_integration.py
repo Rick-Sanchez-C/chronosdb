@@ -470,3 +470,230 @@ def test_load_hf_model_and_push_step_to_hub(tmp_path: Path) -> None:
         assert fake_hub.created_repos == [("org/tiny-chronos-model", False)]
         assert "config.json" in res["files"]
         assert any(f.endswith(".safetensors") for f in res["files"])
+
+
+def test_hf_fqn_restoration_fp8_roundtrip_and_trainer_config_tie_weights(tmp_path: Path) -> None:
+    class _InnerModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([nn.Linear(8, 8, bias=False)])
+            self.register_buffer("step", torch.tensor([42], dtype=torch.int64))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.layers[0](x)
+
+    class _PrefixedModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = _InnerModel()
+            self.config = {"hidden_size": 8, "architectures": ["PrefixedTiny"]}
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.model(x)
+
+    m = _PrefixedModel()
+    opt = torch.optim.AdamW(m.parameters(), lr=torch.tensor(1e-3))
+    m(torch.randn(2, 8)).sum().backward()
+    opt.step()
+
+    ckpt_dir = tmp_path / "prefixed_trainer"
+    final_hf = tmp_path / "prefixed_final"
+    cb = ChronosTrainerCallback(
+        ckpt_dir,
+        async_save=False,
+        log_forensics=True,
+        export_final_hf_dir=final_hf,
+    )
+    state = _MockTrainerState(global_step=5, epoch=1.0)
+    cb.on_save(None, state, None, model=m, optimizer=opt)
+    cb.on_save(None, _MockTrainerState(global_step=6, epoch=1.5), None, model=m, optimizer=opt)
+    # Sync mode must record exactly once per on_save (no duplicate forensics)
+    assert len(cb.forensics_history) == 2
+
+    expected_sd = {k: v.detach().clone() for k, v in m.state_dict().items()}
+    cb.on_train_end(None, state, None, model=m, optimizer=opt)
+
+    exported = load_safetensors_torch(str(final_hf / "model.safetensors"))
+    assert set(exported.keys()) == {"model.layers.0.weight", "model.step"}
+    assert (final_hf / "config.json").is_file()
+
+    # Restore via load_hf_model_from_chronos with use_empty_weights=False and strict=True
+    hydrated = load_hf_model_from_chronos(
+        ckpt_dir,
+        step_id=6,
+        model_factory=lambda _c: _PrefixedModel(),
+        use_empty_weights=False,
+        strict=True,
+    )
+    for k, v in expected_sd.items():
+        assert torch.equal(hydrated.state_dict()[k], v)
+
+    # Verify legitimate `.step` buffer and 0-D tensor `lr` restore cleanly
+    m2 = _PrefixedModel()
+    with torch.no_grad():
+        layer0 = m2.model.layers[0]
+        assert isinstance(layer0, nn.Linear)
+        layer0.weight.zero_()
+        step_buf = m2.model.get_buffer("step")
+        step_buf.zero_()
+    opt2 = torch.optim.AdamW(m2.parameters(), lr=torch.tensor(9e-1))
+    resume_trainer_from_chronos(ckpt_dir, m2, optimizer=opt2, step_id=6)
+    assert torch.equal(m2.model.get_buffer("step"), torch.tensor([42], dtype=torch.int64))
+    assert torch.equal(opt2.param_groups[0]["lr"], torch.tensor(1e-3))
+
+    # Average steps to HF preserves original `model.layers.*` FQN and excludes optimizer states
+    with SeriesStore.open(ckpt_dir / "ranks" / "rank_00000") as st:
+        avg_dir = tmp_path / "prefixed_avg"
+        avg_file = average_steps_to_hf(st, [5, 6], avg_dir)
+        avg_loaded = load_safetensors_torch(str(avg_file))
+        assert set(avg_loaded.keys()) == {"model.layers.0.weight", "model.step"}
+
+    # FP8 safetensors ingest + export + average roundtrip
+    fp8_dt = getattr(torch, "float8_e4m3fn", None)
+    if fp8_dt is not None:
+        from chronosdb.io_safetensors import export_step_to_safetensors, ingest_safetensors_file
+
+        raw_u8 = torch.arange(16, dtype=torch.uint8).reshape(4, 4)
+        fp8_t = raw_u8.view(fp8_dt)
+        fp8_src = tmp_path / "fp8_src.safetensors"
+        from safetensors.torch import save_file as st_save_file
+
+        st_save_file({"model.fp8_w": fp8_t}, str(fp8_src))
+        with SeriesStore.create(tmp_path / "fp8_store", view=ViewConfig(enabled=False)) as s:
+            ingest_safetensors_file(s, 1, fp8_src)
+            fp8_out = tmp_path / "fp8_out.safetensors"
+            export_step_to_safetensors(s, 1, fp8_out)
+            reloaded_fp8 = load_safetensors_torch(str(fp8_out))
+            assert reloaded_fp8["model.fp8_w"].dtype == fp8_dt
+            assert torch.equal(reloaded_fp8["model.fp8_w"].view(torch.uint8), raw_u8)
+
+
+def test_hf_accelerate_multi_model_and_zero_models(tmp_path: Path) -> None:
+    l1 = nn.Linear(4, 4, bias=False)
+    l2 = nn.Linear(4, 2, bias=False)
+    m1 = nn.Sequential(l1)
+    m2 = nn.Sequential(l2)
+    opt = torch.optim.AdamW(list(m1.parameters()) + list(m2.parameters()), lr=1e-2)
+    sched = torch.optim.lr_scheduler.StepLR(opt, step_size=2, gamma=0.5)
+    (m2(m1(torch.randn(2, 4)))).sum().backward()
+    opt.step()
+    sched.step()
+
+    exp1 = l1.weight.detach().clone()
+    exp2 = l2.weight.detach().clone()
+
+    acc = _MockAccelerator([m1, m2], [opt], [sched], [])
+    with ChronosAccelerateCheckpointer(tmp_path / "acc_multi", async_save=False) as ckpt:
+        ckpt.save_state(acc, step_id=1)
+
+    l1_b = nn.Linear(4, 4, bias=False)
+    l2_b = nn.Linear(4, 2, bias=False)
+    m1_b = nn.Sequential(l1_b)
+    m2_b = nn.Sequential(l2_b)
+    with torch.no_grad():
+        l1_b.weight.zero_()
+        l2_b.weight.zero_()
+    opt_b = torch.optim.AdamW(list(m1_b.parameters()) + list(m2_b.parameters()), lr=1.0)
+    sched_b = torch.optim.lr_scheduler.StepLR(opt_b, step_size=2, gamma=0.5)
+    acc_b = _MockAccelerator([m1_b, m2_b], [opt_b], [sched_b], [])
+    with ChronosAccelerateCheckpointer(tmp_path / "acc_multi") as ckpt:
+        ckpt.load_state(acc_b, step_id=1)
+    assert torch.equal(l1_b.weight, exp1)
+    assert torch.equal(l2_b.weight, exp2)
+    assert sched_b.get_last_lr() == sched.get_last_lr()
+
+    # Zero-model state save/load
+    counter = _CounterState(99)
+    acc_empty = _MockAccelerator([], [], [], [counter])
+    with ChronosAccelerateCheckpointer(tmp_path / "acc_empty", async_save=False) as ckpt:
+        ckpt.save_state(acc_empty, step_id=1)
+    counter2 = _CounterState(0)
+    with ChronosAccelerateCheckpointer(tmp_path / "acc_empty") as ckpt:
+        ckpt.load_state(_MockAccelerator([], [], [], [counter2]), step_id=1)
+    assert counter2.count == 99
+
+
+def test_hf_peft_multi_adapter_filtering_and_key_normalization(tmp_path: Path) -> None:
+    class _MultiAdapterModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base = nn.Parameter(torch.ones(4, 4), requires_grad=False)
+            self.layer = nn.Module()
+            a_a = nn.Linear(4, 2, bias=False)
+            a_b = nn.Linear(4, 2, bias=False)
+            b_a = nn.Linear(2, 4, bias=False)
+            b_b = nn.Linear(2, 4, bias=False)
+            with torch.no_grad():
+                a_a.weight.fill_(1.5)
+                a_b.weight.fill_(7.5)
+                b_a.weight.fill_(2.5)
+                b_b.weight.fill_(8.5)
+            self.layer.lora_A = nn.ModuleDict({"adapter_a": a_a, "adapter_b": a_b})
+            self.layer.lora_B = nn.ModuleDict({"adapter_a": b_a, "adapter_b": b_b})
+            self.peft_config = {
+                "adapter_a": {"peft_type": "LORA", "r": 2},
+                "adapter_b": {"peft_type": "LORA", "r": 2},
+            }
+
+    model = _MultiAdapterModel()
+    root = tmp_path / "peft_multi"
+    with ChronosPeftCheckpointer(root, async_save=False) as ckpt:
+        ckpt.save(1, model, adapter_name="adapter_a")
+        out_dir = tmp_path / "peft_multi_export"
+        st_path = ckpt.export_peft_adapter(1, out_dir)
+
+    exported = load_safetensors_torch(str(st_path))
+    assert set(exported.keys()) == {"layer.lora_A.weight", "layer.lora_B.weight"}
+    assert torch.equal(exported["layer.lora_A.weight"], torch.full((2, 4), 1.5))
+    assert torch.equal(exported["layer.lora_B.weight"], torch.full((4, 2), 2.5))
+
+
+def test_hf_hub_tied_weights_and_strict_checks(tmp_path: Path) -> None:
+    class _TiedModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(8, 4)
+            self.head = nn.Linear(4, 8, bias=False)
+            self.tie_weights()
+
+        def tie_weights(self) -> None:
+            self.head.weight = self.embed.weight
+
+    ref = _TiedModel()
+    src_dir = tmp_path / "tied_src"
+    # Save deduplicated state_dict (as safetensors does when weights are tied)
+    _write_mock_hf_sharded_dir(
+        src_dir,
+        {"embed.weight": ref.embed.weight.detach().clone()},
+        num_shards=1,
+        extra_files={"config.json": b"{}"},
+    )
+    with SeriesStore.create(tmp_path / "tied_store", view=ViewConfig(enabled=False)) as st:
+        ingest_hf_checkpoint_dir(st, 1, src_dir)
+        hydrated = load_hf_model_from_chronos(
+            st,
+            1,
+            model_factory=lambda _c: _TiedModel(),
+            use_empty_weights=False,
+            strict=True,
+        )
+        assert hydrated.head.weight.data_ptr() == hydrated.embed.weight.data_ptr()
+        assert torch.equal(hydrated.head.weight, ref.embed.weight)
+
+        # Extra unexpected tensor triggers RuntimeError when strict=True
+        st.ingest_step(
+            2,
+            [
+                TensorInput("embed.weight", ref.embed.weight.detach().numpy()),
+                TensorInput("unexpected.bias", np.zeros((4,), dtype=np.float32)),
+            ],
+            small_records={f"{HF_FILE_RECORD_PREFIX}config.json": b"{}"},
+        )
+        with pytest.raises(RuntimeError, match="unexpected"):
+            load_hf_model_from_chronos(
+                st,
+                2,
+                model_factory=lambda _c: _TiedModel(),
+                use_empty_weights=False,
+                strict=True,
+            )

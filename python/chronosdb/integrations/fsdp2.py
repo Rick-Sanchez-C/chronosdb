@@ -7,7 +7,7 @@ import json
 import math
 import pickle
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
@@ -34,10 +34,13 @@ from ._distributed import (
     GLOBAL_RANK_STORE_CACHE,
     STEP_META_FILENAME,
     atomic_write_json,
+    capture_rng_bytes,
     ensure_local_world_size_env,
-    open_or_create_rank_store,
+    get_dist_rank_and_world,
+    open_rank_store_readonly,
     rank_store_dir,
     resolve_step_id,
+    restore_rng_bytes,
     step_dir,
 )
 from .dcp import (
@@ -47,6 +50,8 @@ from .dcp import (
     _ChronosStorageItem,
     list_dcp_steps,
 )
+
+_CHUNK_SUFFIX_RE = re.compile(r"__chunk\d+$")
 
 _SHARD_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB|KIB|MIB|GIB|TIB)?\s*$", re.IGNORECASE)
 _SHARD_SIZE_MULT: dict[str, int] = {
@@ -64,6 +69,8 @@ _SHARD_SIZE_MULT: dict[str, int] = {
 
 
 def _parse_shard_size(size: int | str) -> int:
+    if isinstance(size, bool):
+        raise ValueError(f"max_shard_size must be int or str, not bool ({size!r})")
     if isinstance(size, int):
         if size <= 0:
             raise ValueError(f"max_shard_size must be > 0, got {size}")
@@ -101,13 +108,24 @@ def _torch_to_chronos_dtype_name(dt: torch.dtype) -> str:
     return res
 
 
-def _torch_tensor_to_tensor_input(name: str, tensor: torch.Tensor) -> TensorInput:
-    storage_t, _ext = torch_tensor_to_chronos_view(tensor.detach().cpu().contiguous())
+def _torch_tensor_to_tensor_input_with_ext(
+    name: str,
+    tensor: torch.Tensor,
+) -> tuple[TensorInput, str | None]:
+    storage_t, ext = torch_tensor_to_chronos_view(tensor.detach().cpu().contiguous())
     if storage_t.dtype == torch.bfloat16:
         arr = storage_t.view(torch.uint16).numpy()
-        return TensorInput(name, arr, tensor_class="master", dtype="bf16", shape=tuple(tensor.shape))
+        return (
+            TensorInput(name, arr, tensor_class="master", dtype="bf16", shape=tuple(tensor.shape)),
+            ext,
+        )
     dt_name = _torch_to_chronos_dtype_name(storage_t.dtype)
-    return TensorInput(name, storage_t.numpy(), tensor_class="master", dtype=dt_name, shape=tuple(tensor.shape))
+    return (
+        TensorInput(
+            name, storage_t.numpy(), tensor_class="master", dtype=dt_name, shape=tuple(tensor.shape)
+        ),
+        ext,
+    )
 
 
 def _write_sharded_safetensors(
@@ -118,16 +136,28 @@ def _write_sharded_safetensors(
     metadata: Mapping[str, str] | None = None,
 ) -> Path:
     max_bytes = _parse_shard_size(max_shard_size)
-    dest = Path(out_dir)
-    dest.mkdir(parents=True, exist_ok=True)
-
     ordered_keys = sorted(tensors.keys())
+    sizes = {k: int(tensors[k].numel()) * int(tensors[k].element_size()) for k in ordered_keys}
+    shards = _pack_keys_by_bytes(ordered_keys, sizes, max_bytes)
+    return _write_sharded_safetensors_streaming(
+        shards,
+        sum(sizes.values()),
+        lambda k: tensors[k],
+        out_dir,
+        metadata=metadata,
+    )
+
+
+def _pack_keys_by_bytes(
+    ordered_keys: Sequence[str],
+    byte_sizes: Mapping[str, int],
+    max_bytes: int,
+) -> list[list[str]]:
     shards: list[list[str]] = []
     cur_shard: list[str] = []
     cur_bytes = 0
     for k in ordered_keys:
-        t = tensors[k]
-        t_bytes = int(t.numel()) * int(t.element_size())
+        t_bytes = int(byte_sizes[k])
         if cur_shard and cur_bytes + t_bytes > max_bytes:
             shards.append(cur_shard)
             cur_shard = []
@@ -136,23 +166,57 @@ def _write_sharded_safetensors(
         cur_bytes += t_bytes
     if cur_shard or not shards:
         shards.append(cur_shard)
+    return shards
+
+
+def _write_sharded_safetensors_streaming(
+    shards: Sequence[Sequence[str]],
+    total_size: int,
+    load_tensor_fn: Callable[[str], torch.Tensor],
+    out_dir: str | PathLike[str],
+    *,
+    metadata: Mapping[str, str] | None = None,
+) -> Path:
+    """Writes pre-planned shards one shard at a time so host RAM stays bounded to `O(max_shard_size)`."""
+    dest = Path(out_dir)
+    dest.mkdir(parents=True, exist_ok=True)
 
     if len(shards) == 1:
-        inputs = {k: _torch_tensor_to_tensor_input(k, tensors[k]) for k in shards[0]}
-        return write_safetensors_raw(dest / "model.safetensors", inputs, metadata=metadata)
+        inputs: dict[str, TensorInput] = {}
+        ext_dtypes: dict[str, str] = {}
+        for k in shards[0]:
+            ti, ext = _torch_tensor_to_tensor_input_with_ext(k, load_tensor_fn(k))
+            inputs[k] = ti
+            if ext is not None:
+                ext_dtypes[k] = ext
+        return write_safetensors_raw(
+            dest / "model.safetensors",
+            inputs,
+            metadata=metadata,
+            ext_dtypes=ext_dtypes or None,
+        )
 
-    total_size = sum(int(t.numel()) * int(t.element_size()) for t in tensors.values())
     weight_map: dict[str, str] = {}
     n_shards = len(shards)
     for idx, keys in enumerate(shards, start=1):
         fname = f"model-{idx:05d}-of-{n_shards:05d}.safetensors"
-        inputs = {k: _torch_tensor_to_tensor_input(k, tensors[k]) for k in keys}
-        write_safetensors_raw(dest / fname, inputs, metadata=metadata)
+        inputs = {}
+        ext_dtypes = {}
         for k in keys:
+            ti, ext = _torch_tensor_to_tensor_input_with_ext(k, load_tensor_fn(k))
+            inputs[k] = ti
+            if ext is not None:
+                ext_dtypes[k] = ext
             weight_map[k] = fname
+        write_safetensors_raw(
+            dest / fname,
+            inputs,
+            metadata=metadata,
+            ext_dtypes=ext_dtypes or None,
+        )
 
     index_obj = {
-        "metadata": {"total_size": total_size},
+        "metadata": {"total_size": int(total_size)},
         "weight_map": weight_map,
     }
     atomic_write_json(dest / "model.safetensors.index.json", index_obj)
@@ -221,7 +285,7 @@ def _normalize_optimizers(
 
 
 class ChronosFSDP2State(Stateful):
-    """DCP ``Stateful`` wrapper for PyTorch FSDP2 models, optimizers, buffers, and extra state."""
+    """DCP ``Stateful`` wrapper for PyTorch FSDP2 models, optimizers, buffers, RNG, and extra state."""
 
     def __init__(
         self,
@@ -230,12 +294,18 @@ class ChronosFSDP2State(Stateful):
         *,
         extra_state: dict[str, Any] | None = None,
         options: StateDictOptions | None = None,
+        save_rng: bool = False,
+        load_rng_key: str | None = None,
+        rank: int = 0,
     ) -> None:
         self.model = model
         self.optimizers = _normalize_optimizers(optimizers)
         self._has_extra = extra_state is not None
         self.extra_state: dict[str, Any] = dict(extra_state) if extra_state is not None else {}
         self.options = options or StateDictOptions(full_state_dict=False, cpu_offload=False)
+        self._save_rng = bool(save_rng)
+        self._load_rng_key = load_rng_key
+        self._rank = int(rank)
 
     def buffer_names(self) -> set[str]:
         names: set[str] = set()
@@ -256,6 +326,10 @@ class ChronosFSDP2State(Stateful):
             out["optim"] = optim_sd
         if self._has_extra:
             out["extra"] = io.BytesIO(pickle.dumps(self.extra_state))
+        if self._save_rng:
+            out[f"rng_rank_{self._rank}"] = io.BytesIO(capture_rng_bytes())
+        elif self._load_rng_key is not None:
+            out[self._load_rng_key] = io.BytesIO()
         return out
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
@@ -278,6 +352,11 @@ class ChronosFSDP2State(Stateful):
                         self.extra_state = dict(loaded)
             elif isinstance(raw_extra, Mapping):
                 self.extra_state = dict(raw_extra)
+        if self._load_rng_key is not None and self._load_rng_key in state_dict:
+            raw_rng = state_dict[self._load_rng_key]
+            rng_bytes = raw_rng.getvalue() if isinstance(raw_rng, io.BytesIO) else bytes(raw_rng)
+            if rng_bytes:
+                restore_rng_bytes(rng_bytes)
 
 
 class ChronosFSDP2Checkpointer:
@@ -352,17 +431,21 @@ class ChronosFSDP2Checkpointer:
         optimizers: torch.optim.Optimizer | Iterable[torch.optim.Optimizer] | None = None,
         *,
         extra_state: dict[str, Any] | None = None,
+        save_rng: bool = False,
         async_save: bool = True,
         process_group: Any = None,
         no_dist: bool = False,
         options: StateDictOptions | None = None,
     ) -> Any:
         self.wait()
+        rank, _ = get_dist_rank_and_world(process_group)
         state = ChronosFSDP2State(
             model,
             optimizers,
             extra_state=extra_state,
             options=options or self._options,
+            save_rng=save_rng,
+            rank=rank,
         )
         writer = ChronosStorageWriter(
             self.root_path,
@@ -373,6 +456,7 @@ class ChronosFSDP2Checkpointer:
             non_blocking=self._non_blocking,
             flush_on_finish=self._flush_on_finish,
             buffer_names=state.buffer_names(),
+            process_group=process_group,
         )
         payload = {"app": state}
         if async_save:
@@ -398,22 +482,41 @@ class ChronosFSDP2Checkpointer:
         *,
         step_id: int | Literal["latest"] = "latest",
         extra_state: dict[str, Any] | None = None,
+        restore_rng: bool = True,
         process_group: Any = None,
         no_dist: bool = False,
-        open_recover: bool = True,
+        open_recover: bool = False,
         options: StateDictOptions | None = None,
     ) -> dict[str, Any]:
         self.wait()
-        state = ChronosFSDP2State(
-            model,
-            optimizers,
-            extra_state=extra_state,
-            options=options or self._options,
-        )
         reader = ChronosStorageReader(
             self.root_path,
             step_id=step_id,
             open_recover=open_recover,
+            process_group=process_group,
+        )
+        md = reader.read_metadata()
+        sd_meta = md.state_dict_metadata or {}
+        has_saved_extra = "app.extra" in sd_meta
+        resolved_extra = (
+            dict(extra_state) if extra_state is not None else {}
+        ) if has_saved_extra else None
+
+        rank, _ = get_dist_rank_and_world(process_group)
+        load_rng_key: str | None = None
+        if restore_rng:
+            if f"app.rng_rank_{rank}" in sd_meta:
+                load_rng_key = f"rng_rank_{rank}"
+            elif "app.rng_rank_0" in sd_meta:
+                load_rng_key = "rng_rank_0"
+
+        state = ChronosFSDP2State(
+            model,
+            optimizers,
+            extra_state=resolved_extra,
+            options=options or self._options,
+            load_rng_key=load_rng_key,
+            rank=rank,
         )
         cast(Any, dcp).load(
             {"app": state},
@@ -492,8 +595,34 @@ def _borrow_store(root: Path, rank: int) -> tuple[SeriesStore, bool]:
     cached = GLOBAL_RANK_STORE_CACHE.get_if_open(root, rank)
     if cached is not None:
         return cached, False
-    store = open_or_create_rank_store(rank_store_dir(root, rank), recover=True)
-    return store, True
+    return open_rank_store_readonly(rank_store_dir(root, rank)), True
+
+
+def _nan_hypot(values: Iterable[float]) -> float:
+    vals = list(values)
+    if not vals:
+        return 0.0
+    if any(math.isnan(v) for v in vals):
+        return float("nan")
+    return math.hypot(*vals)
+
+
+def _nan_min(values: Iterable[float]) -> float:
+    vals = list(values)
+    if not vals:
+        return float("nan")
+    if any(math.isnan(v) for v in vals):
+        return float("nan")
+    return min(vals)
+
+
+def _nan_max(values: Iterable[float]) -> float:
+    vals = list(values)
+    if not vals:
+        return float("nan")
+    if any(math.isnan(v) for v in vals):
+        return float("nan")
+    return max(vals)
 
 
 def read_distributed_summary(
@@ -507,6 +636,7 @@ def read_distributed_summary(
     target_steps = list_dcp_steps(root) if step_ids is None else [int(s) for s in step_ids]
     if not target_steps:
         return {}
+    tensor_filter = set(tensors) if tensors is not None else None
     ranks = _discover_ranks_for_steps(root, target_steps)
     per_step_per_tensor: dict[int, dict[str, list[TensorSummary]]] = {sid: {} for sid in target_steps}
 
@@ -520,11 +650,14 @@ def read_distributed_summary(
             query_steps = [s for s in target_steps if s in avail]
             if not query_steps:
                 continue
-            rank_sums = store.read_summary(query_steps, tensors=tensors)
+            rank_sums = store.read_summary(query_steps, tensors=None)
             for sid, items in rank_sums.items():
                 bucket = per_step_per_tensor[sid]
                 for t_name, t_sum in items.items():
-                    bucket.setdefault(t_name, []).append(t_sum)
+                    base_name = _CHUNK_SUFFIX_RE.sub("", t_name)
+                    if tensor_filter is not None and base_name not in tensor_filter and t_name not in tensor_filter:
+                        continue
+                    bucket.setdefault(base_name, []).append(t_sum)
         finally:
             if should_close:
                 store.close()
@@ -533,26 +666,33 @@ def read_distributed_summary(
     for sid in target_steps:
         step_map: dict[str, DistributedTensorSummary] = {}
         for t_name, shards in per_step_per_tensor[sid].items():
-            w_sq = sum(s.w_norm * s.w_norm for s in shards)
-            w_norm = math.sqrt(w_sq)
+            w_norm = _nan_hypot(s.w_norm for s in shards)
             has_m = any(s.has_m for s in shards)
-            m_sq = sum(s.m_norm * s.m_norm for s in shards if s.has_m)
-            m_norm = math.sqrt(m_sq) if has_m else float("nan")
-            m_absmax = max((s.m_absmax for s in shards if s.has_m), default=float("nan"))
+            m_shards = [s for s in shards if s.has_m]
+            m_norm = _nan_hypot(s.m_norm for s in m_shards) if has_m else float("nan")
+            m_absmax = _nan_max(s.m_absmax for s in m_shards) if has_m else float("nan")
 
             has_v = any(s.has_v for s in shards)
             v_shards = [s for s in shards if s.has_v]
-            v_min = min((s.v_min for s in v_shards), default=float("nan"))
-            v_max = max((s.v_max for s in v_shards), default=float("nan"))
+            v_min = _nan_min(s.v_min for s in v_shards) if has_v else float("nan")
+            v_max = _nan_max(s.v_max for s in v_shards) if has_v else float("nan")
             v_zeros = sum(s.v_zeros for s in v_shards)
             v_hist = np.zeros(64, dtype=np.uint64)
             for s in v_shards:
                 v_hist += s.v_hist.astype(np.uint64)
 
-            has_upd = any(s.has_upd_ref for s in shards)
-            upd_shards = [s for s in shards if s.has_upd_ref]
-            upd_norm = math.sqrt(sum(s.upd_norm * s.upd_norm for s in upd_shards)) if has_upd else float("nan")
-            upd_ratio = (upd_norm / w_norm) if (has_upd and w_norm > 0.0) else (0.0 if has_upd else float("nan"))
+            upd_ref_steps = {s.upd_ref_step for s in shards}
+            has_upd = bool(shards) and all(s.has_upd_ref for s in shards) and len(upd_ref_steps) == 1
+            upd_norm = _nan_hypot(s.upd_norm for s in shards) if has_upd else float("nan")
+            if has_upd:
+                if math.isnan(w_norm) or math.isnan(upd_norm):
+                    upd_ratio = float("nan")
+                elif w_norm > 0.0:
+                    upd_ratio = upd_norm / w_norm
+                else:
+                    upd_ratio = 0.0
+            else:
+                upd_ratio = float("nan")
 
             step_map[t_name] = DistributedTensorSummary(
                 step_id=sid,
@@ -649,29 +789,43 @@ def consolidate_to_safetensors(
     include_prefixes: tuple[str, ...] = ("app.model.", "model."),
     strip_prefix: bool = True,
 ) -> Path:
-    """Offline pure-CPU consolidation of a sharded FSDP2/DCP checkpoint step into `.safetensors`."""
+    """Offline pure-CPU bounded-RAM consolidation of a sharded FSDP2/DCP step into `.safetensors`."""
     root = Path(root_path)
     sid = resolve_step_id(root, step_id, marker_filename=DCP_METADATA_FILENAME)
     metadata = _load_metadata_for_step(root, sid)
     fqns = _select_model_fqns(metadata, include_prefixes=include_prefixes)
 
+    max_bytes = _parse_shard_size(max_shard_size)
+    out_to_fqn: dict[str, str] = {}
+    byte_sizes: dict[str, int] = {}
+    for fqn in fqns:
+        out_name = _strip_export_prefix(fqn, include_prefixes) if strip_prefix else fqn
+        t_meta = metadata.state_dict_metadata[fqn]
+        assert isinstance(t_meta, TensorStorageMetadata)
+        out_to_fqn[out_name] = fqn
+        byte_sizes[out_name] = int(math.prod(int(d) for d in t_meta.size)) * int(
+            t_meta.properties.dtype.itemsize
+        )
+
+    ordered_outs = sorted(out_to_fqn.keys())
+    shards = _pack_keys_by_bytes(ordered_outs, byte_sizes, max_bytes)
+    total_size = sum(byte_sizes.values())
+
     store_cache: dict[int, tuple[SeriesStore, bool]] = {}
-    gathered: dict[str, torch.Tensor] = {}
     try:
-        for fqn in fqns:
-            out_name = _strip_export_prefix(fqn, include_prefixes) if strip_prefix else fqn
-            gathered[out_name] = _gather_global_tensor_from_step(root, sid, metadata, fqn, store_cache)
+        return _write_sharded_safetensors_streaming(
+            shards,
+            total_size,
+            lambda out_name: _gather_global_tensor_from_step(
+                root, sid, metadata, out_to_fqn[out_name], store_cache
+            ),
+            out_dir,
+            metadata={"chronosdb_step_id": str(sid), "format": "pt"},
+        )
     finally:
         for store, should_close in store_cache.values():
             if should_close:
                 store.close()
-
-    return _write_sharded_safetensors(
-        gathered,
-        out_dir,
-        max_shard_size=max_shard_size,
-        metadata={"chronosdb_step_id": str(sid), "format": "pt"},
-    )
 
 
 def average_distributed_steps(
@@ -702,42 +856,56 @@ def average_distributed_steps(
     step_metas = {sid: _load_metadata_for_step(root, sid) for sid in sids}
     fqns = _select_model_fqns(step_metas[sids[0]], include_prefixes=include_prefixes)
 
+    max_bytes = _parse_shard_size(max_shard_size)
+    out_to_fqn: dict[str, str] = {}
+    byte_sizes: dict[str, int] = {}
+    for fqn in fqns:
+        out_name = _strip_export_prefix(fqn, include_prefixes) if strip_prefix else fqn
+        first_meta = step_metas[sids[0]].state_dict_metadata[fqn]
+        assert isinstance(first_meta, TensorStorageMetadata)
+        out_to_fqn[out_name] = fqn
+        byte_sizes[out_name] = int(math.prod(int(d) for d in first_meta.size)) * int(
+            first_meta.properties.dtype.itemsize
+        )
+
+    ordered_outs = sorted(out_to_fqn.keys())
+    shards = _pack_keys_by_bytes(ordered_outs, byte_sizes, max_bytes)
+    total_size = sum(byte_sizes.values())
+
     store_cache: dict[int, tuple[SeriesStore, bool]] = {}
-    averaged: dict[str, torch.Tensor] = {}
+
+    def _compute_avg_tensor(out_name: str) -> torch.Tensor:
+        fqn = out_to_fqn[out_name]
+        first_meta = step_metas[sids[0]].state_dict_metadata[fqn]
+        assert isinstance(first_meta, TensorStorageMetadata)
+        target_dt = first_meta.properties.dtype
+        if not target_dt.is_floating_point:
+            return _gather_global_tensor_from_step(
+                root, sids[-1], step_metas[sids[-1]], fqn, store_cache
+            )
+        acc_f64: torch.Tensor | None = None
+        for sid, w in zip(sids, norm_w, strict=True):
+            t = _gather_global_tensor_from_step(root, sid, step_metas[sid], fqn, store_cache)
+            t_f64 = t.to(torch.float64) * w
+            acc_f64 = t_f64 if acc_f64 is None else (acc_f64 + t_f64)
+        assert acc_f64 is not None
+        return acc_f64.to(target_dt)
+
     try:
-        for fqn in fqns:
-            out_name = _strip_export_prefix(fqn, include_prefixes) if strip_prefix else fqn
-            first_meta = step_metas[sids[0]].state_dict_metadata[fqn]
-            assert isinstance(first_meta, TensorStorageMetadata)
-            target_dt = first_meta.properties.dtype
-
-            if not target_dt.is_floating_point:
-                averaged[out_name] = _gather_global_tensor_from_step(
-                    root, sids[-1], step_metas[sids[-1]], fqn, store_cache
-                )
-                continue
-
-            acc_f64: torch.Tensor | None = None
-            for sid, w in zip(sids, norm_w, strict=True):
-                t = _gather_global_tensor_from_step(root, sid, step_metas[sid], fqn, store_cache)
-                t_f64 = t.to(torch.float64) * w
-                acc_f64 = t_f64 if acc_f64 is None else (acc_f64 + t_f64)
-            assert acc_f64 is not None
-            averaged[out_name] = acc_f64.to(target_dt)
+        return _write_sharded_safetensors_streaming(
+            shards,
+            total_size,
+            _compute_avg_tensor,
+            out_dir,
+            metadata={
+                "chronosdb_averaged_steps": json.dumps(sids),
+                "format": "pt",
+            },
+        )
     finally:
         for store, should_close in store_cache.values():
             if should_close:
                 store.close()
-
-    return _write_sharded_safetensors(
-        averaged,
-        out_dir,
-        max_shard_size=max_shard_size,
-        metadata={
-            "chronosdb_averaged_steps": json.dumps(sids),
-            "format": "pt",
-        },
-    )
 
 
 __all__ = [

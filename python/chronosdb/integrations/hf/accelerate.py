@@ -12,10 +12,24 @@ from typing import Any, Literal, Self
 
 from ... import adapters
 from ...adapters import PinnedBufferPool
-from .._distributed import GLOBAL_RANK_STORE_CACHE, get_dist_rank_and_world, list_committed_steps
+from ...types import normalize_tensor_class
+from .._classifier import (
+    EXT_DTYPES_RECORD_KEY,
+    FQN_MAP_RECORD_KEY,
+    chronos_output_to_torch,
+    decode_fqn_map_records,
+)
+from .._distributed import (
+    GLOBAL_RANK_STORE_CACHE,
+    capture_rng_bytes,
+    get_dist_rank_and_world,
+    list_committed_steps,
+    restore_rng_bytes,
+)
 from ..dcp import DCP_METADATA_FILENAME
 from ..fsdp2 import ChronosFSDP2Checkpointer
 from ._train_state import (
+    RNG_STATE_RECORD_KEY,
     collect_training_payload,
     has_dtensors,
     open_or_get_hf_store,
@@ -157,6 +171,7 @@ class ChronosAccelerateCheckpointer:
                 models[0],
                 optimizers or None,
                 extra_state=extra,
+                save_rng=self.save_rng,
                 async_save=use_async,
             )
             return sid
@@ -202,16 +217,19 @@ class ChronosAccelerateCheckpointer:
                     protocol=pickle.HIGHEST_PROTOCOL,
                 )
         else:
+            if self.save_rng:
+                merged_records[RNG_STATE_RECORD_KEY] = capture_rng_bytes()
             for idx, m in enumerate(models):
-                t_i, r_i = collect_training_payload(
-                    m,
-                    save_rng=(self.save_rng and idx == 0),
-                )
+                t_i, r_i = collect_training_payload(m, save_rng=False)
                 for (cname, tc), tv in t_i.items():
                     merged_tensors[(f"model_{idx}.{cname}", tc)] = tv
+                model_meta: dict[str, str] = {}
+                if FQN_MAP_RECORD_KEY in r_i:
+                    model_meta[FQN_MAP_RECORD_KEY] = r_i[FQN_MAP_RECORD_KEY].decode("utf-8")
+                if EXT_DTYPES_RECORD_KEY in r_i:
+                    model_meta[EXT_DTYPES_RECORD_KEY] = r_i[EXT_DTYPES_RECORD_KEY].decode("utf-8")
                 merged_records[f"__chronos_accelerate_model_{idx}_meta__"] = json.dumps(
-                    {k: v.decode("utf-8") for k, v in r_i.items() if k.startswith("__chronos_fqn") or k.startswith("__chronos_ext")},
-                    sort_keys=True,
+                    model_meta, sort_keys=True
                 ).encode("utf-8")
             merged_records["__chronos_accelerate_multi__"] = pickle.dumps(
                 {
@@ -269,6 +287,8 @@ class ChronosAccelerateCheckpointer:
                 models[0],
                 optimizers or None,
                 step_id=sid,
+                extra_state={},
+                restore_rng=restore_rng,
             )
             saved_scheds = extra.get("schedulers", [])
             for sched, sd in zip(schedulers, saved_scheds, strict=True):
@@ -303,15 +323,44 @@ class ChronosAccelerateCheckpointer:
 
             step = store.read_step(sid)
             smalls = step.small_records
+            model_reverse_fqns: dict[int, dict[tuple[str, str], str]] = {}
+            model_ext_dtypes: dict[int, dict[tuple[str, str], str]] = {}
+            for idx in range(len(models)):
+                raw_m_meta = smalls.get(f"__chronos_accelerate_model_{idx}_meta__")
+                if raw_m_meta is not None:
+                    parsed_m_meta = json.loads(raw_m_meta.decode("utf-8"))
+                    sub_smalls = {
+                        k: str(v).encode("utf-8") for k, v in parsed_m_meta.items()
+                    }
+                    fmap, ext_map = decode_fqn_map_records(sub_smalls)
+                    model_reverse_fqns[idx] = {pair: fqn for fqn, pair in fmap.items()}
+                    model_ext_dtypes[idx] = ext_map
+
             by_prefix: dict[int, dict[str, Any]] = {}
             for out in step.tensors:
                 if out.name.startswith("model_") and "." in out.name:
                     prefix, rel = out.name.split(".", 1)
                     if prefix[6:].isdigit():
-                        by_prefix.setdefault(int(prefix[6:]), {})[rel] = out.to_torch()
+                        m_idx = int(prefix[6:])
+                        tc = normalize_tensor_class(out.tensor_class)
+                        ext_dt = model_ext_dtypes.get(m_idx, {}).get((rel, tc))
+                        orig_fqn = model_reverse_fqns.get(m_idx, {}).get((rel, tc), rel)
+                        by_prefix.setdefault(m_idx, {})[orig_fqn] = chronos_output_to_torch(
+                            out, ext_dtype=ext_dt
+                        )
             for idx, m in enumerate(models):
                 unwrapped = getattr(m, "module", m)
-                unwrapped.load_state_dict(by_prefix.get(idx, {}), strict=strict)
+                current_sd = unwrapped.state_dict()
+                aligned_sd: dict[str, Any] = {}
+                for k, v in by_prefix.get(idx, {}).items():
+                    if k in current_sd:
+                        tgt = current_sd[k]
+                        aligned_sd[k] = v.to(device=tgt.device, dtype=tgt.dtype)
+                    elif not strict:
+                        continue
+                    else:
+                        aligned_sd[k] = v
+                unwrapped.load_state_dict(aligned_sd, strict=strict)
             multi_raw = smalls.get("__chronos_accelerate_multi__")
             if multi_raw is not None:
                 multi_obj = pickle.loads(multi_raw)
@@ -319,6 +368,8 @@ class ChronosAccelerateCheckpointer:
                     opt.load_state_dict(sd)
                 for sched, sd in zip(schedulers, multi_obj.get("schedulers", []), strict=True):
                     sched.load_state_dict(sd)
+            if restore_rng and RNG_STATE_RECORD_KEY in smalls:
+                restore_rng_bytes(smalls[RNG_STATE_RECORD_KEY])
             _restore_custom_objects(customs, smalls.get(CUSTOM_OBJECTS_RECORD_KEY))
             return sid
         finally:

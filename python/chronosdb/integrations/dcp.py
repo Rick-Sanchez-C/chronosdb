@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import io
 import pickle
+import shutil
 import threading
 import time
 import uuid
@@ -49,7 +50,7 @@ from ._distributed import (
     ensure_local_world_size_env,
     get_dist_rank_and_world,
     list_committed_steps,
-    open_or_create_rank_store,
+    open_rank_store_readonly,
     rank_store_dir,
     resolve_step_id,
     step_dir,
@@ -107,6 +108,7 @@ class ChronosStorageWriter(StorageWriter):
         non_blocking: bool = True,
         flush_on_finish: bool = False,
         buffer_names: set[str] | None = None,
+        process_group: Any = None,
     ) -> None:
         super().__init__()
         self.root_path = Path(path)
@@ -120,6 +122,7 @@ class ChronosStorageWriter(StorageWriter):
         self._pinned_pool = pinned_pool
         self._non_blocking = bool(non_blocking)
         self._flush_on_finish = bool(flush_on_finish)
+        self._process_group = process_group
         self._save_id = str(uuid.uuid4())
         self._is_coordinator = True
         self._rank: int | None = None
@@ -141,14 +144,17 @@ class ChronosStorageWriter(StorageWriter):
 
     def set_up_storage_writer(self, is_coordinator: bool, *args: Any, **kwargs: Any) -> None:
         self._is_coordinator = bool(is_coordinator)
+        if self._process_group is None and "process_group" in kwargs:
+            self._process_group = kwargs["process_group"]
         rank_kw = kwargs.get("rank")
         if rank_kw is not None:
             self._rank = int(rank_kw)
         else:
-            rank, _ = get_dist_rank_and_world()
+            rank, _ = get_dist_rank_and_world(self._process_group)
             self._rank = rank
         self._use_collectives = bool(kwargs.get("use_collectives", True))
-        ensure_local_world_size_env()
+        _, world_size = get_dist_rank_and_world(self._process_group)
+        ensure_local_world_size_env(world_size)
         self.root_path.mkdir(parents=True, exist_ok=True)
         (self.root_path / "ranks").mkdir(parents=True, exist_ok=True)
         (self.root_path / "steps").mkdir(parents=True, exist_ok=True)
@@ -157,7 +163,11 @@ class ChronosStorageWriter(StorageWriter):
         return StorageMeta(checkpoint_id=self.root_path, save_id=self._save_id)
 
     def prepare_local_plan(self, plan: SavePlan) -> SavePlan:
-        rank = self._rank if self._rank is not None else get_dist_rank_and_world()[0]
+        rank = (
+            self._rank
+            if self._rank is not None
+            else get_dist_rank_and_world(self._process_group)[0]
+        )
         if plan.storage_data is None:
             return dataclasses.replace(plan, storage_data={"rank": rank})
         return plan
@@ -176,7 +186,30 @@ class ChronosStorageWriter(StorageWriter):
             return int(plan.storage_data["rank"])
         if self._rank is not None:
             return self._rank
-        return get_dist_rank_and_world()[0]
+        return get_dist_rank_and_world(self._process_group)[0]
+
+    def _prune_uncommitted_orphan_steps(self, store: SeriesStore, rank: int) -> SeriesStore:
+        """Removes uncommitted crash-orphan steps from `store` before re-ingesting `self._step_id`."""
+        if self._step_id not in store.step_ids:
+            return store
+        committed = set(
+            list_committed_steps(self.root_path, marker_filename=DCP_METADATA_FILENAME)
+        )
+        if self._step_id in committed:
+            return store
+        keep = [sid for sid in store.step_ids if sid in committed]
+        if keep:
+            store.prune_steps(keep)
+            return store
+        # Every step in this rank store was uncommitted (e.g., crash on first step): reset cleanly.
+        GLOBAL_RANK_STORE_CACHE.evict_rank(self.root_path, rank)
+        shutil.rmtree(rank_store_dir(self.root_path, rank), ignore_errors=True)
+        return GLOBAL_RANK_STORE_CACHE.get_or_open(
+            self.root_path,
+            rank,
+            store_kwargs=self._store_kwargs,
+            recover=True,
+        )
 
     def write_data(self, plan: SavePlan, planner: SavePlanner) -> Future[list[WriteResult]]:
         rank = self._active_rank(plan)
@@ -270,6 +303,7 @@ class ChronosStorageWriter(StorageWriter):
             store_kwargs=self._store_kwargs,
             recover=True,
         )
+        store = self._prune_uncommitted_orphan_steps(store, rank)
 
         fut: Future[list[WriteResult]] = Future()
         if self._async_write:
@@ -328,8 +362,7 @@ class ChronosStorageWriter(StorageWriter):
         if self._is_coordinator:
             sdir = step_dir(self.root_path, self._step_id)
             sdir.mkdir(parents=True, exist_ok=True)
-            atomic_write_bytes(sdir / DCP_METADATA_FILENAME, pickle.dumps(metadata))
-            _, world_size = get_dist_rank_and_world()
+            _, world_size = get_dist_rank_and_world(self._process_group)
             atomic_write_json(
                 sdir / STEP_META_FILENAME,
                 {
@@ -350,6 +383,8 @@ class ChronosStorageWriter(StorageWriter):
                     "ranks": sorted(ranks_seen),
                 },
             )
+            # Write `.metadata` commit marker LAST so `list_committed_steps` never sees a partially committed step.
+            atomic_write_bytes(sdir / DCP_METADATA_FILENAME, pickle.dumps(metadata))
 
 
 class ChronosStorageReader(StorageReader):
@@ -360,13 +395,15 @@ class ChronosStorageReader(StorageReader):
         path: str | PathLike[str],
         *,
         step_id: int | Literal["latest"] = "latest",
-        open_recover: bool = True,
+        open_recover: bool = False,
+        process_group: Any = None,
     ) -> None:
         super().__init__()
         self.root_path = Path(path)
         self._requested_step_id: int | Literal["latest"] = step_id
         self._resolved_step_id: int | None = None
         self._open_recover = bool(open_recover)
+        self._process_group = process_group
         self._load_id = str(uuid.uuid4())
         self.storage_data: dict[MetadataIndex, _ChronosStorageItem] = {}
         self._rank: int | None = None
@@ -409,11 +446,17 @@ class ChronosStorageReader(StorageReader):
         **kwargs: Any,
     ) -> None:
         _ = is_coordinator
+        if self._process_group is None and "process_group" in kwargs:
+            self._process_group = kwargs["process_group"]
         if metadata.storage_data is None:
             raise AssertionError("storage_data must not be None in DCP metadata")
         self.storage_data = metadata.storage_data
         rank_kw = kwargs.get("rank")
-        self._rank = int(rank_kw) if rank_kw is not None else get_dist_rank_and_world()[0]
+        self._rank = (
+            int(rank_kw)
+            if rank_kw is not None
+            else get_dist_rank_and_world(self._process_group)[0]
+        )
 
     def prepare_local_plan(self, plan: LoadPlan) -> LoadPlan:
         return plan
@@ -425,10 +468,12 @@ class ChronosStorageReader(StorageReader):
         cached = GLOBAL_RANK_STORE_CACHE.get_if_open(self.root_path, rank)
         if cached is not None:
             return cached, False
-        store = open_or_create_rank_store(
-            rank_store_dir(self.root_path, rank),
-            recover=self._open_recover,
-        )
+        r_dir = rank_store_dir(self.root_path, rank)
+        if not self._open_recover:
+            return open_rank_store_readonly(r_dir), True
+        if not ((r_dir / "manifest.bin").exists() or (r_dir / "manifest.bin.prev").exists()):
+            raise FileNotFoundError(f"ChronosDB rank store not found at {r_dir}")
+        store, _rep = SeriesStore.open_recover(r_dir)
         return store, True
 
     def read_data(self, plan: LoadPlan, planner: LoadPlanner) -> Future[None]:
@@ -527,7 +572,9 @@ def save_dcp(
     **writer_kwargs: Any,
 ) -> Metadata:
     """Saves `state_dict` synchronously into a ChronosDB DCP series at `step_id`."""
-    writer = ChronosStorageWriter(root_path, step_id=step_id, **writer_kwargs)
+    writer = ChronosStorageWriter(
+        root_path, step_id=step_id, process_group=process_group, **writer_kwargs
+    )
     return cast(Any, dcp).save(
         state_dict,
         storage_writer=writer,
@@ -546,7 +593,13 @@ def async_save_dcp(
     **writer_kwargs: Any,
 ) -> Any:
     """Asynchronously saves `state_dict` into a ChronosDB DCP series at `step_id`."""
-    writer = ChronosStorageWriter(root_path, step_id=step_id, async_write=True, **writer_kwargs)
+    writer = ChronosStorageWriter(
+        root_path,
+        step_id=step_id,
+        async_write=True,
+        process_group=process_group,
+        **writer_kwargs,
+    )
     return cast(Any, dcp).async_save(
         state_dict,
         storage_writer=writer,
@@ -562,10 +615,15 @@ def load_dcp(
     step_id: int | Literal["latest"] = "latest",
     process_group: Any = None,
     no_dist: bool = False,
-    open_recover: bool = True,
+    open_recover: bool = False,
 ) -> None:
     """Loads `state_dict` (including automatic resharding) from a ChronosDB DCP series."""
-    reader = ChronosStorageReader(root_path, step_id=step_id, open_recover=open_recover)
+    reader = ChronosStorageReader(
+        root_path,
+        step_id=step_id,
+        open_recover=open_recover,
+        process_group=process_group,
+    )
     cast(Any, dcp).load(
         state_dict,
         storage_reader=reader,

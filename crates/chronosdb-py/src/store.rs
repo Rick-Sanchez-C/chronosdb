@@ -72,8 +72,13 @@ fn intern_pred_mode(py: Python<'_>, mode: PredMode) -> Py<PyString> {
     }
 }
 
+enum PyBatchSource {
+    PyObj(Py<PyAny>),
+    Pinned(TensorBytes),
+}
+
 struct PyBatchProvider {
-    objs: Vec<Py<PyAny>>,
+    sources: Vec<PyBatchSource>,
     metas: Vec<TensorBatchMeta>,
     last_py_err: Option<PyErr>,
 }
@@ -88,13 +93,36 @@ impl BatchTensorProvider for PyBatchProvider {
     }
 
     fn extract_batch(&mut self, indices: &[usize]) -> chronosdb_core::Result<Vec<TensorBytes>> {
+        let mut out: Vec<Option<TensorBytes>> = vec![None; indices.len()];
+        let mut need_gil = false;
+        for (pos, &idx) in indices.iter().enumerate() {
+            match &self.sources[idx] {
+                PyBatchSource::Pinned(tb) => {
+                    out[pos] = Some(tb.clone());
+                }
+                PyBatchSource::PyObj(_) => {
+                    need_gil = true;
+                }
+            }
+        }
+        if !need_gil {
+            return Ok(out
+                .into_iter()
+                .map(|item| item.expect("all batch positions populated"))
+                .collect());
+        }
         Python::attach(|py| {
-            let mut out: Vec<Option<TensorBytes>> = vec![None; indices.len()];
             let mut copy_slots: Vec<usize> = Vec::with_capacity(indices.len());
             let mut pinned: Vec<PinnedReadBuffer<'_>> = Vec::with_capacity(indices.len());
             for (pos, &idx) in indices.iter().enumerate() {
+                if out[pos].is_some() {
+                    continue;
+                }
+                let PyBatchSource::PyObj(ref py_obj) = self.sources[idx] else {
+                    continue;
+                };
                 let meta = &self.metas[idx];
-                let obj = self.objs[idx].bind(py);
+                let obj = py_obj.bind(py);
                 if let Ok(b) = obj.cast::<PyBytes>() {
                     let slice = b.as_bytes();
                     if slice.len() != meta.expected_bytes {
@@ -828,7 +856,7 @@ impl PySeriesStore {
     ) -> PyResult<usize> {
         let store = self.get_inner()?;
         let mut metas = Vec::with_capacity(tensors.len());
-        let mut objs = Vec::with_capacity(tensors.len());
+        let mut sources = Vec::with_capacity(tensors.len());
         for (name, tc_s, dt_s, shape, data_obj) in tensors {
             if name.is_empty() {
                 return Err(PyValueError::new_err("tensor name cannot be empty"));
@@ -836,6 +864,20 @@ impl PySeriesStore {
             let tc = parse_tensor_class(&tc_s)?;
             let dt = parse_dtype(&dt_s)?;
             let expected_bytes = checked_expected_bytes(&name, dt, &shape)?;
+            if let Ok(sealed) = data_obj.cast::<PySealedPinnedBuffer>() {
+                let pinned_owner = sealed.get().take_owner(expected_bytes)?;
+                metas.push(TensorBatchMeta {
+                    name,
+                    tensor_class: tc,
+                    dtype: dt,
+                    shape,
+                    expected_bytes,
+                });
+                sources.push(PyBatchSource::Pinned(TensorBytes::from_pinned_external(
+                    pinned_owner,
+                )));
+                continue;
+            }
             {
                 let buf = acquire_pinned_read_buffer(&data_obj)?;
                 if buf.len() != expected_bytes {
@@ -852,7 +894,7 @@ impl PySeriesStore {
                 shape,
                 expected_bytes,
             });
-            objs.push(data_obj.unbind());
+            sources.push(PyBatchSource::PyObj(data_obj.unbind()));
         }
 
         let mut parsed_smalls = Vec::new();
@@ -872,7 +914,7 @@ impl PySeriesStore {
         }
 
         let mut provider = PyBatchProvider {
-            objs,
+            sources,
             metas,
             last_py_err: None,
         };

@@ -3,14 +3,10 @@
 from __future__ import annotations
 
 import json
-import pickle
-import random
 from collections.abc import Iterable, Mapping
 from os import PathLike
 from pathlib import Path
 from typing import Any, Literal
-
-import numpy as np
 
 from ...store import SeriesStore
 from ...types import TensorOutput, normalize_tensor_class
@@ -23,7 +19,10 @@ from .._classifier import (
 )
 from .._distributed import (
     GLOBAL_RANK_STORE_CACHE,
-    open_or_create_rank_store,
+    capture_rng_bytes,
+    open_rank_store_readonly,
+    rank_store_dir,
+    restore_rng_bytes,
 )
 
 OPTIM_META_RECORD_KEY = "__chronos_optim_meta__"
@@ -40,8 +39,18 @@ def open_or_get_hf_store(
 ) -> SeriesStore:
     """Opens or retrieves a warm cached `SeriesStore` for single-node or per-rank HF training."""
     root = Path(root_path)
-    if (root / "manifest.bin").exists() and rank == 0:
-        return open_or_create_rank_store(root, store_kwargs=store_kwargs, recover=recover)
+    has_direct = (
+        (root / "manifest.bin").exists()
+        or (recover and (root / "manifest.bin.prev").exists())
+    ) and rank == 0
+    if has_direct:
+        return GLOBAL_RANK_STORE_CACHE.get_or_open(
+            root,
+            0,
+            store_path=root,
+            store_kwargs=store_kwargs,
+            recover=recover,
+        )
     return GLOBAL_RANK_STORE_CACHE.get_or_open(
         root,
         rank,
@@ -57,9 +66,8 @@ def resolve_hf_store_for_read(root_path: str | PathLike[str], *, rank: int = 0) 
     if cached is not None:
         return cached, False
     if (root / "manifest.bin").exists() and rank == 0:
-        return open_or_create_rank_store(root, recover=True), True
-    rpath = root / "ranks" / f"rank_{int(rank):05d}"
-    return open_or_create_rank_store(rpath, recover=True), True
+        return open_rank_store_readonly(root), True
+    return open_rank_store_readonly(rank_store_dir(root, rank)), True
 
 
 def resolve_hf_step_id(
@@ -103,31 +111,37 @@ def _unwrap_model(model: Any) -> Any:
     return getattr(model, "module", model)
 
 
-def _capture_rng_bytes() -> bytes:
+def _to_json_safe(obj: Any) -> Any:
     import torch
 
-    payload: dict[str, Any] = {
-        "python": random.getstate(),
-        "numpy": np.random.get_state(),
-        "torch_cpu": torch.get_rng_state(),
-    }
-    if torch.cuda.is_available():
-        payload["torch_cuda_all"] = torch.cuda.get_rng_state_all()
-    return pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+    if isinstance(obj, torch.Tensor):
+        return {
+            "__chronos_tensor__": True,
+            "data": obj.detach().cpu().tolist(),
+            "dtype": str(obj.dtype).removeprefix("torch."),
+        }
+    if isinstance(obj, Mapping):
+        return {str(k): _to_json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, tuple):
+        return {"__chronos_tuple__": [_to_json_safe(v) for v in obj]}
+    if isinstance(obj, list):
+        return [_to_json_safe(v) for v in obj]
+    return obj
 
 
-def _restore_rng_bytes(raw: bytes) -> None:
+def _from_json_safe(obj: Any) -> Any:
     import torch
 
-    payload = pickle.loads(raw)
-    if "python" in payload:
-        random.setstate(payload["python"])
-    if "numpy" in payload:
-        np.random.set_state(payload["numpy"])
-    if "torch_cpu" in payload:
-        torch.set_rng_state(payload["torch_cpu"])
-    if "torch_cuda_all" in payload and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(payload["torch_cuda_all"])
+    if isinstance(obj, Mapping):
+        if obj.get("__chronos_tensor__") is True:
+            dt = getattr(torch, str(obj["dtype"]), None)
+            return torch.tensor(obj["data"], dtype=dt)
+        if "__chronos_tuple__" in obj and len(obj) == 1:
+            return tuple(_from_json_safe(v) for v in obj["__chronos_tuple__"])
+        return {k: _from_json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_from_json_safe(v) for v in obj]
+    return obj
 
 
 def collect_training_payload(
@@ -196,7 +210,7 @@ def collect_training_payload(
         optim_meta = {
             "param_groups": [
                 {
-                    **{k: v for k, v in sd_pg.items() if k != "params"},
+                    **{k: _to_json_safe(v) for k, v in sd_pg.items() if k != "params"},
                     "param_names": [
                         state_id_to_pname.get(pid, f"__unknown_{pid}")
                         for pid in sd_pg["params"]
@@ -204,17 +218,17 @@ def collect_training_payload(
                 }
                 for sd_pg in opt_sd["param_groups"]
             ],
-            "scalar_state": scalar_state,
+            "scalar_state": _to_json_safe(scalar_state),
         }
         small_records[OPTIM_META_RECORD_KEY] = json.dumps(optim_meta, sort_keys=True).encode("utf-8")
 
     if scheduler is not None:
         small_records[SCHEDULER_STATE_RECORD_KEY] = json.dumps(
-            scheduler.state_dict(), sort_keys=True
+            _to_json_safe(scheduler.state_dict()), sort_keys=True
         ).encode("utf-8")
 
     if save_rng:
-        small_records[RNG_STATE_RECORD_KEY] = _capture_rng_bytes()
+        small_records[RNG_STATE_RECORD_KEY] = capture_rng_bytes()
 
     classifications = clf.classify_batch(raw_items.items(), buffer_names=buffer_names)
     small_records.update(encode_fqn_map_records(classifications))
@@ -270,7 +284,7 @@ def restore_training_payload(
             rest = fqn[len("optim.state.") :]
             pname, field_name = rest.rsplit(".", 1)
             optim_state_tensors.setdefault(pname, {})[field_name] = tensor
-        elif tc in ("master", "derived", "buffer") and not fqn.endswith(".step"):
+        elif tc in ("master", "derived", "buffer") and not cname.endswith(".__optim_step"):
             model_sd[fqn] = tensor
 
     if model_sd:
@@ -289,7 +303,9 @@ def restore_training_payload(
 
     if optimizer is not None and OPTIM_META_RECORD_KEY in small_records:
         optim_meta = json.loads(small_records[OPTIM_META_RECORD_KEY].decode("utf-8"))
-        scalar_state: dict[str, dict[str, Any]] = optim_meta.get("scalar_state", {})
+        scalar_state: dict[str, dict[str, Any]] = _from_json_safe(
+            optim_meta.get("scalar_state", {})
+        )
         cur_opt_sd = optimizer.state_dict()
 
         param_id_to_name = {id(p): pname for pname, p in unwrapped.named_parameters()}
@@ -300,11 +316,15 @@ def restore_training_payload(
         for idx, (live_pg, cur_sd_pg) in enumerate(
             zip(optimizer.param_groups, cur_opt_sd["param_groups"], strict=True)
         ):
-            saved_pg = dict(meta_groups[idx]) if idx < len(meta_groups) else {}
+            saved_pg = _from_json_safe(dict(meta_groups[idx])) if idx < len(meta_groups) else {}
             saved_pg.pop("param_names", None)
             merged_pg = {**cur_sd_pg, **saved_pg, "params": list(cur_sd_pg["params"])}
             rebuilt_groups.append(merged_pg)
 
+            use_device_step = (
+                bool(merged_pg.get("fused", False))
+                or bool(merged_pg.get("capturable", False))
+            )
             for live_p, sd_id in zip(live_pg["params"], cur_sd_pg["params"], strict=True):
                 opt_pname = param_id_to_name.get(id(live_p))
                 if opt_pname is None:
@@ -314,8 +334,8 @@ def restore_training_payload(
                     entry.update(scalar_state[opt_pname])
                 if opt_pname in optim_state_tensors:
                     for field_name, t in optim_state_tensors[opt_pname].items():
-                        # Scalar `step` tensor stays CPU per PyTorch AdamW convention unless captive/CUDA.
-                        if field_name == "step" and t.ndim == 0:
+                        # Standard CUDA AdamW expects 0-D `step` on CPU unless `fused` or `capturable`.
+                        if field_name == "step" and t.ndim == 0 and live_p.is_cuda and not use_device_step:
                             entry[field_name] = t.cpu()
                         else:
                             entry[field_name] = t.to(device=live_p.device)
@@ -326,10 +346,10 @@ def restore_training_payload(
 
     if scheduler is not None and SCHEDULER_STATE_RECORD_KEY in small_records:
         scheduler.load_state_dict(
-            json.loads(small_records[SCHEDULER_STATE_RECORD_KEY].decode("utf-8"))
+            _from_json_safe(json.loads(small_records[SCHEDULER_STATE_RECORD_KEY].decode("utf-8")))
         )
 
     if restore_rng and RNG_STATE_RECORD_KEY in small_records:
-        _restore_rng_bytes(small_records[RNG_STATE_RECORD_KEY])
+        restore_rng_bytes(small_records[RNG_STATE_RECORD_KEY])
 
     return small_records

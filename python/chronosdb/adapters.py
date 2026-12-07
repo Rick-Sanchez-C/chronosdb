@@ -335,7 +335,7 @@ def _prepare_torch_checkpoint_inputs(
     cuda_devices: list[Any] = []
     seen_device_keys: set[str] = set()
     pending_d2h: list[tuple[int, str, str, Any, tuple[int, int, Any] | None, Any, int]] = []
-    borrowed_slots: list[tuple[int, int, Any]] = []
+    borrowed_by_id: dict[int, tuple[int, int, Any]] = {}
     frozen_owners: list[_SealedPinnedBuffer] = []
 
     try:
@@ -349,8 +349,8 @@ def _prepare_torch_checkpoint_inputs(
                 nbytes = 0
                 if pinned_pool is not None:
                     dst, slot, raw_u8, nbytes = pinned_pool._acquire_raw(tuple(src.shape), src.dtype)
-                    if slot is not None:
-                        borrowed_slots.append(slot)
+                    if slot is not None and raw_u8 is not None:
+                        borrowed_by_id[id(raw_u8)] = slot
                 else:
                     dst = torch.empty(src.shape, dtype=src.dtype, device="cpu")
                 dst.copy_(src, non_blocking=non_blocking)
@@ -362,14 +362,17 @@ def _prepare_torch_checkpoint_inputs(
                 slot_idx = len(inputs)
                 inputs.append(None)  # type: ignore[arg-type]
                 pending_d2h.append((slot_idx, name, tc, dst, slot, raw_u8, nbytes))
-            elif transfer_pinned_for_async and pinned_pool is not None:
+            elif transfer_pinned_for_async and pinned_pool is not None and not pinned_pool.pin_memory:
                 src_cpu = tensor.detach().cpu().contiguous()
                 dst, slot, raw_u8, nbytes = pinned_pool._acquire_raw(tuple(src_cpu.shape), src_cpu.dtype)
                 if slot is not None and raw_u8 is not None:
+                    raw_id = id(raw_u8)
+                    borrowed_by_id[raw_id] = slot
                     dst.copy_(src_cpu)
                     chronos_dt = _torch_dtype_to_chronos(src_cpu.dtype, name)
                     sealed = _seal_pinned_slot(pinned_pool, slot, raw_u8, nbytes)
                     frozen_owners.append(sealed)
+                    borrowed_by_id.pop(raw_id, None)
                     inputs.append(
                         TensorInput(
                             name,
@@ -397,8 +400,7 @@ def _prepare_torch_checkpoint_inputs(
                 chronos_dt = _torch_dtype_to_chronos(dst.dtype, name)
                 sealed = _seal_pinned_slot(pinned_pool, slot, raw_u8, nbytes)
                 frozen_owners.append(sealed)
-                if slot in borrowed_slots:
-                    borrowed_slots.remove(slot)
+                borrowed_by_id.pop(id(raw_u8), None)
                 inputs[slot_idx] = TensorInput(
                     name,
                     sealed,
@@ -413,15 +415,15 @@ def _prepare_torch_checkpoint_inputs(
         for f in frozen_owners:
             f.release()
         if pinned_pool is not None:
-            for slot in borrowed_slots:
+            for slot in borrowed_by_id.values():
                 pinned_pool.release(slot)
         raise
 
     if transfer_pinned_for_async and pinned_pool is not None:
-        # Ownership of pooled slots has moved into `_FrozenPinnedTensor` handles;
+        # Ownership of pooled slots has moved into `_SealedPinnedBuffer` handles;
         # return empty `borrowed_slots` so caller only releases on pre-submit failure.
         return inputs, []
-    return inputs, borrowed_slots
+    return inputs, list(borrowed_by_id.values())
 
 
 def ingest_torch_checkpoint(

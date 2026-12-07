@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import pickle
 import re
 import time
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import torch
+import torch.distributed as dist
 
 from .. import adapters
 from ..adapters import PinnedBufferPool
@@ -31,13 +33,17 @@ from ._distributed import (
     ensure_local_world_size_env,
     get_dist_rank_and_world,
     list_committed_steps,
-    open_or_create_rank_store,
+    open_rank_store_readonly,
     rank_store_dir,
     resolve_step_id,
     step_dir,
 )
 from .dcp import ChronosStorageReader, ChronosStorageWriter
-from .fsdp2 import _write_sharded_safetensors
+from .fsdp2 import (
+    _pack_keys_by_bytes,
+    _parse_shard_size,
+    _write_sharded_safetensors_streaming,
+)
 
 MEGATRON_META_FILENAME = "megatron_meta.json"
 _MEGATRON_SHARD_META_RECORD_KEY = "__chronos_megatron_shards__"
@@ -124,7 +130,8 @@ def make_megatron_torch_dist_backend(
     store_kwargs: Mapping[str, Any] | None = None,
     async_write: bool = True,
     pinned_pool: PinnedBufferPool | None = None,
-    open_recover: bool = True,
+    open_recover: bool = False,
+    process_group: Any = None,
 ) -> tuple[ChronosStorageWriter, ChronosStorageReader]:
     """Creates a `(ChronosStorageWriter, ChronosStorageReader)` pair tuned for Megatron-Core `torch_dist`."""
     classifier = MegatronTensorClassifier()
@@ -135,76 +142,15 @@ def make_megatron_torch_dist_backend(
         classifier=classifier,
         async_write=async_write,
         pinned_pool=pinned_pool,
+        process_group=process_group,
     )
     reader = ChronosStorageReader(
         series_root,
         step_id=step_id,
         open_recover=open_recover,
+        process_group=process_group,
     )
     return writer, reader
-
-
-def create_megatron_save_strategy(
-    series_root: str | PathLike[str],
-    step_id: int | None = None,
-    *,
-    store_kwargs: Mapping[str, Any] | None = None,
-    pinned_pool: PinnedBufferPool | None = None,
-    thread_count: int = 2,
-) -> Any:
-    """Returns a `TorchDistSaveShardedStrategy` subclass writing via `ChronosStorageWriter` when `megatron-core` is installed."""
-    from megatron.core.dist_checkpointing.strategies.torch import (  # type: ignore[import-not-found]
-        TorchDistSaveShardedStrategy,
-    )
-
-    class _ChronosTorchDistSaveStrategy(TorchDistSaveShardedStrategy):  # type: ignore[misc]
-        def __init__(self) -> None:
-            super().__init__(backend="torch_dist", version=1, thread_count=thread_count)
-
-        def async_save(self, sharded_state_dict: Any, checkpoint_dir: Path) -> Any:
-            sid = step_id if step_id is not None else _infer_step_id_from_dir(checkpoint_dir)
-            writer, _ = make_megatron_torch_dist_backend(
-                series_root,
-                sid,
-                store_kwargs=store_kwargs,
-                async_write=True,
-                pinned_pool=pinned_pool,
-            )
-            self._chronos_writer = writer
-            return super().async_save(sharded_state_dict, checkpoint_dir)
-
-    return _ChronosTorchDistSaveStrategy()
-
-
-def create_megatron_load_strategy(
-    series_root: str | PathLike[str],
-    step_id: int | Literal["latest"] = "latest",
-    *,
-    open_recover: bool = True,
-) -> Any:
-    """Returns a `TorchDistLoadShardedStrategy` subclass reading via `ChronosStorageReader` when `megatron-core` is installed."""
-    from megatron.core.dist_checkpointing.strategies.torch import (  # type: ignore[import-not-found]
-        TorchDistLoadShardedStrategy,
-    )
-
-    class _ChronosTorchDistLoadStrategy(TorchDistLoadShardedStrategy):  # type: ignore[misc]
-        def __init__(self) -> None:
-            super().__init__()
-            self._series_root = Path(series_root)
-            self._step_id: int | Literal["latest"] = step_id
-            self._open_recover = open_recover
-
-        def load(self, sharded_state_dict: Any, checkpoint_dir: Path) -> Any:
-            _ = checkpoint_dir
-            reader = ChronosStorageReader(
-                self._series_root,
-                step_id=self._step_id,
-                open_recover=self._open_recover,
-            )
-            self._chronos_reader = reader
-            return super().load(sharded_state_dict, Path(self._series_root))
-
-    return _ChronosTorchDistLoadStrategy()
 
 
 @dataclass
@@ -334,6 +280,7 @@ class ChronosSaveShardedStrategy:
         flush_on_finish: bool = False,
         rank: int | None = None,
         world_size: int | None = None,
+        process_group: Any = None,
     ) -> None:
         self.backend = "chronosdb"
         self.version = 1
@@ -347,10 +294,12 @@ class ChronosSaveShardedStrategy:
         self._flush_on_finish = bool(flush_on_finish)
         self._override_rank = rank
         self._override_world_size = world_size
-        ensure_local_world_size_env(world_size)
+        self._process_group = process_group
+        _, resolved_ws = self._rank_and_world()
+        ensure_local_world_size_env(resolved_ws)
 
     def _rank_and_world(self) -> tuple[int, int]:
-        dr, dws = get_dist_rank_and_world()
+        dr, dws = get_dist_rank_and_world(self._process_group)
         r = self._override_rank if self._override_rank is not None else dr
         ws = self._override_world_size if self._override_world_size is not None else dws
         return int(r), int(ws)
@@ -366,6 +315,10 @@ class ChronosSaveShardedStrategy:
 
         for path_key, val in _iter_sharded_state_dict(sharded_state_dict):
             if _is_sharded_tensor(val):
+                if getattr(val, "flattened_range", None) is not None:
+                    raise NotImplementedError(
+                        f"ShardedTensor.flattened_range (DistributedOptimizer) is not yet supported for {val.key!r}"
+                    )
                 rep_id = getattr(val, "replica_id", 0)
                 if not is_main_replica(rep_id):
                     continue
@@ -458,41 +411,87 @@ class ChronosSaveShardedStrategy:
     def _commit_step_metadata(
         self,
         sid: int,
+        rank: int,
         world_size: int,
         rank_meta: Mapping[str, Any],
     ) -> None:
         all_rank_metas: list[dict[str, Any]] = []
-        ranks_dir = self.series_root / "ranks"
-        if ranks_dir.is_dir():
-            for entry in sorted(ranks_dir.iterdir()):
-                if not (entry.is_dir() and entry.name.startswith("rank_") and entry.name[5:].isdigit()):
-                    continue
-                r_idx = int(entry.name[5:])
-                cached = GLOBAL_RANK_STORE_CACHE.get_if_open(self.series_root, r_idx)
-                store = cached if cached is not None else open_or_create_rank_store(entry, recover=True)
-                try:
-                    if sid not in store.step_ids:
+        use_dist_collectives = (
+            dist.is_available()
+            and dist.is_initialized()
+            and self._override_rank is None
+            and self._override_world_size is None
+            and world_size > 1
+        )
+        if use_dist_collectives:
+            dist.barrier(group=self._process_group)
+            gathered: list[Any] | None = [None] * world_size if rank == 0 else None
+            dst0 = (
+                0
+                if self._process_group is None
+                else dist.get_global_rank(self._process_group, 0)
+            )
+            dist.gather_object(
+                dict(rank_meta), gathered, dst=dst0, group=self._process_group
+            )
+            if rank != 0:
+                return
+            all_rank_metas = [dict(rm) for rm in (gathered or []) if isinstance(rm, Mapping)]
+        else:
+            if rank != 0:
+                return
+            ranks_dir = self.series_root / "ranks"
+            if ranks_dir.is_dir():
+                for entry in sorted(ranks_dir.iterdir()):
+                    if not (
+                        entry.is_dir()
+                        and entry.name.startswith("rank_")
+                        and entry.name[5:].isdigit()
+                    ):
                         continue
-                    smalls = store.read_small_records(sid)
-                    raw_meta = smalls.get(_MEGATRON_SHARD_META_RECORD_KEY)
-                    if raw_meta is not None:
-                        all_rank_metas.append(json.loads(raw_meta.decode("utf-8")))
-                finally:
-                    if cached is None:
-                        store.close()
+                    r_idx = int(entry.name[5:])
+                    cached = GLOBAL_RANK_STORE_CACHE.get_if_open(self.series_root, r_idx)
+                    if cached is not None:
+                        store, should_close = cached, False
+                    elif (entry / "manifest.bin").exists():
+                        store, should_close = open_rank_store_readonly(entry), True
+                    else:
+                        continue
+                    try:
+                        if sid not in store.step_ids:
+                            continue
+                        smalls = store.read_small_records(sid)
+                        raw_meta = smalls.get(_MEGATRON_SHARD_META_RECORD_KEY)
+                        if raw_meta is not None:
+                            all_rank_metas.append(json.loads(raw_meta.decode("utf-8")))
+                    finally:
+                        if should_close:
+                            store.close()
         if not all_rank_metas:
             all_rank_metas = [dict(rank_meta)]
 
         all_shards: list[dict[str, Any]] = []
         all_objects: list[dict[str, Any]] = []
         ranks_present: list[int] = []
+        has_plain = False
         for rm in all_rank_metas:
             ranks_present.append(int(rm["rank"]))
             all_shards.extend(rm.get("shards", []))
             all_objects.extend(rm.get("objects", []))
+            if rm.get("has_plain"):
+                has_plain = True
 
         sdir = step_dir(self.series_root, sid)
         sdir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(
+            sdir / STEP_META_FILENAME,
+            {
+                "format": "chronosdb-megatron-v1",
+                "step_id": sid,
+                "world_size": world_size,
+                "ranks": sorted(ranks_present),
+            },
+        )
         atomic_write_json(
             sdir / MEGATRON_META_FILENAME,
             {
@@ -502,16 +501,8 @@ class ChronosSaveShardedStrategy:
                 "ranks": sorted(ranks_present),
                 "shards": all_shards,
                 "objects": all_objects,
+                "has_plain": has_plain,
                 "timestamp_unix": time.time(),
-            },
-        )
-        atomic_write_json(
-            sdir / STEP_META_FILENAME,
-            {
-                "format": "chronosdb-megatron-v1",
-                "step_id": sid,
-                "world_size": world_size,
-                "ranks": sorted(ranks_present),
             },
         )
 
@@ -555,8 +546,7 @@ class ChronosSaveShardedStrategy:
                 store.flush()
 
         def _finalize() -> None:
-            if rank == 0:
-                self._commit_step_metadata(sid, world_size, rank_meta)
+            self._commit_step_metadata(sid, rank, world_size, rank_meta)
 
         return _wrap_megatron_async_request(_await_worker, [_finalize])
 
@@ -594,8 +584,69 @@ class ChronosSaveShardedStrategy:
         )
         if self._flush_on_finish:
             store.flush()
-        if rank == 0:
-            self._commit_step_metadata(sid, world_size, rank_meta)
+        self._commit_step_metadata(sid, rank, world_size, rank_meta)
+
+
+def _set_nested_value(container: Any, dotted_path: str, value: Any) -> None:
+    parts = dotted_path.split(".")
+    cur = container
+    for part in parts[:-1]:
+        if isinstance(cur, Mapping):
+            cur = cur[part]
+        elif isinstance(cur, (list, tuple)) and part.isdigit():
+            cur = cur[int(part)]
+        else:
+            return
+    leaf = parts[-1]
+    if isinstance(cur, dict):
+        cur[leaf] = value
+    elif isinstance(cur, list) and leaf.isdigit():
+        cur[int(leaf)] = value
+
+
+def _verify_full_shard_coverage(
+    req_key: str,
+    local_shape: tuple[int, ...],
+    req_g_off: tuple[int, ...],
+    ov_boxes: list[tuple[tuple[int, ...], tuple[int, ...]]],
+) -> None:
+    expected_elems = int(math.prod(local_shape))
+    if expected_elems == 0:
+        return
+    disjoint = True
+    for i in range(len(ov_boxes)):
+        off_i, len_i = ov_boxes[i]
+        for j in range(i + 1, len(ov_boxes)):
+            off_j, len_j = ov_boxes[j]
+            if _intersect_nd_boxes(off_i, len_i, off_j, len_j) is not None:
+                disjoint = False
+                break
+        if not disjoint:
+            break
+
+    if disjoint:
+        covered_elems = sum(int(math.prod(ol)) for _, ol in ov_boxes)
+        if covered_elems != expected_elems:
+            raise ValueError(
+                f"incomplete shard coverage for Megatron ShardedTensor {req_key!r}: "
+                f"covered {covered_elems}/{expected_elems} elements"
+            )
+        return
+
+    g_ndim = len(req_g_off)
+    pad_diff = g_ndim - len(local_shape)
+    mask = torch.zeros(local_shape, dtype=torch.bool)
+    for ov_off, ov_len in ov_boxes:
+        view = mask
+        for d in range(pad_diff, g_ndim):
+            view = view.narrow(d - pad_diff, int(ov_off[d]) - int(req_g_off[d]), int(ov_len[d]))
+        view.fill_(True)
+    if not bool(mask.all()):
+        covered_elems = int(mask.sum().item())
+        raise ValueError(
+            f"incomplete shard coverage for Megatron ShardedTensor {req_key!r}: "
+            f"covered {covered_elems}/{expected_elems} elements"
+        )
 
 
 class ChronosLoadShardedStrategy:
@@ -606,7 +657,7 @@ class ChronosLoadShardedStrategy:
         series_root: str | PathLike[str],
         *,
         step_id: int | Literal["latest"] | None = "latest",
-        open_recover: bool = True,
+        open_recover: bool = False,
     ) -> None:
         self.backend = "chronosdb"
         self.version = 1
@@ -642,13 +693,17 @@ class ChronosLoadShardedStrategy:
             if cached is not None:
                 cache[rank] = (cached, False)
             else:
-                cache[rank] = (
-                    open_or_create_rank_store(
-                        rank_store_dir(self.series_root, rank),
-                        recover=self._open_recover,
-                    ),
-                    True,
-                )
+                r_dir = rank_store_dir(self.series_root, rank)
+                if not self._open_recover:
+                    cache[rank] = (open_rank_store_readonly(r_dir), True)
+                else:
+                    if not (
+                        (r_dir / "manifest.bin").exists()
+                        or (r_dir / "manifest.bin.prev").exists()
+                    ):
+                        raise FileNotFoundError(f"ChronosDB rank store not found at {r_dir}")
+                    store, _rep = SeriesStore.open_recover(r_dir)
+                    cache[rank] = (store, True)
         return cache[rank][0]
 
     def load(
@@ -669,15 +724,21 @@ class ChronosLoadShardedStrategy:
         try:
             for path_key, val in _iter_sharded_state_dict(sharded_state_dict):
                 if _is_sharded_tensor(val):
+                    if getattr(val, "flattened_range", None) is not None:
+                        raise NotImplementedError(
+                            f"ShardedTensor.flattened_range (DistributedOptimizer) is not yet supported for {val.key!r}"
+                        )
                     req_key = str(val.key)
                     candidates = shards_by_key.get(req_key, [])
                     if not candidates:
                         raise KeyError(f"missing Megatron ShardedTensor {req_key!r} at step {sid}")
                     req_g_shape = tuple(int(d) for d in val.global_shape)
                     req_g_off = tuple(int(d) for d in val.global_offset)
-                    req_local_len = _pad_left_shape(tuple(int(d) for d in val.data.shape), len(req_g_shape))
+                    local_shape = tuple(int(d) for d in val.data.shape)
+                    req_local_len = _pad_left_shape(local_shape, len(req_g_shape))
 
                     matched_any = False
+                    ov_boxes: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
                     for sh in candidates:
                         st_off = tuple(int(d) for d in sh["global_offset"])
                         st_local_padded = _pad_left_shape(sh["local_shape"], len(req_g_shape))
@@ -686,6 +747,7 @@ class ChronosLoadShardedStrategy:
                             continue
                         matched_any = True
                         ov_off, ov_len = overlap
+                        ov_boxes.append((ov_off, ov_len))
                         src_rank = int(sh["rank"])
                         store = self._borrow_store(src_rank, store_cache)
                         src_off, src_len = _rank_slice_box_for_stored_shard(
@@ -710,6 +772,7 @@ class ChronosLoadShardedStrategy:
                         raise KeyError(
                             f"no stored shard overlaps requested box off={req_g_off}, len={req_local_len} for {req_key!r}"
                         )
+                    _verify_full_shard_coverage(req_key, local_shape, req_g_off, ov_boxes)
                 elif _is_sharded_object(val):
                     o_key = str(val.key)
                     o_off = tuple(int(d) for d in getattr(val, "global_offset", ()))
@@ -731,6 +794,17 @@ class ChronosLoadShardedStrategy:
                         store = self._borrow_store(int(sh["rank"]), store_cache)
                         out = store.read_tensors(sid, [(str(sh["chronos_name"]), str(sh["tensor_class"]))])[0]
                         val.copy_(chronos_output_to_torch(out, ext_dtype=sh.get("ext_dtype")))
+
+            if meta.get("has_plain", False) or (rank_store_dir(self.series_root, 0) / "manifest.bin").exists():
+                if 0 not in small_cache and (rank_store_dir(self.series_root, 0) / "manifest.bin").exists():
+                    small_cache[0] = self._borrow_store(0, store_cache).read_small_records(sid)
+                raw_plain = small_cache.get(0, {}).get("__megatron_plain__")
+                if raw_plain is not None:
+                    plain_items = pickle.loads(raw_plain)
+                    if isinstance(plain_items, Mapping):
+                        for p_key, p_val in plain_items.items():
+                            _set_nested_value(sharded_state_dict, str(p_key), p_val)
+
             return sharded_state_dict
         finally:
             for store, should_close in store_cache.values():
@@ -742,16 +816,24 @@ def list_megatron_steps(series_root: str | PathLike[str]) -> list[int]:
     return list_committed_steps(series_root, marker_filename=MEGATRON_META_FILENAME)
 
 
+def _dtype_itemsize_from_str(dt_str: str) -> int:
+    name = dt_str.removeprefix("torch.")
+    dt = getattr(torch, name, None)
+    if isinstance(dt, torch.dtype):
+        return int(dt.itemsize)
+    return 4
+
+
 def consolidate_megatron_step_to_safetensors(
     series_root: str | PathLike[str],
     step_id: int | Literal["latest"],
     out_dir: str | PathLike[str],
     *,
     max_shard_size: int | str = "5GB",
-    include_classes: tuple[str, ...] = ("derived", "master"),
+    include_classes: tuple[str, ...] = ("derived", "master", "buffer"),
     skip_optimizer: bool = True,
 ) -> Path:
-    """Offline pure-CPU consolidation of a 4D-sharded Megatron checkpoint into `.safetensors`."""
+    """Offline pure-CPU bounded-RAM consolidation of a 4D-sharded Megatron checkpoint into `.safetensors`."""
     root = Path(series_root)
     sid = resolve_step_id(root, step_id, marker_filename=MEGATRON_META_FILENAME)
     meta = json.loads((step_dir(root, sid) / MEGATRON_META_FILENAME).read_text(encoding="utf-8"))
@@ -780,67 +862,71 @@ def consolidate_megatron_step_to_safetensors(
             if c == tc and k not in chosen_by_key:
                 chosen_by_key[k] = shard_list
 
+    max_bytes = _parse_shard_size(max_shard_size)
+    byte_sizes: dict[str, int] = {}
+    for key, shard_list in chosen_by_key.items():
+        g_shape = tuple(int(d) for d in shard_list[0]["global_shape"])
+        elem_size = _dtype_itemsize_from_str(str(shard_list[0].get("dtype", "torch.float32")))
+        byte_sizes[key] = int(math.prod(g_shape)) * elem_size
+
+    ordered_keys = sorted(chosen_by_key.keys())
+    shards = _pack_keys_by_bytes(ordered_keys, byte_sizes, max_bytes)
+    total_size = sum(byte_sizes.values())
+
     store_cache: dict[int, tuple[SeriesStore, bool]] = {}
-    gathered: dict[str, torch.Tensor] = {}
-    try:
-        for key in sorted(chosen_by_key.keys()):
-            shard_list = chosen_by_key[key]
-            g_shape = tuple(int(d) for d in shard_list[0]["global_shape"])
-            # Resolve torch dtype from first decoded piece
-            first_sh = shard_list[0]
-            r0 = int(first_sh["rank"])
-            if r0 not in store_cache:
-                cached = GLOBAL_RANK_STORE_CACHE.get_if_open(root, r0)
-                store_cache[r0] = (
-                    (cached, False)
-                    if cached is not None
-                    else (open_or_create_rank_store(rank_store_dir(root, r0), recover=True), True)
-                )
-            first_out = store_cache[r0][0].read_tensors(
-                sid, [(str(first_sh["chronos_name"]), str(first_sh["tensor_class"]))]
+
+    def _borrow_ro(r: int) -> SeriesStore:
+        if r not in store_cache:
+            cached = GLOBAL_RANK_STORE_CACHE.get_if_open(root, r)
+            store_cache[r] = (
+                (cached, False)
+                if cached is not None
+                else (open_rank_store_readonly(rank_store_dir(root, r)), True)
+            )
+        return store_cache[r][0]
+
+    def _gather_key(key: str) -> torch.Tensor:
+        shard_list = chosen_by_key[key]
+        g_shape = tuple(int(d) for d in shard_list[0]["global_shape"])
+        first_sh = shard_list[0]
+        first_out = _borrow_ro(int(first_sh["rank"])).read_tensors(
+            sid, [(str(first_sh["chronos_name"]), str(first_sh["tensor_class"]))]
+        )[0]
+        first_t = chronos_output_to_torch(first_out, ext_dtype=first_sh.get("ext_dtype"))
+        global_t = torch.empty(g_shape, dtype=first_t.dtype, device="cpu")
+        _write_into_local_shard(
+            global_t,
+            (0,) * len(g_shape),
+            tuple(int(d) for d in first_sh["global_offset"]),
+            _pad_left_shape(first_sh["local_shape"], len(g_shape)),
+            first_t,
+        )
+        for sh in shard_list[1:]:
+            out = _borrow_ro(int(sh["rank"])).read_tensors(
+                sid, [(str(sh["chronos_name"]), str(sh["tensor_class"]))]
             )[0]
-            first_t = chronos_output_to_torch(first_out, ext_dtype=first_sh.get("ext_dtype"))
-            global_t = torch.empty(g_shape, dtype=first_t.dtype, device="cpu")
+            part_t = chronos_output_to_torch(out, ext_dtype=sh.get("ext_dtype"))
             _write_into_local_shard(
                 global_t,
                 (0,) * len(g_shape),
-                tuple(int(d) for d in first_sh["global_offset"]),
-                _pad_left_shape(first_sh["local_shape"], len(g_shape)),
-                first_t,
+                tuple(int(d) for d in sh["global_offset"]),
+                _pad_left_shape(sh["local_shape"], len(g_shape)),
+                part_t,
             )
+        return global_t
 
-            for sh in shard_list[1:]:
-                r = int(sh["rank"])
-                if r not in store_cache:
-                    cached = GLOBAL_RANK_STORE_CACHE.get_if_open(root, r)
-                    store_cache[r] = (
-                        (cached, False)
-                        if cached is not None
-                        else (open_or_create_rank_store(rank_store_dir(root, r), recover=True), True)
-                    )
-                out = store_cache[r][0].read_tensors(
-                    sid, [(str(sh["chronos_name"]), str(sh["tensor_class"]))]
-                )[0]
-                part_t = chronos_output_to_torch(out, ext_dtype=sh.get("ext_dtype"))
-                _write_into_local_shard(
-                    global_t,
-                    (0,) * len(g_shape),
-                    tuple(int(d) for d in sh["global_offset"]),
-                    _pad_left_shape(sh["local_shape"], len(g_shape)),
-                    part_t,
-                )
-            gathered[key] = global_t
+    try:
+        return _write_sharded_safetensors_streaming(
+            shards,
+            total_size,
+            _gather_key,
+            out_dir,
+            metadata={"chronosdb_megatron_step_id": str(sid), "format": "pt"},
+        )
     finally:
         for store, should_close in store_cache.values():
             if should_close:
                 store.close()
-
-    return _write_sharded_safetensors(
-        gathered,
-        out_dir,
-        max_shard_size=max_shard_size,
-        metadata={"chronosdb_megatron_step_id": str(sid), "format": "pt"},
-    )
 
 
 __all__ = [
@@ -849,8 +935,6 @@ __all__ = [
     "ChronosSaveShardedStrategy",
     "MegatronTensorClassifier",
     "consolidate_megatron_step_to_safetensors",
-    "create_megatron_load_strategy",
-    "create_megatron_save_strategy",
     "is_main_replica",
     "list_megatron_steps",
     "make_megatron_torch_dist_backend",

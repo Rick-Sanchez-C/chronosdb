@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ... import adapters
 from ...adapters import PinnedBufferPool
-from .._distributed import GLOBAL_RANK_STORE_CACHE, get_dist_rank_and_world, list_committed_steps
+from .._distributed import (
+    GLOBAL_RANK_STORE_CACHE,
+    atomic_write_bytes,
+    get_dist_rank_and_world,
+    list_committed_steps,
+)
 from ..dcp import DCP_METADATA_FILENAME
 from ..fsdp2 import ChronosFSDP2Checkpointer, read_distributed_summary
 from ._train_state import (
@@ -24,7 +29,7 @@ from ._train_state import (
     resolve_hf_store_for_read,
     restore_training_payload,
 )
-from .safetensors_sharded import export_hf_checkpoint
+from .safetensors_sharded import HF_FILE_RECORD_PREFIX, export_hf_checkpoint
 
 TRAINER_STATE_RECORD_KEY = "__chronos_trainer_state__"
 _LOGGER = logging.getLogger(__name__)
@@ -45,6 +50,20 @@ if TYPE_CHECKING:
     _TrainerCallbackBase = object
 else:
     _TrainerCallbackBase = _resolve_trainer_callback_base()
+
+
+def _extract_hf_config_bytes(model: Any) -> bytes | None:
+    unwrapped = getattr(model, "module", model)
+    cfg = getattr(unwrapped, "config", None)
+    if cfg is None:
+        return None
+    if hasattr(cfg, "to_json_string") and callable(cfg.to_json_string):
+        return str(cfg.to_json_string()).encode("utf-8")
+    if hasattr(cfg, "to_dict") and callable(cfg.to_dict):
+        return json.dumps(cfg.to_dict(), indent=2, sort_keys=True).encode("utf-8")
+    if isinstance(cfg, Mapping):
+        return json.dumps(dict(cfg), indent=2, sort_keys=True).encode("utf-8")
+    return None
 
 
 def _serialize_trainer_state(state: Any) -> dict[str, Any]:
@@ -104,6 +123,7 @@ class ChronosTrainerCallback(_TrainerCallbackBase):
         self._fsdp2: ChronosFSDP2Checkpointer | None = None
         self._last_saved_step: int | None = None
         self._used_fsdp2 = False
+        self._saved_hf_config_bytes: bytes | None = None
         self._forensics_history: list[dict[str, Any]] = []
 
     @property
@@ -183,30 +203,36 @@ class ChronosTrainerCallback(_TrainerCallbackBase):
         lr_scheduler = kwargs.get("lr_scheduler")
         step_id = int(getattr(state, "global_step", 0))
         trainer_state_dict = _serialize_trainer_state(state)
+        cfg_bytes = _extract_hf_config_bytes(model)
+        if cfg_bytes is not None:
+            self._saved_hf_config_bytes = cfg_bytes
+        rank, _ws = get_dist_rank_and_world()
 
         if has_dtensors(model, optimizer):
             self._used_fsdp2 = True
             prev_step = self._last_saved_step
             fsdp2 = self._get_fsdp2()
             fsdp2.wait()
-            if self.log_forensics and prev_step is not None:
+            if self.log_forensics and prev_step is not None and self.async_save and rank == 0:
                 self._record_forensics(prev_step, used_fsdp2=True)
             extra: dict[str, Any] = {"trainer_state": trainer_state_dict}
             if lr_scheduler is not None:
                 extra["lr_scheduler"] = lr_scheduler.state_dict()
+            if cfg_bytes is not None:
+                extra["hf_config_json"] = cfg_bytes
             fsdp2.save(
                 step_id,
                 model,
                 optimizer,
                 extra_state=extra,
+                save_rng=self.save_rng,
                 async_save=self.async_save,
             )
             self._last_saved_step = step_id
-            if self.log_forensics and not self.async_save:
+            if self.log_forensics and not self.async_save and rank == 0:
                 self._record_forensics(step_id, used_fsdp2=True)
             return control
 
-        rank, _ws = get_dist_rank_and_world()
         if rank != 0:
             return control
 
@@ -224,6 +250,8 @@ class ChronosTrainerCallback(_TrainerCallbackBase):
         extra_records = {
             TRAINER_STATE_RECORD_KEY: json.dumps(trainer_state_dict, sort_keys=True).encode("utf-8")
         }
+        if cfg_bytes is not None:
+            extra_records[f"{HF_FILE_RECORD_PREFIX}config.json"] = cfg_bytes
         tensors, small_records = collect_training_payload(
             model,
             optimizer=optimizer,
@@ -261,15 +289,28 @@ class ChronosTrainerCallback(_TrainerCallbackBase):
         rank, _ws = get_dist_rank_and_world()
 
         if self._used_fsdp2:
-            if self.log_forensics and self._last_saved_step is not None and self.async_save:
-                self._record_forensics(self._last_saved_step, used_fsdp2=True)
-            fsdp2 = self._get_fsdp2()
-            if self.export_final_hf_dir is not None and fsdp2.steps():
-                fsdp2.consolidate_to_safetensors(
-                    "latest",
-                    self.export_final_hf_dir,
-                    max_shard_size=self.max_shard_size,
-                )
+            try:
+                import torch.distributed as dist
+
+                if dist.is_available() and dist.is_initialized():
+                    dist.barrier()
+            except ImportError:
+                pass
+            if rank == 0:
+                if self.log_forensics and self._last_saved_step is not None and self.async_save:
+                    self._record_forensics(self._last_saved_step, used_fsdp2=True)
+                fsdp2 = self._get_fsdp2()
+                if self.export_final_hf_dir is not None and fsdp2.steps():
+                    fsdp2.consolidate_to_safetensors(
+                        "latest",
+                        self.export_final_hf_dir,
+                        max_shard_size=self.max_shard_size,
+                    )
+                    if self._saved_hf_config_bytes is not None:
+                        atomic_write_bytes(
+                            self.export_final_hf_dir / "config.json",
+                            self._saved_hf_config_bytes,
+                        )
         elif rank == 0:
             store = GLOBAL_RANK_STORE_CACHE.get_if_open(self.checkpoint_dir, 0)
             if store is not None:
@@ -303,7 +344,13 @@ def resume_trainer_from_chronos(
     dcp_steps = list_committed_steps(root, marker_filename=DCP_METADATA_FILENAME)
     if dcp_steps:
         with ChronosFSDP2Checkpointer(root) as ckpt:
-            extra = ckpt.load(model, optimizer, step_id=step_id)
+            extra = ckpt.load(
+                model,
+                optimizer,
+                step_id=step_id,
+                extra_state={},
+                restore_rng=restore_rng,
+            )
         if lr_scheduler is not None and isinstance(extra.get("lr_scheduler"), Mapping):
             lr_scheduler.load_state_dict(dict(extra["lr_scheduler"]))
         ts = extra.get("trainer_state")

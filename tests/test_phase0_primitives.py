@@ -347,3 +347,134 @@ def test_sealed_pinned_buffer_soundness_rejects_spoofing_mutable_double_use_and_
     assert pool.idle_bytes == nbytes2
     pool.clear()
     store.close()
+
+
+def test_consecutive_zero_copy_pinned_without_wait_and_cpu_exception_no_leak(tmp_path: Path) -> None:
+    store = SeriesStore.create(tmp_path / "consec_pinned", segment_steps=4, view=ViewConfig(enabled=False))
+
+    with adapters.PinnedBufferPool(max_bytes=2 * 1024 * 1024, pin_memory=False) as pool:
+        refs: dict[int, torch.Tensor] = {}
+        for step in range(3):
+            w = torch.full((32, 32), float(step + 1), dtype=torch.float32)
+            refs[step] = w.clone()
+            adapters.ingest_torch_checkpoint_async(
+                store,
+                step,
+                {("w", "master"): w},
+                non_blocking=True,
+                pinned_pool=pool,
+                zero_copy_pinned=True,
+            )
+            w.fill_(-1.0)
+        store.wait_async()
+        assert pool.hits > 0
+        assert pool.idle_bytes == pool.allocated_bytes
+
+        # Pre-submit failure on second tensor in CPU branch must NOT leak first slot
+        with pytest.raises(ValueError, match="unsupported torch.dtype"):
+            adapters._prepare_torch_checkpoint_inputs(
+                {
+                    ("ok", "master"): torch.ones((16, 16), dtype=torch.float32),
+                    ("bad", "master"): torch.ones((4, 4), dtype=torch.complex64),
+                },
+                default_tensor_class="master",
+                non_blocking=True,
+                pinned_pool=pool,
+                transfer_pinned_for_async=True,
+            )
+        assert pool.idle_bytes == pool.allocated_bytes
+
+    for step, exp in refs.items():
+        got = store.read_tensors(step, [("w", "master")])[0].to_torch()
+        assert torch.equal(got, exp)
+
+    # Simulate pin_memory=True pool with CPU tensors: CPU branch skips PinnedBufferPool
+    pool_pinned = adapters.PinnedBufferPool(max_bytes=1024 * 1024, pin_memory=False)
+    pool_pinned._pin_memory = True
+    misses_before = pool_pinned.misses
+    adapters.ingest_torch_checkpoint_async(
+        store,
+        10,
+        {("w", "master"): torch.ones((32, 32), dtype=torch.float32)},
+        non_blocking=True,
+        pinned_pool=pool_pinned,
+        zero_copy_pinned=True,
+    )
+    store.wait_async()
+    assert pool_pinned.misses == misses_before
+    pool_pinned.clear()
+    store.close()
+
+
+def test_sync_ingest_step_supports_sealed_pinned_buffer(tmp_path: Path) -> None:
+    store = SeriesStore.create(tmp_path / "sync_sealed", segment_steps=4, view=ViewConfig(enabled=False))
+    pool = adapters.PinnedBufferPool(max_bytes=1024 * 1024, pin_memory=False)
+    expected = torch.arange(1024, dtype=torch.float32).reshape(32, 32)
+    dst, slot, raw_u8, nbytes = pool._acquire_raw((32, 32), torch.float32)
+    assert slot is not None and raw_u8 is not None
+    dst.copy_(expected)
+    np_ro = raw_u8[:nbytes].numpy()
+    np_ro.flags.writeable = False
+    sealed = _SealedPinnedBuffer(np_ro, pool, slot)
+    del dst, raw_u8, np_ro
+
+    written = store._core.ingest_step(0, [("w", "master", "f32", [32, 32], sealed)], None)
+    assert written > 0
+    assert sealed.consumed
+    gc.collect()
+    assert pool.idle_bytes == nbytes
+
+    with pytest.raises(ValueError, match="already been consumed or released"):
+        store._core.ingest_step(1, [("w", "master", "f32", [32, 32], sealed)], None)
+
+    got = store.read_tensors(0, [("w", "master")])[0].to_torch()
+    assert torch.equal(got, expected)
+    pool.clear()
+    store.close()
+
+
+def test_read_tensor_nd_slice_0d_1d_full_and_fallback(tmp_path: Path) -> None:
+    store = SeriesStore.create(tmp_path / "nd_edges", segment_steps=4, view=ViewConfig(enabled=False))
+    s0 = torch.tensor(3.5, dtype=torch.float32)
+    v1 = torch.arange(32, dtype=torch.float32)
+    # Force Fallback plan in multi-step slice by changing shape between steps or using 0-D/1-D
+    adapters.ingest_torch_checkpoint(store, 0, {("s0", "master"): s0, ("v1", "master"): v1})
+
+    out0 = store.read_tensor_nd_slice(0, "s0", [], [], tensor_class="master")
+    assert out0.shape == ()
+    assert torch.equal(out0.to_torch(), s0)
+
+    out1_part = store.read_tensor_nd_slice(0, "v1", [5], [10], tensor_class="master")
+    assert torch.equal(out1_part.to_torch(), v1[5:15])
+
+    out1_full = store.read_tensor_nd_slice(0, "v1", [0], [32], tensor_class="master")
+    assert torch.equal(out1_full.to_torch(), v1)
+    store.close()
+
+
+def test_classifier_iterative_prefix_and_no_false_positive_m_v_layers() -> None:
+    cls = DefaultFrameworkClassifier(buffer_names={"app.model.model.rotary.inv_freq"})
+    items = [
+        ("app.model.model.layers.0.weight", torch.ones(4, 4, dtype=torch.bfloat16)),
+        ("master:model.module.layers.0.weight", torch.ones(4, 4, dtype=torch.float32)),
+        ("app.optim.state.model.layers.0.weight.exp_avg", torch.zeros(4, 4, dtype=torch.float32)),
+        ("app.optim.state.model.layers.0.weight.exp_avg_sq", torch.ones(4, 4, dtype=torch.float32)),
+        ("app.model.model.rotary.inv_freq", torch.ones(4, dtype=torch.float32)),
+        ("v.weight", torch.ones(2, 2, dtype=torch.float32)),
+        ("m.weight", torch.ones(2, 2, dtype=torch.float32)),
+        ("derived.weight", torch.ones(2, 2, dtype=torch.float32)),
+    ]
+    mapped = cls.classify_batch(items)
+    assert mapped["app.model.model.layers.0.weight"].canonical_name == "layers.0.weight"
+    assert mapped["app.model.model.layers.0.weight"].tensor_class == "derived"
+    assert mapped["master:model.module.layers.0.weight"].canonical_name == "layers.0.weight"
+    assert mapped["master:model.module.layers.0.weight"].tensor_class == "master"
+    assert mapped["app.optim.state.model.layers.0.weight.exp_avg"].canonical_name == "layers.0.weight"
+    assert mapped["app.optim.state.model.layers.0.weight.exp_avg"].tensor_class == "m"
+    assert mapped["app.optim.state.model.layers.0.weight.exp_avg_sq"].canonical_name == "layers.0.weight"
+    assert mapped["app.optim.state.model.layers.0.weight.exp_avg_sq"].tensor_class == "v"
+    assert mapped["app.model.model.rotary.inv_freq"].canonical_name == "rotary.inv_freq"
+    assert mapped["app.model.model.rotary.inv_freq"].tensor_class == "buffer"
+    assert mapped["v.weight"].tensor_class == "master"
+    assert mapped["m.weight"].tensor_class == "master"
+    assert mapped["derived.weight"].tensor_class == "master"

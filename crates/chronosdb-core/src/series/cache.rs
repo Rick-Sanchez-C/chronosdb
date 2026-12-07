@@ -81,6 +81,40 @@ impl<K: Eq + Hash + Clone, V> PriorityByteLruCache<K, V> {
         }
     }
 
+    /// Returns `true` iff `insert_with_priority(key, priority, byte_size, ...)` would admit the item.
+    #[must_use]
+    pub(super) fn can_accept_with_priority(
+        &self,
+        key: &K,
+        priority: u8,
+        byte_size: usize,
+    ) -> bool {
+        if self.max_bytes == 0 || byte_size > self.max_bytes {
+            return false;
+        }
+        let existing = self.entries.get(key).map_or(0, |&(_, _, b, _)| b);
+        let effective_used = self.used_bytes.saturating_sub(existing);
+        if effective_used.saturating_add(byte_size) <= self.max_bytes {
+            return true;
+        }
+        let mut reclaimable = self.max_bytes.saturating_sub(effective_used);
+        for (&(Reverse(eprio), _), k) in &self.order {
+            if k == key {
+                continue;
+            }
+            if !self.can_evict(eprio, priority) {
+                break;
+            }
+            if let Some((_, _, ebytes, _)) = self.entries.get(k) {
+                reclaimable = reclaimable.saturating_add(*ebytes);
+                if reclaimable >= byte_size {
+                    return true;
+                }
+            }
+        }
+        reclaimable >= byte_size
+    }
+
     /// Evicts `key` if present, then inserts `(priority, value)` iff `byte_size <= max_bytes`
     /// and evicting entries permitted by `policy` can free enough budget.
     ///

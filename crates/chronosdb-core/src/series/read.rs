@@ -834,7 +834,9 @@ impl SeriesState {
             Some(&single_hint),
         )?;
         match plan {
-            TensorForestPlan::Empty { dtype, .. } => Ok((dtype, lengths.to_vec(), Vec::new())),
+            TensorForestPlan::Empty { .. } => Err(ChronosError::CorruptBlock(format!(
+                "empty forest plan for non-empty N-D slice of tensor '{tensor_name}' at step {step_id}"
+            ))),
             TensorForestPlan::Fallback { dtype, .. } => {
                 let full = self.decode_tensor_chain(step_id, target_entry.tensor_id, tensor_class)?;
                 let mut out = Vec::with_capacity(out_bytes);
@@ -908,6 +910,7 @@ impl SeriesState {
                     }
                 }
 
+                type ChunkSliceParts = (Vec<u8>, Vec<(usize, usize)>);
                 let decode_chunk = |&(c_idx, c_start, c_end, first_iv, end_iv): &(
                     usize,
                     u64,
@@ -915,36 +918,77 @@ impl SeriesState {
                     usize,
                     usize,
                 )|
-                 -> Result<Vec<(usize, Vec<u8>)>> {
-                    let mut out_parts: Vec<(usize, Vec<u8>)> = Vec::with_capacity(end_iv - first_iv);
+                 -> Result<ChunkSliceParts> {
+                    let mut total_chunk_bytes = 0usize;
+                    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(end_iv - first_iv);
+                    for (iv_idx, &(iv_s, iv_e)) in intervals[first_iv..end_iv]
+                        .iter()
+                        .enumerate()
+                        .map(|(rel, iv)| (first_iv + rel, iv))
+                    {
+                        let s0 = iv_s.max(c_start);
+                        let s1 = iv_e.min(c_end);
+                        if s0 >= s1 {
+                            continue;
+                        }
+                        let span_bytes = usize::try_from(s1 - s0)
+                            .ok()
+                            .and_then(|e| e.checked_mul(elem_size))
+                            .ok_or_else(|| {
+                                ChronosError::CorruptBlock("N-D chunk span overflow".to_string())
+                            })?;
+                        let dst_byte_off = iv_out_offsets[iv_idx]
+                            + usize::try_from(s0 - iv_s).map_err(|_| {
+                                ChronosError::CorruptBlock("N-D interval offset overflow".to_string())
+                            })? * elem_size;
+                        spans.push((dst_byte_off, span_bytes));
+                        total_chunk_bytes = total_chunk_bytes.checked_add(span_bytes).ok_or_else(|| {
+                            ChronosError::CorruptBlock("N-D chunk byte sum overflow".to_string())
+                        })?;
+                    }
+                    let mut chunk_buf = Vec::with_capacity(total_chunk_bytes);
+                    let mut hit_target = false;
                     chunked.decode_chunk_forest(c_idx, None, |tb, raw_buf| {
-                        for iv_idx in first_iv..end_iv {
-                            let (iv_s, iv_e) = intervals[iv_idx];
+                        hit_target = true;
+                        for &(iv_s, iv_e) in &intervals[first_iv..end_iv] {
                             let s0 = iv_s.max(c_start);
                             let s1 = iv_e.min(c_end);
                             if s0 >= s1 {
                                 continue;
                             }
-                            let dst_byte_off =
-                                iv_out_offsets[iv_idx] + usize::try_from(s0 - iv_s).unwrap() * elem_size;
-                            let part = match tb {
+                            match tb {
                                 TargetBinding::Direct { .. } => {
-                                    let local_start = usize::try_from(s0 - c_start).unwrap() * elem_size;
-                                    let local_end = usize::try_from(s1 - c_start).unwrap() * elem_size;
-                                    raw_buf[local_start..local_end].to_vec()
+                                    let local_start =
+                                        usize::try_from(s0 - c_start).unwrap() * elem_size;
+                                    let local_end =
+                                        usize::try_from(s1 - c_start).unwrap() * elem_size;
+                                    chunk_buf.extend_from_slice(&raw_buf[local_start..local_end]);
                                 }
                                 TargetBinding::DerivedRne { parsed, .. } => {
-                                    materialize_derived_slice_bytes(raw_buf, c_start, s0, s1, parsed)
+                                    let part = materialize_derived_slice_bytes(
+                                        raw_buf, c_start, s0, s1, parsed,
+                                    );
+                                    chunk_buf.extend_from_slice(&part);
                                 }
-                            };
-                            out_parts.push((dst_byte_off, part));
+                            }
                         }
                         Ok(())
                     })?;
-                    Ok(out_parts)
+                    if !hit_target {
+                        return Err(ChronosError::CorruptBlock(
+                            "missing target binding in forest N-D slice".to_string(),
+                        ));
+                    }
+                    if chunk_buf.len() != total_chunk_bytes {
+                        return Err(ChronosError::CorruptBlock(format!(
+                            "N-D chunk slice decoded {} bytes != expected {total_chunk_bytes}",
+                            chunk_buf.len()
+                        )));
+                    }
+                    Ok((chunk_buf, spans))
                 };
 
-                let all_parts: Vec<Vec<(usize, Vec<u8>)>> = if selected_chunks.len() > 1 {
+                let all_chunks: Vec<ChunkSliceParts> = if selected_chunks.len() > 1 {
                     selected_chunks
                         .par_iter()
                         .map(decode_chunk)
@@ -957,10 +1001,20 @@ impl SeriesState {
                 };
 
                 let mut out = vec![0u8; out_bytes];
-                for chunk_parts in all_parts {
-                    for (dst_off, part) in chunk_parts {
-                        out[dst_off..dst_off + part.len()].copy_from_slice(&part);
+                let mut total_copied = 0usize;
+                for (chunk_buf, spans) in all_chunks {
+                    let mut pos = 0usize;
+                    for (dst_off, span_len) in spans {
+                        out[dst_off..dst_off + span_len]
+                            .copy_from_slice(&chunk_buf[pos..pos + span_len]);
+                        pos += span_len;
+                        total_copied += span_len;
                     }
+                }
+                if total_copied != out_bytes {
+                    return Err(ChronosError::CorruptBlock(format!(
+                        "N-D slice populated {total_copied} bytes != expected {out_bytes}"
+                    )));
                 }
                 self.metrics.add_blocks_decoded(nodes.len() as u64);
                 Ok((dtype, lengths.to_vec(), out))

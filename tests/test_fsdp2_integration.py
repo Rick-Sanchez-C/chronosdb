@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -13,6 +13,7 @@ import torch.distributed as dist
 from safetensors import safe_open
 from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
 from torch.distributed.checkpoint.metadata import (
+    STORAGE_TYPES,
     ChunkStorageMetadata,
     Metadata,
     MetadataIndex,
@@ -85,7 +86,7 @@ def test_fsdp2_fully_shard_dtensor_save_and_resume_with_fake_pg(tmp_path: Path) 
             ckpt.wait()
             assert ckpt.steps() == [1, 2, 3]
 
-            saved_params = [p.to_local().clone() for p in model.parameters()]
+            saved_params = [cast(DTensor, p).to_local().clone() for p in model.parameters()]
             saved_state_vals = [
                 v.to_local().clone() if isinstance(v, DTensor) else v.clone()
                 for p in model.parameters()
@@ -105,7 +106,7 @@ def test_fsdp2_fully_shard_dtensor_save_and_resume_with_fake_pg(tmp_path: Path) 
             restored_extra = ckpt.load(model, opt, step_id="latest", extra_state={})
             assert restored_extra == {"epoch": 3, "lr": 1e-2 / 3}
             for p, exp_local in zip(model.parameters(), saved_params, strict=True):
-                assert torch.equal(p.to_local(), exp_local)
+                assert torch.equal(cast(DTensor, p).to_local(), exp_local)
 
             # Verify optimizer state tensors restored identically
             restored_state_vals = [
@@ -145,7 +146,7 @@ def _save_simulated_2rank_fsdp_step(
 
     rank_maps: dict[int, dict[str, torch.Tensor]] = {0: {}, 1: {}}
     plans: dict[int, SavePlan] = {}
-    sd_meta: dict[str, TensorStorageMetadata] = {}
+    sd_meta: dict[str, STORAGE_TYPES] = {}
 
     for r in (0, 1):
         items: list[WriteItem] = []
@@ -313,5 +314,68 @@ def test_fsdp2_distributed_summary_and_offline_consolidate_and_average(tmp_path:
                 sf.get_tensor("layer1.weight").view(torch.uint16),
                 exp_avg_1.view(torch.uint16),
             )
+    finally:
+        GLOBAL_RANK_STORE_CACHE.close_root(root)
+
+
+def test_fsdp2_summary_chunk_grouping_nan_hypot_upd_ref_and_bool_shard_size(tmp_path: Path) -> None:
+    import pytest
+
+    from chronosdb import SeriesStore, adapters
+    from chronosdb.integrations.dcp import DCP_METADATA_FILENAME
+    from chronosdb.integrations.fsdp2 import _parse_shard_size
+
+    with pytest.raises(ValueError, match="max_shard_size"):
+        _parse_shard_size(True)  # type: ignore[arg-type]
+
+    root = tmp_path / "fsdp2_summary_edge"
+    try:
+        # Rank 0 writes step 10 and step 20 (has upd_ref_step=10 at step 20)
+        r0 = SeriesStore.create(root / "ranks" / "rank_00000", view=ViewConfig(enabled=False))
+        adapters.ingest_torch_checkpoint(
+            r0,
+            10,
+            {
+                ("w__chunk0", "master"): torch.full((4, 4), 3.0, dtype=torch.float32),
+                ("w_nan", "master"): torch.ones((4, 4), dtype=torch.float32),
+            },
+        )
+        adapters.ingest_torch_checkpoint(
+            r0,
+            20,
+            {
+                ("w__chunk0", "master"): torch.full((4, 4), 3.0, dtype=torch.float32),
+                ("w_nan", "master"): torch.tensor([float("nan"), 1.0, 2.0, 3.0], dtype=torch.float32),
+            },
+        )
+        r0.close()
+
+        # Rank 1 writes step 20 ONLY (no prior step 10 -> has_upd_ref=False at step 20)
+        r1 = SeriesStore.create(root / "ranks" / "rank_00001", view=ViewConfig(enabled=False))
+        adapters.ingest_torch_checkpoint(
+            r1,
+            20,
+            {
+                ("w__chunk1", "master"): torch.full((4, 4), 4.0, dtype=torch.float32),
+                ("w_nan", "master"): torch.ones((4,), dtype=torch.float32),
+            },
+        )
+        r1.close()
+
+        for sid in (10, 20):
+            sdir = root / "steps" / f"step_{sid:09d}"
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / DCP_METADATA_FILENAME).write_bytes(b"ok")
+
+        sums = read_distributed_summary(root, step_ids=[20])
+        assert "w" in sums[20]
+        # math.hypot avoids 1e320 float64 square overflow -> finite result!
+        assert math.isfinite(sums[20]["w"].w_norm)
+        # Mismatched upd_ref_step between rank 0 (10) and rank 1 (None) -> has_upd_ref=False
+        assert sums[20]["w"].has_upd_ref is False
+        assert math.isnan(sums[20]["w"].upd_norm)
+        # NaN in shard 0 propagates deterministically
+        assert sums[20]["w_nan"].nonfinite >= 1
+        assert math.isnan(sums[20]["w_nan"].w_norm)
     finally:
         GLOBAL_RANK_STORE_CACHE.close_root(root)
