@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import struct
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import torch
 from safetensors.torch import save_file
 
 from chronosdb import SeriesStore, TensorInput, ViewConfig, adapters
+from chronosdb._core import _SealedPinnedBuffer
 from chronosdb.integrations._classifier import (
     DefaultFrameworkClassifier,
     chronos_output_to_torch,
@@ -257,3 +259,91 @@ def test_classifier_megatron_dcp_collisions_and_fp8_roundtrip(tmp_path: Path) ->
         assert restored.dtype == fp8_dt
         assert torch.equal(restored.view(torch.uint8), raw_u8)
         assert np.array_equal(out.array, raw_u8.numpy())
+
+
+def test_sealed_pinned_buffer_soundness_rejects_spoofing_mutable_double_use_and_early_release(
+    tmp_path: Path,
+) -> None:
+    store = SeriesStore.create(tmp_path / "sound_store", segment_steps=4, view=ViewConfig(enabled=False))
+
+    # 1. Duck-type spoofing (_chronos_pinned_sealed + temporary @property _mv) must be rejected.
+    class _SpoofPinned:
+        _chronos_pinned_sealed = True
+
+        @property
+        def _mv(self) -> bytearray:
+            return bytearray(64)
+
+    with pytest.raises(TypeError):
+        store._core.ingest_step_async(0, [("spoof", "master", "f32", [16], _SpoofPinned())], None)
+
+    # 2. Writable buffers (bytearray, writable ndarray, memoryview(bytearray)) must be rejected.
+    with pytest.raises(TypeError):
+        _SealedPinnedBuffer(bytearray(64))
+    with pytest.raises(TypeError):
+        _SealedPinnedBuffer(memoryview(bytearray(64)))
+    writable_arr = np.arange(16, dtype=np.float32)
+    with pytest.raises(ValueError, match="read-only"):
+        _SealedPinnedBuffer(writable_arr)
+
+    # 3. Calling release(), del, pool.clear(), and gc.collect() right after ingest_step_async
+    #    must remain completely safe because Rust already owns the pinned Py_buffer export.
+    expected = torch.arange(2048, dtype=torch.float32).reshape(32, 64)
+    pool = adapters.PinnedBufferPool(max_bytes=1024 * 1024, pin_memory=False)
+    ro_arr = np.ascontiguousarray(expected.numpy()).copy()
+    ro_arr.flags.writeable = False
+    sealed = _SealedPinnedBuffer(ro_arr)
+    assert sealed.nbytes == expected.numel() * expected.element_size()
+    assert not sealed.consumed
+    store._core.ingest_step_async(0, [("w", "master", "f32", [32, 64], sealed)], None)
+    assert sealed.consumed
+    sealed.release()
+    del sealed
+    pool.clear()
+    gc.collect()
+    store.wait_async()
+
+    got = store.read_tensors(0, [("w", "master")])[0].to_torch()
+    assert torch.equal(got, expected)
+
+    # 4. Double-use of the same _SealedPinnedBuffer fails cleanly and recycles unused slots.
+    t_tensor = torch.ones(16, 16, dtype=torch.float32)
+    dst, slot, raw_u8, nbytes = pool._acquire_raw((16, 16), torch.float32)
+    assert slot is not None and raw_u8 is not None
+    dst.copy_(t_tensor)
+    np_ro = raw_u8[:nbytes].numpy()
+    np_ro.flags.writeable = False
+    reused = _SealedPinnedBuffer(np_ro, pool, slot)
+    del dst, raw_u8, np_ro
+    store._core.ingest_step_async(1, [("w1", "master", "f32", [16, 16], reused)], None)
+    store.wait_async()
+    idle_after_first = pool.idle_bytes
+    assert idle_after_first == nbytes
+
+    with pytest.raises(ValueError, match="already been consumed or released"):
+        store._core.ingest_step_async(2, [("w1", "master", "f32", [16, 16], reused)], None)
+
+    # 5. Mid-batch validation error recycles already-taken sealed slots instead of leaking.
+    dst2, slot2, raw_u8_2, nbytes2 = pool._acquire_raw((16, 16), torch.float32)
+    assert slot2 is not None and raw_u8_2 is not None
+    dst2.copy_(t_tensor)
+    np_ro2 = raw_u8_2[:nbytes2].numpy()
+    np_ro2.flags.writeable = False
+    sealed2 = _SealedPinnedBuffer(np_ro2, pool, slot2)
+    del dst2, raw_u8_2, np_ro2
+    pool._freelist.clear()
+    pool._idle_bytes = 0
+
+    with pytest.raises(ValueError):
+        store._core.ingest_step_async(
+            2,
+            [
+                ("ok", "master", "f32", [16, 16], sealed2),
+                ("bad", "master", "f32", [4, 4], b"too_short"),
+            ],
+            None,
+        )
+    gc.collect()
+    assert pool.idle_bytes == nbytes2
+    pool.clear()
+    store.close()

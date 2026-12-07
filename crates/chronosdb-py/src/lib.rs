@@ -238,6 +238,7 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ChronosIoError", py.get_type::<ChronosIoError>())?;
     m.add("ChronosConfigWarning", py.get_type::<ChronosConfigWarning>())?;
     m.add_class::<PySeriesStore>()?;
+    m.add_class::<buffers::PySealedPinnedBuffer>()?;
     m.add_function(wrap_pyfunction!(zstd_compress, m)?)?;
     m.add_function(wrap_pyfunction!(zstd_decompress, m)?)?;
     m.add_function(wrap_pyfunction!(zipnn_compress_tensor, m)?)?;

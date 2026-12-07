@@ -22,7 +22,7 @@ use crate::buffers::{
     acquire_pinned_read_buffer, bytes_to_numpy, checked_expected_bytes,
     copy_pinned_buffers_parallel, copy_pinned_buffers_parallel_into_payloads, extract_raw_bytes,
     f32_vec_to_numpy, parse_dtype, parse_tensor_class, shrink_if_excess_capacity,
-    u32_hist_to_numpy, PinnedReadBuffer, PyBytesOwner, PyPinnedOwner,
+    u32_hist_to_numpy, PinnedReadBuffer, PyBytesOwner, PySealedPinnedBuffer,
 };
 use crate::map_chronos_err;
 use crate::staging::{StagingPool, StagingPoolConfig};
@@ -944,7 +944,8 @@ impl PySeriesStore {
                 payloads[pos] = Some(TensorBytes::from_shared(PyBytesOwner::from_bound(b)));
                 continue;
             }
-            if let Some(pinned_owner) = PyPinnedOwner::try_from_sealed(&data_obj, expected_bytes)? {
+            if let Ok(sealed) = data_obj.cast::<PySealedPinnedBuffer>() {
+                let pinned_owner = sealed.get().take_owner(expected_bytes)?;
                 metas.push((name, tc, dt, shape));
                 payloads[pos] = Some(TensorBytes::from_pinned_external(pinned_owner));
                 continue;

@@ -1,6 +1,7 @@
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::ptr::NonNull;
+use std::sync::Mutex;
 
 use numpy::{
     IxDyn, PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray,
@@ -476,59 +477,315 @@ impl AsRef<[u8]> for PyBytesOwner {
     }
 }
 
-/// Zero-copy owner retaining a sealed Python pinned host buffer (`_FrozenPinnedTensor`) across threads.
-pub struct PyPinnedOwner {
-    _owner: Py<PyAny>,
-    ptr: usize,
-    len: usize,
+enum PinnedBacking {
+    Bytes {
+        #[allow(dead_code)]
+        obj: Py<PyBytes>,
+        ptr: NonNull<u8>,
+        len: usize,
+    },
+    Pep3118 {
+        view: Box<ffi::Py_buffer>,
+        ptr: NonNull<u8>,
+        len: usize,
+    },
 }
 
-// SAFETY: `Py<PyAny>` is `Send + Sync` in PyO3 and `_FrozenPinnedTensor` seals the underlying
-// pinned buffer read-only before passing ownership; `Drop` releases the slot only after encoding completes.
+struct BoxedPyBufGuard(Option<Box<ffi::Py_buffer>>);
+
+impl BoxedPyBufGuard {
+    fn into_inner(mut self) -> Box<ffi::Py_buffer> {
+        self.0
+            .take()
+            .expect("BoxedPyBufGuard still holds boxed Py_buffer")
+    }
+}
+
+impl Drop for BoxedPyBufGuard {
+    fn drop(&mut self) {
+        if let Some(mut view) = self.0.take() {
+            // SAFETY: `view` was initialized by a successful `PyObject_GetBuffer` on the
+            // active GIL thread and we still hold the GIL in the constructor's unwind path.
+            unsafe {
+                ffi::PyBuffer_Release(&mut *view);
+            }
+        }
+    }
+}
+
+/// Zero-copy owner pinning a read-only Python `bytes` or `numpy.ndarray` PEP-3118 export
+/// across worker threads, releasing the `Py_buffer` strictly before recycling any pool slot.
+pub struct PyPinnedOwner {
+    backing: Option<PinnedBacking>,
+    recycle: Option<(Py<PyAny>, Py<PyAny>)>,
+}
+
+// SAFETY: `Py<PyBytes>` and `Py<PyAny>` are `Send + Sync` in PyO3. `Box<ffi::Py_buffer>` stays
+// at a fixed heap address, is validated read-only (`view.readonly != 0`), and `Drop` attaches
+// via `Python::try_attach` before calling `PyBuffer_Release` or touching any `Py<PyAny>`.
 unsafe impl Send for PyPinnedOwner {}
-// SAFETY: Shared access only reads immutable sealed buffer bytes while `_owner` keeps the pinned allocation alive.
+// SAFETY: Shared `&self` access only exposes immutable slice bytes while `backing` keeps the
+// exported buffer pinned; mutable release only occurs in `Drop` under `Python::try_attach`.
 unsafe impl Sync for PyPinnedOwner {}
 
 impl PyPinnedOwner {
-    pub fn try_from_sealed(obj: &Bound<'_, PyAny>, expected_bytes: usize) -> PyResult<Option<Self>> {
-        let Ok(flag) = obj.getattr(pyo3::intern!(obj.py(), "_chronos_pinned_sealed")) else {
-            return Ok(None);
+    /// Pins a read-only `bytes` or C-contiguous `numpy.ndarray` via a heap-pinned `Py_buffer`
+    /// export (`PyBUF_FULL_RO`), optionally recycling `(pool, handle)` via `pool.release(handle)`
+    /// strictly after `PyBuffer_Release` completes.
+    pub fn from_readonly_object(
+        obj: &Bound<'_, PyAny>,
+        recycle: Option<(Py<PyAny>, Py<PyAny>)>,
+    ) -> PyResult<Self> {
+        if let Ok(b) = obj.cast::<PyBytes>() {
+            let slice = b.as_bytes();
+            let len = slice.len();
+            let ptr = if len == 0 {
+                NonNull::<u8>::dangling()
+            } else {
+                NonNull::new(slice.as_ptr().cast_mut())
+                    .ok_or_else(|| PyValueError::new_err("non-empty bytes has null pointer"))?
+            };
+            return Ok(Self {
+                backing: Some(PinnedBacking::Bytes {
+                    obj: b.clone().unbind(),
+                    ptr,
+                    len,
+                }),
+                recycle,
+            });
+        }
+
+        let Ok(arr) = obj.cast::<PyUntypedArray>() else {
+            return Err(PyTypeError::new_err(
+                "sealed pinned buffer requires bytes or read-only C-contiguous numpy.ndarray",
+            ));
         };
-        if !flag.is_truthy()? {
-            return Ok(None);
+        if !arr.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "NumPy array must be C-contiguous (call np.ascontiguousarray(arr) first)",
+            ));
         }
-        let mv = obj.getattr(pyo3::intern!(obj.py(), "_mv"))?;
-        let pinned = acquire_pinned_read_buffer(&mv)?;
-        if pinned.len() != expected_bytes {
-            return Err(PyValueError::new_err(format!(
-                "sealed pinned buffer expected {expected_bytes} bytes, got {}",
-                pinned.len()
-            )));
+        let dt = arr.dtype();
+        if dt.has_object() {
+            return Err(PyValueError::new_err(
+                "object-dtype PEP-3118 buffers ('O') containing Python pointers are unsupported",
+            ));
         }
-        let ptr = if pinned.is_empty() {
-            NonNull::<u8>::dangling().as_ptr() as usize
+        let bo = dt.byteorder();
+        if bo == b'>' || (cfg!(target_endian = "big") && bo == b'=') {
+            return Err(PyValueError::new_err(
+                "big-endian NumPy arrays ('>') are unsupported; convert to little-endian/native order first",
+            ));
+        }
+
+        // Allocate `Py_buffer` directly on the heap BEFORE calling `PyObject_GetBuffer` so its
+        // internal `smalltable` pointers remain at a stable address across moves.
+        let mut uninit: Box<std::mem::MaybeUninit<ffi::Py_buffer>> =
+            Box::new(std::mem::MaybeUninit::zeroed());
+        // SAFETY: `arr.as_ptr()` is valid under the active GIL and `uninit` provides pinned storage.
+        let rc = unsafe {
+            ffi::PyObject_GetBuffer(arr.as_ptr(), uninit.as_mut_ptr(), ffi::PyBUF_FULL_RO)
+        };
+        if rc != 0 {
+            return Err(PyErr::fetch(obj.py()));
+        }
+        // SAFETY: `PyObject_GetBuffer` returned 0, initializing the `Py_buffer` in-place on the heap.
+        let view_box: Box<ffi::Py_buffer> =
+            unsafe { Box::from_raw(Box::into_raw(uninit).cast::<ffi::Py_buffer>()) };
+        let guard = BoxedPyBufGuard(Some(view_box));
+        let buf_view = guard
+            .0
+            .as_deref()
+            .expect("BoxedPyBufGuard initialized above");
+
+        if buf_view.readonly == 0 {
+            return Err(PyValueError::new_err(
+                "sealed pinned buffer must be read-only (set arr.flags.writeable = False)",
+            ));
+        }
+        if !buf_view.suboffsets.is_null() {
+            return Err(PyValueError::new_err(
+                "indirect suboffsets PEP-3118 buffers are unsupported",
+            ));
+        }
+        // SAFETY: `buf_view` is an active initialized `Py_buffer` held under the GIL.
+        let is_c = unsafe { ffi::PyBuffer_IsContiguous(buf_view, b'C' as c_char) == 1 };
+        if !is_c {
+            return Err(PyValueError::new_err("buffer must be C-contiguous"));
+        }
+        if !buf_view.format.is_null() {
+            // SAFETY: PEP-3118 guarantees non-null `format` strings are NUL-terminated.
+            let fmt = unsafe { CStr::from_ptr(buf_view.format) }
+                .to_str()
+                .map_err(|_| PyValueError::new_err("non-UTF-8 PEP-3118 buffer format"))?;
+            validate_pep3118_format(fmt, cfg!(target_endian = "big"))
+                .map_err(PyValueError::new_err)?;
+        }
+        if buf_view.len < 0 {
+            return Err(PyValueError::new_err("negative PEP-3118 buffer length"));
+        }
+        let len = usize::try_from(buf_view.len)
+            .map_err(|_| PyValueError::new_err("buffer length overflows usize"))?;
+        let ptr = if len == 0 {
+            NonNull::<u8>::dangling()
         } else {
-            pinned.as_ptr() as usize
+            NonNull::new(buf_view.buf.cast::<u8>()).ok_or_else(|| {
+                PyValueError::new_err("non-empty PEP-3118 buffer has null data pointer")
+            })?
         };
-        let len = pinned.len();
-        drop(pinned);
-        Ok(Some(Self {
-            _owner: obj.clone().unbind(),
-            ptr,
-            len,
-        }))
+        let pinned_view = guard.into_inner();
+        Ok(Self {
+            backing: Some(PinnedBacking::Pep3118 {
+                view: pinned_view,
+                ptr,
+                len,
+            }),
+            recycle,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match &self.backing {
+            None => 0,
+            Some(PinnedBacking::Bytes { len, .. } | PinnedBacking::Pep3118 { len, .. }) => *len,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
 impl AsRef<[u8]> for PyPinnedOwner {
     #[inline]
     fn as_ref(&self) -> &[u8] {
-        if self.len == 0 {
-            &[]
-        } else {
-            // SAFETY: `_owner` retains the sealed pinned tensor backing `[self.ptr, self.ptr + self.len)`.
-            unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+        match &self.backing {
+            None => &[],
+            Some(PinnedBacking::Bytes { ptr, len, .. } | PinnedBacking::Pep3118 { ptr, len, .. }) => {
+                if *len == 0 {
+                    &[]
+                } else {
+                    // SAFETY: While `self.backing` is `Some(...)`, either `Py<PyBytes>` or the
+                    // live `Py_buffer` export keeps `[ptr, ptr + len)` valid and immutable.
+                    unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) }
+                }
+            }
         }
+    }
+}
+
+impl Drop for PyPinnedOwner {
+    fn drop(&mut self) {
+        let mut backing = self.backing.take();
+        let mut recycle = self.recycle.take();
+        if backing.is_none() && recycle.is_none() {
+            return;
+        }
+        let attached = Python::try_attach(|py| {
+            // Release the `Py_buffer` / `Py<PyBytes>` STRICTLY BEFORE calling `pool.release(...)`
+            // so the staging slot cannot be reused while still exported/pinned.
+            if let Some(b) = backing.take() {
+                match b {
+                    PinnedBacking::Bytes { obj, .. } => drop(obj),
+                    PinnedBacking::Pep3118 { mut view, .. } => {
+                        // SAFETY: Attached to active Python interpreter with GIL held; `view` was
+                        // obtained from `PyObject_GetBuffer` and has not been released yet.
+                        unsafe {
+                            ffi::PyBuffer_Release(&mut *view);
+                        }
+                    }
+                }
+            }
+            if let Some((pool, handle)) = recycle.take() {
+                let _ = pool.bind(py).call_method1(pyo3::intern!(py, "release"), (handle,));
+            }
+        });
+        if attached.is_none() {
+            // Interpreter is already finalized/shutting down: avoid touching CPython API or Py_DECREF.
+            std::mem::forget(backing);
+            std::mem::forget(recycle);
+        }
+    }
+}
+
+/// Opaque frozen single-use capsule owning a sealed read-only pinned host buffer (`_SealedPinnedBuffer`).
+#[pyclass(frozen, name = "_SealedPinnedBuffer", module = "chronosdb._core")]
+pub struct PySealedPinnedBuffer {
+    inner: Mutex<Option<PyPinnedOwner>>,
+}
+
+#[pymethods]
+impl PySealedPinnedBuffer {
+    #[new]
+    #[pyo3(signature = (buffer, pool=None, handle=None))]
+    fn py_new(
+        buffer: Bound<'_, PyAny>,
+        pool: Option<Py<PyAny>>,
+        handle: Option<Py<PyAny>>,
+    ) -> PyResult<Self> {
+        let recycle = match (pool, handle) {
+            (Some(p), Some(h)) => Some((p, h)),
+            (None, None) => None,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "_SealedPinnedBuffer requires both pool and handle, or neither",
+                ));
+            }
+        };
+        let owner = PyPinnedOwner::from_readonly_object(&buffer, recycle)?;
+        Ok(Self {
+            inner: Mutex::new(Some(owner)),
+        })
+    }
+
+    /// Releases the pinned buffer and recycles any associated pool slot if not yet consumed by Rust.
+    pub fn release(&self, py: Python<'_>) {
+        let taken = self.inner.lock().ok().and_then(|mut g| g.take());
+        py.detach(move || drop(taken));
+    }
+
+    #[getter]
+    pub fn nbytes(&self) -> usize {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(PyPinnedOwner::len))
+            .unwrap_or(0)
+    }
+
+    #[getter]
+    pub fn consumed(&self) -> bool {
+        self.inner.lock().map(|g| g.is_none()).unwrap_or(true)
+    }
+}
+
+impl PySealedPinnedBuffer {
+    /// Atomically transfers ownership of the inner `PyPinnedOwner` after verifying `expected_bytes`.
+    pub fn take_owner(&self, expected_bytes: usize) -> PyResult<PyPinnedOwner> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyValueError::new_err("sealed pinned buffer mutex poisoned"))?;
+        let actual = match guard.as_ref() {
+            Some(owner) => owner.len(),
+            None => {
+                return Err(PyValueError::new_err(
+                    "sealed pinned buffer has already been consumed or released",
+                ));
+            }
+        };
+        if actual != expected_bytes {
+            return Err(PyValueError::new_err(format!(
+                "sealed pinned buffer expected {expected_bytes} bytes, got {actual}"
+            )));
+        }
+        Ok(guard
+            .take()
+            .expect("sealed pinned buffer verified non-empty above"))
     }
 }
 

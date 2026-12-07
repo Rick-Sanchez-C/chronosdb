@@ -13,6 +13,7 @@ __all__ = [
     "ChronosIoError",
     "ChronosStateError",
     "PySeriesStore",
+    "_SealedPinnedBuffer",
     "available_host_ram_bytes",
     "available_ram_per_rank_bytes",
     "local_world_size",
@@ -39,6 +40,15 @@ def local_world_size() -> int: ...
 
 type _RawTensorTuple = tuple[str, str, str, list[int], np.ndarray[Any, Any]]
 type _RawTensorArg = tuple[str, str, str, list[int], Any]
+
+@final
+class _SealedPinnedBuffer:
+    def __init__(self, buffer: Any, pool: Any = None, handle: Any = None) -> None: ...
+    def release(self) -> None: ...
+    @property
+    def nbytes(self) -> int: ...
+    @property
+    def consumed(self) -> bool: ...
 
 @final
 class PySeriesStore:

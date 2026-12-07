@@ -9,6 +9,8 @@ from typing import Any
 
 import numpy as np
 
+from ._core import _SealedPinnedBuffer
+
 TensorBuffer = bytes | bytearray | memoryview | np.ndarray
 
 _NUMPY_DTYPE_TO_CHRONOS: dict[str, str] = {
@@ -293,7 +295,7 @@ class TensorInput:
                 else:
                     self.dtype = dt_alias
             self.shape = tuple(int(d) for d in (data.shape if shape is None else shape))
-            self.data = data
+            self.data: Any = data
             return
 
         if hasattr(data, "detach") and hasattr(data, "cpu") and hasattr(data, "contiguous"):
@@ -326,9 +328,7 @@ class TensorInput:
             self.data = converted.data
             return
 
-        if isinstance(data, (bytes, bytearray, memoryview)) or bool(
-            getattr(data, "_chronos_pinned_sealed", False)
-        ):
+        if isinstance(data, (bytes, bytearray, memoryview, _SealedPinnedBuffer)):
             if dtype is None or shape is None:
                 raise ValueError(
                     f"raw byte buffer for {name!r} requires explicit dtype and shape"
