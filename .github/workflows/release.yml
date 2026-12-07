@@ -1,0 +1,215 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Version Consistency
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Verify Cargo.toml, pyproject.toml, and tag versions match
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              py_ver = tomllib.load(f)["project"]["version"]
+          with open("Cargo.toml", "rb") as f:
+              rs_ver = tomllib.load(f)["workspace"]["package"]["version"]
+
+          normalized_rs = (
+              rs_ver.replace("-alpha.", "a")
+              .replace("-beta.", "b")
+              .replace("-rc.", "rc")
+          )
+          assert py_ver == normalized_rs, (
+              f"Version mismatch between pyproject.toml ({py_ver}) and Cargo.toml ({rs_ver})"
+          )
+
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref.startswith("refs/tags/v"):
+              expected = ref_name.removeprefix("v")
+              assert py_ver == expected, (
+                  f"Tag {ref_name} does not match pyproject.toml version {py_ver}"
+              )
+              print(f"Verified release tag {ref_name} == pyproject.toml ({py_ver}) == Cargo.toml ({rs_ver})")
+          else:
+              print(f"Verified pyproject.toml ({py_ver}) == Cargo.toml ({rs_ver}) (non-tag dry run)")
+          PY
+
+  linux:
+    name: Build Linux Wheels (${{ matrix.platform.target }})
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: ubuntu-24.04
+            target: x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Build abi3 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist --strip
+          manylinux: auto
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Smoke-test wheel
+        run: |
+          python -m pip install --no-cache-dir dist/*.whl
+          python -c "import chronosdb, chronosdb._core as c; assert c.__file__.endswith('.abi3.so'), c.__file__; print('OK:', c.__file__)"
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-linux-${{ matrix.platform.target }}
+          path: dist/*.whl
+
+  macos:
+    name: Build macOS Wheels (${{ matrix.platform.target }})
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: macos-latest
+            target: aarch64
+          - runner: macos-15-intel
+            target: x86_64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Build abi3 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist --strip
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Smoke-test wheel
+        run: |
+          python -m pip install --no-cache-dir dist/*.whl
+          python -c "import chronosdb, chronosdb._core as c; assert c.__file__.endswith('.abi3.so'), c.__file__; print('OK:', c.__file__)"
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos-${{ matrix.platform.target }}
+          path: dist/*.whl
+
+  windows:
+    name: Build Windows Wheels (${{ matrix.platform.target }})
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: windows-latest
+            target: x64
+            python_arch: x64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.platform.python_arch }}
+
+      - name: Build abi3 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Smoke-test wheel
+        shell: bash
+        run: |
+          python -m pip install --no-cache-dir dist/*.whl
+          python -c "import chronosdb, chronosdb._core as c; assert c.__file__.endswith('.pyd'), c.__file__; print('OK:', c.__file__)"
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-windows-${{ matrix.platform.target }}
+          path: dist/*.whl
+
+  sdist:
+    name: Build Source Distribution (sdist)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  publish:
+    name: Publish to PyPI
+    needs: [verify, linux, macos, windows, sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: Release
+      url: https://pypi.org/p/chronosdb
+    permissions:
+      id-token: write
+    steps:
+      - name: Download all distributions
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List artifacts to publish
+        run: ls -lh dist
+
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
