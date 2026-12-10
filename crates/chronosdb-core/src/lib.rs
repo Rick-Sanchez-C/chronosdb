@@ -1,4 +1,54 @@
 //! Core Rust engine for ChronosDB for ML v2 (`CKMF` / `CKBK` / `CKSM` / `CKVW` / `CKSU` / `CKCM` / `CKSG`).
+//!
+//! `chronosdb-core` provides [`SeriesStore`], a bit-exact checkpoint time-series and
+//! controlled-lossy weight-view storage engine designed for ML training workloads:
+//!
+//! - **Bit-exact codecs & temporal deltas:** `SUB_PREV` / `SUB_KEYFRAME` prediction,
+//!   `ROTL1_BYTEPLANES` / `BYTEPLANES` + `zstd` compression, and exact `DERIVED_RNE`
+//!   encoding (`f32 -> bf16`/`f16` with sparse exception patches).
+//! - **WAL + unified segments:** Append-only `wal.log` commits, multi-section segment
+//!   files (`sNNNNNN.seg`), schema registry (`manifest.bin`), CRC32C / `xxh3_64`
+//!   integrity verification, and crash recovery via [`SeriesStore::open_recover`].
+//! - **Selective & analytical access:** Weight-only reads, element-range slicing,
+//!   longitudinal trajectories, O(1) [`TensorSummary`] records, controlled-lossy
+//!   [`ViewConfig`] weight views, streaming averaging, and retention pruning.
+//!
+//! # Quickstart
+//!
+//! ```rust
+//! use chronosdb_core::{DType, SeriesConfig, SeriesStore, TensorClass, TensorInput};
+//!
+//! # fn main() -> chronosdb_core::Result<()> {
+//! let dir = std::env::temp_dir().join(format!(
+//!     "chronosdb_core_doctest_{}",
+//!     std::process::id()
+//! ));
+//! let _ = std::fs::remove_dir_all(&dir);
+//!
+//! let store = SeriesStore::create(&dir, SeriesConfig::default())?;
+//! let raw: Vec<u8> = [1.0_f32, -2.0, 3.5, 0.25]
+//!     .into_iter()
+//!     .flat_map(f32::to_le_bytes)
+//!     .collect();
+//!
+//! let tensors = vec![TensorInput {
+//!     name: "layer1.weight".to_string(),
+//!     tensor_class: TensorClass::Master,
+//!     dtype: DType::F32,
+//!     shape: vec![2, 2],
+//!     data: raw.clone(),
+//! }];
+//!
+//! store.ingest_step(1, &tensors, &[])?;
+//! store.flush()?;
+//!
+//! let restored = store.read_step(1)?;
+//! assert_eq!(restored.tensors[0].data, raw);
+//!
+//! std::fs::remove_dir_all(&dir)?;
+//! # Ok(())
+//! # }
+//! ```
 
 pub mod block;
 pub mod derived;
