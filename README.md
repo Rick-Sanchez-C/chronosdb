@@ -190,7 +190,7 @@ To run the low-level Python micro-benchmarks (`tests/benchmarks/test_low_level_b
 uv run pytest -m benchmark
 ```
 
-See [Contributing](CONTRIBUTING.md) and [Contributing & Development](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Contributing-and-Development) for full development guidelines.
+See [Contributing](https://github.com/Rick-Sanchez-C/chronosdb/blob/main/CONTRIBUTING.md) and [Contributing & Development](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Contributing-and-Development) for full development guidelines.
 
 ---
 
