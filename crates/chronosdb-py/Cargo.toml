@@ -18,7 +18,7 @@ chronosdb-core = { path = "../chronosdb-core" }
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py312"] }
 numpy = "0.30"
 rayon = "1.10"
-zstd = "0.13"
+zstd = "0.14"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
