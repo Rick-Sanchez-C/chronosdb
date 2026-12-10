@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "chronosdb"
-version = "0.1.0"
+version = "0.1.1"
 description = "Lossless checkpoint & controlled-lossy weight view binary storage engine (CKMF/CKSG/CKCM/CKBK/CKVW/CKSU/CKSM) for ML training"
 readme = "README.md"
 requires-python = ">=3.12"

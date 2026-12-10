@@ -8,7 +8,7 @@ authors:
 repository-code: "https://github.com/Rick-Sanchez-C/chronosdb"
 url: "https://github.com/Rick-Sanchez-C/chronosdb/wiki"
 license: Apache-2.0
-version: "0.1.0"
+version: "0.1.1"
 keywords:
   - machine-learning
   - checkpointing
