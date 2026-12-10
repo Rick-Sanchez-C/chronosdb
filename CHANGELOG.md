@@ -7,11 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
 ### Added
 - Prepared `chronosdb-core` for `crates.io` publishing with crate metadata, `README.md`, `LICENSE`/`NOTICE` packaging, and crate-level rustdoc doctests.
 - Added open-source community documentation (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CITATION.cff`), GitHub Issue/PR templates, and Dependabot configuration.
 - Added `chronosdb.__version__`, expanded PyPI metadata in `pyproject.toml`, and automated GitHub Releases + `crates.io` Trusted Publishing in `.github/workflows/release.yml`.
 - Polished `README.md` with badges, Rust/Python quickstart snippets, and headline GCP B1–B8 benchmark summaries.
+
+### Changed
+- Upgraded `zstd` dependency from `0.13` to `0.14` (`0.14.5`) across `chronosdb-core` and `chronosdb-py`.
+- Upgraded `actions/setup-python` from `v6` to `v7` in `.github/workflows/release.yml`.
 
 ## [0.1.0] - 2026-12-07
 
