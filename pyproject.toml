@@ -10,12 +10,43 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Ricardo Enrique Lopez Bernal" }]
+keywords = [
+    "machine-learning",
+    "checkpointing",
+    "pytorch",
+    "safetensors",
+    "compression",
+    "rust",
+    "storage-engine",
+    "fsdp",
+    "megatron",
+    "huggingface",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: System :: Archiving :: Compression",
+]
 dependencies = [
     "numpy>=1.26",
 ]
 
 [project.urls]
+Homepage = "https://github.com/Rick-Sanchez-C/chronosdb"
+Documentation = "https://github.com/Rick-Sanchez-C/chronosdb/wiki"
 Repository = "https://github.com/Rick-Sanchez-C/chronosdb"
+Issues = "https://github.com/Rick-Sanchez-C/chronosdb/issues"
+Changelog = "https://github.com/Rick-Sanchez-C/chronosdb/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 ml = [

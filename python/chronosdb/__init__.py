@@ -1,5 +1,8 @@
 """ChronosDB for ML (`chronosdb`) Python package."""
 
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
+
 from . import adapters, integrations, io_safetensors, verify
 from ._core import (
     ChronosConfigWarning,
@@ -29,7 +32,13 @@ from .types import (
     ViewConfig,
 )
 
+try:
+    __version__ = _pkg_version("chronosdb")
+except PackageNotFoundError:
+    __version__ = "0.0.0+unknown"
+
 __all__ = [
+    "__version__",
     "ChronosConfigWarning",
     "ChronosError",
     "ChronosCorruptionError",

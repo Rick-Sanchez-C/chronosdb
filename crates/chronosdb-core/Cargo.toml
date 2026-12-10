@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+description = "Lossless checkpoint & controlled-lossy weight view binary storage engine (CKMF/CKSG/CKCM/CKBK/CKVW/CKSU/CKSM) for ML training"
+readme = "README.md"
+homepage = "https://github.com/Rick-Sanchez-C/chronosdb"
+documentation = "https://docs.rs/chronosdb-core"
+keywords = ["machine-learning", "checkpoint", "compression", "storage-engine", "tensor"]
+categories = ["compression", "science", "database-implementations"]
 
 [dependencies]
 crc32c = "0.6"

@@ -1,12 +1,22 @@
 # ChronosDB
 
+[![PyPI](https://img.shields.io/pypi/v/chronosdb.svg)](https://pypi.org/project/chronosdb/)
+[![crates.io](https://img.shields.io/crates/v/chronosdb-core.svg)](https://crates.io/crates/chronosdb-core)
+[![Python >=3.12](https://img.shields.io/pypi/pyversions/chronosdb.svg)](https://pypi.org/project/chronosdb/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/Rick-Sanchez-C/chronosdb/blob/main/LICENSE)
+[![Rust CI](https://github.com/Rick-Sanchez-C/chronosdb/actions/workflows/rust.yml/badge.svg)](https://github.com/Rick-Sanchez-C/chronosdb/actions/workflows/rust.yml)
+[![Python CI](https://github.com/Rick-Sanchez-C/chronosdb/actions/workflows/python.yml/badge.svg)](https://github.com/Rick-Sanchez-C/chronosdb/actions/workflows/python.yml)
+[![Security](https://github.com/Rick-Sanchez-C/chronosdb/actions/workflows/security.yml/badge.svg)](https://github.com/Rick-Sanchez-C/chronosdb/actions/workflows/security.yml)
+
 Lossless checkpoint & controlled-lossy weight view binary storage engine (`CKMF`/`CKSG`/`CKCM`/`CKBK`/`CKVW`/`CKSU`/`CKSM`) for ML training, implemented in Rust with Python bindings via PyO3/Maturin.
 
-**[Documentation (Wiki)](https://github.com/Rick-Sanchez-C/chronosdb/wiki)** · **[Quickstart](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Quickstart)** · **[Integrations](#ecosystem-integrations)** · **[Python API](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Python-API-Reference)** · **[Benchmarks](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Benchmarks)** · **[PyPI](https://pypi.org/project/chronosdb/)**
+**[Documentation (Wiki)](https://github.com/Rick-Sanchez-C/chronosdb/wiki)** · **[Quickstart](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Quickstart)** · **[Integrations](#ecosystem-integrations)** · **[Python API](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Python-API-Reference)** · **[Benchmarks](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Benchmarks)** · **[PyPI](https://pypi.org/project/chronosdb/)** · **[crates.io](https://crates.io/crates/chronosdb-core)**
 
 ---
 
 ## Installation
+
+### Python (`chronosdb`)
 
 ChronosDB requires **Python >= 3.12** and ships pre-built `abi3` wheels for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x64`). The only base runtime dependency is `numpy>=1.26`.
 
@@ -35,7 +45,42 @@ uv add chronosdb
 uv add "chronosdb[ml,hf]"
 ```
 
+### Rust (`chronosdb-core`)
+
+```bash
+cargo add chronosdb-core
+```
+
 For building from source and environment verification, see the [Installation and Setup](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Installation-and-Setup) guide in the Wiki.
+
+---
+
+## Quickstart
+
+```python
+import tempfile
+import numpy as np
+from chronosdb import SeriesStore, TensorInput
+
+with tempfile.TemporaryDirectory() as tmpdir:
+    with SeriesStore.create(f"{tmpdir}/run.cdb") as store:
+        w = np.linspace(-1.0, 1.0, 1024, dtype=np.float32).reshape(32, 32)
+        store.ingest_step(
+            step_id=10,
+            tensors=[TensorInput("layer1.weight", w, tensor_class="master")],
+            small_records={"lr": b"3e-4"},
+        )
+        store.flush()
+
+        restored = store.read_step(10)
+        assert np.array_equal(restored.get("layer1.weight", "master").array, w)
+        assert restored.small_records["lr"] == b"3e-4"
+
+        report = store.verify()
+        print(f"Verified {report.n_steps} step(s), {report.verified_blocks} block(s)")
+```
+
+See the [Wiki Quickstart](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Quickstart) for PyTorch `bfloat16`, async checkpointing, slicing, longitudinal trajectories, and crash recovery examples.
 
 ---
 
@@ -51,6 +96,22 @@ For building from source and environment verification, see the [Installation and
   - Streaming checkpoint averaging / EMA (`average_steps`) and retention pruning (`prune_steps`)
 - **Controlled-lossy weight views & O(1) summaries:** Optional quantized weight views (`ViewConfig` / `read_view`) and per-tensor exact `f64` statistics + `v_hist` histograms (`TensorSummary` / `read_summary`).
 - **Lightweight observability:** Lock-free atomic store metrics exposed via `store.metrics()` (`StoreMetrics`) for logging to W&B, TensorBoard, Prometheus, or OpenTelemetry.
+
+---
+
+## Headline Benchmarks (GCP Suite B1–B8)
+
+Evaluated across `31` full `Qwen2.5-3B` WSD training snapshots (`1.359 TB` raw) plus `OLMoE-1B-7B` and `AdamW8bit` workloads on GCP (`g2-standard-32` L4 GPU & `c2d-standard-32` 8× NVMe RAID 0), with `59/59` runs verified bit-exact / SHA-256 / crash-safe:
+
+| Benchmark | Workload | ChronosDB Result | Comparison |
+| :--- | :--- | :--- | :--- |
+| **B3 (Live GPU Ingest)** | `43.20 GB` snapshot during active training | **`1.53 s`** GPU stall, `0.00%` tok/s drop, **`40.60 s`** `fdatasync`, **`10.57 GB`** NVMe write | `1.53×` lower stall & `2.69×` faster `fdatasync` than `PyTorch_DCP_Async`; `4.09×` less NVMe write |
+| **B4 (Lossless Compression)** | `31` WSD steps (`1.359 TB` raw) | **`906.86 GB`** (`1.498×` ratio) in `25.9 min` | `1.40×` faster & smaller than `ZipNN`; `1.76×` faster than `Zarr v3` |
+| **B5 (Forensic Query)** | `31`-step $L_2$-norm trajectory (`CKSU`) | **`56.1 ms`** P50 (`17.1 MB` read, `0.002×` read amp) | Avoids scanning `7–10 GB` of tensor blocks across steps |
+| **B7 (Checkpoint Averaging)** | `10`-step cooldown EMA (`67.94 GB`) | **`40.45 s`** (`1.679 GB/s`, bit-exact `fp64` RNE) | Faster than `Mergekit_Linear_Lazy` (`45.07 s`) & `torch.load` mmap (`54.94 s`) |
+| **B8 (Quantized + Crash)** | `AdamW8bit` (`65.32 GB`) + `SIGKILL` recovery | **`1.661×`** compression, SHA-256 bit-exact, `open_recover` pass | `1.26×` smaller on-disk than `ZipNN` (`39.32 GB` vs `49.60 GB`) |
+
+See the full [Benchmarks Report](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Benchmarks) and [When to Use ChronosDB](https://github.com/Rick-Sanchez-C/chronosdb/wiki/When-to-Use-ChronosDB) for trade-offs (including cold-read latency vs. uncompressed `safetensors` `mmap`).
 
 ---
 
@@ -129,7 +190,7 @@ To run the low-level Python micro-benchmarks (`tests/benchmarks/test_low_level_b
 uv run pytest -m benchmark
 ```
 
-See [Contributing & Development](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Contributing-and-Development) for full development guidelines.
+See [Contributing](CONTRIBUTING.md) and [Contributing & Development](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Contributing-and-Development) for full development guidelines.
 
 ---
 

@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+title: ChronosDB
+message: "If you use ChronosDB in your research or training pipelines, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: Lopez Bernal
+    given-names: Ricardo Enrique
+repository-code: "https://github.com/Rick-Sanchez-C/chronosdb"
+url: "https://github.com/Rick-Sanchez-C/chronosdb/wiki"
+license: Apache-2.0
+version: "0.1.0"
+keywords:
+  - machine-learning
+  - checkpointing
+  - storage-engine
+  - compression
+  - pytorch
+  - rust
