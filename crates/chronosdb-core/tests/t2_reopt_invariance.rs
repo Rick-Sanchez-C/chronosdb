@@ -106,6 +106,7 @@ fn t2_chain_cap_16_and_fast_ingest_bit_exact_equivalence() {
 
     let cfg_dual = SeriesConfig {
         segment_steps: 16,
+        delta_batch_steps: 32,
         max_chain_depth: MAX_CHAIN_DEPTH,
         min_delta_savings_pct: 0,
         fast_ingest: false,

@@ -2454,3 +2454,612 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn delta_batch_steps_too_small_warning_and_validation() {
+        let dir_zero = temp_dir("batch_steps_zero");
+        assert!(SeriesStore::create(
+            &dir_zero,
+            SeriesConfig {
+                delta_batch_steps: 0,
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert!(SeriesStore::create(
+            &dir_zero,
+            SeriesConfig {
+                auto_prune_keep_steps: Some(0),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        let dir_warn = temp_dir("batch_steps_warn");
+        let store_warn = SeriesStore::create(
+            &dir_warn,
+            SeriesConfig {
+                delta_batch_steps: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let warnings = store_warn.drain_pending_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.kind == ConfigWarningKind::DeltaBatchStepsTooSmall
+                    && w.code == "delta_batch_steps_too_small"),
+            "expected delta_batch_steps_too_small warning, got {warnings:?}"
+        );
+
+        let dir_ok = temp_dir("batch_steps_ok");
+        let store_ok = SeriesStore::create(
+            &dir_ok,
+            SeriesConfig {
+                delta_batch_steps: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!store_ok
+            .drain_pending_warnings()
+            .iter()
+            .any(|w| w.kind == ConfigWarningKind::DeltaBatchStepsTooSmall));
+
+        let _ = fs::remove_dir_all(&dir_zero);
+        let _ = fs::remove_dir_all(&dir_warn);
+        let _ = fs::remove_dir_all(&dir_ok);
+    }
+
+    #[test]
+    fn delta_batch_isolation_wal_flush_sigkill_recovery_and_early_reset_rules() {
+        let dir = temp_dir("delta_batch_early_reset");
+        let n_elems = 1024usize;
+        let cfg = SeriesConfig {
+            segment_steps: 16, // high WAL threshold to prove batch boundary forces WAL flush
+            delta_batch_steps: 4,
+            early_batch_reset: true,
+            max_chain_depth: 8,
+            m_max_chain_depth: 4,
+            min_delta_savings_pct: 0,
+            ..Default::default()
+        };
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        let make_step = |step: u64, w_base: f32, v_scale: f32, inject_nan: bool| -> Vec<TensorInput> {
+            let mut w_vals: Vec<f32> = (0..n_elems)
+                .map(|i| 1.0 + (i as f32) * 1e-3 + w_base)
+                .collect();
+            if inject_nan {
+                w_vals[0] = f32::NAN;
+            }
+            let m_vals: Vec<f32> = (0..n_elems)
+                .map(|i| 0.01 + (i as f32) * 1e-5 + w_base * 0.1)
+                .collect();
+            let v_vals: Vec<f32> = (0..n_elems)
+                .map(|i| ((i % 32) as f32 + 1.0) * v_scale)
+                .collect();
+            let buf_bytes: Vec<u8> = (0..64u32)
+                .flat_map(|i| (i + step as u32).to_le_bytes())
+                .collect();
+            vec![
+                TensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::Master,
+                    dtype: DType::F32,
+                    shape: vec![n_elems as u64],
+                    data: make_f32_bytes(&w_vals),
+                },
+                TensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::M,
+                    dtype: DType::F32,
+                    shape: vec![n_elems as u64],
+                    data: make_f32_bytes(&m_vals),
+                },
+                TensorInput {
+                    name: "w".to_string(),
+                    tensor_class: TensorClass::V,
+                    dtype: DType::F32,
+                    shape: vec![n_elems as u64],
+                    data: make_f32_bytes(&v_vals),
+                },
+                TensorInput {
+                    name: "step_buf".to_string(),
+                    tensor_class: TensorClass::Buffer,
+                    dtype: DType::U32,
+                    shape: vec![64],
+                    data: buf_bytes,
+                },
+            ]
+        };
+
+        // Batch 0: steps 0, 10, 20, 30 (smooth drift 1e-3 per step; non-unit step_id spacing tests ordinal normalization!)
+        for idx in 0..4u64 {
+            let sid = idx * 10;
+            store
+                .ingest_step(sid, &make_step(sid, idx as f32 * 1e-3, 1e-4, false), &[])
+                .unwrap();
+        }
+        // All 4 steps of Batch 0 are still in WAL (segment_steps=16)
+        assert!(store.segment_ids().is_empty());
+        assert_eq!(store.wal_step_ids(), vec![0, 10, 20, 30]);
+
+        // Step 40 opens Batch 1 -> MUST flush Batch 0 WAL into s000000.seg (batch_id=0) and emit 100% Keyframes!
+        store
+            .ingest_step(40, &make_step(40, 4.0 * 1e-3, 1e-4, false), &[])
+            .unwrap();
+        assert_eq!(store.segment_ids(), vec![0]);
+        assert_eq!(store.wal_step_ids(), vec![40]);
+        let mf_after_40 = store.manifest_snapshot();
+        assert_eq!(mf_after_40.segments[0].batch_id, 0);
+        assert_eq!(mf_after_40.current_batch_id, 1);
+        assert_eq!(mf_after_40.steps_in_batch, 1);
+        assert_eq!(mf_after_40.batch_anchor_step_id, 40);
+
+        // Verify 100% Keyframe barrier at step 40 across Master, M, V, Buffer, and View!
+        for (sid, _, _, pmode, depth, _) in store.inspect_blocks() {
+            if sid == 0 || sid == 40 {
+                assert_eq!(pmode, PredMode::None, "expected keyframe at batch anchor {sid}");
+                assert_eq!(depth, 0);
+            } else {
+                assert!(sid > 0 && sid < 40);
+            }
+        }
+        for (sid, _, ref_sid) in store.inspect_views() {
+            if sid == 0 || sid == 40 {
+                assert_eq!(ref_sid, u64::MAX, "expected CKVW keyframe at batch anchor {sid}");
+            }
+        }
+
+        // Step 50 (`step_pos_in_batch == 1` in Batch 1) in WAL, then simulate SIGKILL + torn WAL tail!
+        store
+            .ingest_step(50, &make_step(50, 5.0 * 1e-3, 1e-4, false), &[])
+            .unwrap();
+        let ema_before_crash = store.manifest_snapshot().ema_median_upd_ratio.unwrap();
+        drop(store);
+
+        let wal_path = dir.join(WAL_FILENAME);
+        let mut torn_wal = fs::read(&wal_path).unwrap();
+        torn_wal.extend_from_slice(b"CKBK\x03\x00\x00\x00partial_crash_tail");
+        fs::write(&wal_path, &torn_wal).unwrap();
+
+        // Recover via open_recover and configure `exact_cache_budget = Bytes(0)` to force `SubKeyframe(anchor=40)` spill
+        let (recovered, rec_rep) = SeriesStore::open_recover(&dir, None).unwrap();
+        assert!(rec_rep.truncated_wal_tail_bytes > 0);
+        assert_eq!(rec_rep.recovered_wal_steps, 2);
+        let mf_rec = recovered.manifest_snapshot();
+        assert_eq!(mf_rec.current_batch_id, 1);
+        assert_eq!(mf_rec.steps_in_batch, 2);
+        assert_eq!(mf_rec.batch_anchor_step_id, 40);
+        assert!((mf_rec.ema_median_upd_ratio.unwrap() - ema_before_crash).abs() < 1e-12);
+
+        recovered
+            .configure_runtime_v2(
+                None,
+                None,
+                Some(CacheBudget::Bytes(0)),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Step 60 (`step_pos_in_batch == 2`, spills to `SubKeyframe(40)` with `ordinal_delta = 2`):
+        // Unnormalized upd_ratio from 40 -> 60 is 2x baseline, but ordinal normalization divides by 2 -> NO false reset!
+        recovered
+            .ingest_step(60, &make_step(60, 6.0 * 1e-3, 1e-4, false), &[])
+            .unwrap();
+        assert!(!recovered.manifest_snapshot().force_next_batch_reset);
+        assert_eq!(recovered.manifest_snapshot().current_batch_id, 1);
+
+        // Step 70 (`step_pos_in_batch == 3`) closes Batch 1 cleanly; Step 80 opens Batch 2 (`step_pos == 0`);
+        // Step 90 (`step_pos == 1`); Step 100 (`step_pos == 2`) injects huge `upd_ratio` spike (`+2.0` >> `max(0.05, 4*ema)`)!
+        recovered
+            .ingest_step(70, &make_step(70, 7.0 * 1e-3, 1e-4, false), &[])
+            .unwrap();
+        recovered
+            .ingest_step(80, &make_step(80, 8.0 * 1e-3, 1e-4, false), &[])
+            .unwrap();
+        recovered
+            .ingest_step(90, &make_step(90, 9.0 * 1e-3, 1e-4, false), &[])
+            .unwrap();
+        let clean_ema = recovered.manifest_snapshot().ema_median_upd_ratio.unwrap();
+        recovered
+            .ingest_step(100, &make_step(100, 2.5, 1e-4, false), &[])
+            .unwrap();
+        let mf_spike = recovered.manifest_snapshot();
+        assert!(mf_spike.force_next_batch_reset, "upd_ratio spike must force early batch reset");
+        assert!(mf_spike.ema_needs_reseed, "upd_ratio spike must mark ema_needs_reseed");
+        assert_eq!(
+            mf_spike.ema_median_upd_ratio.unwrap(),
+            clean_ema,
+            "EMA must NOT be poisoned by the spike step"
+        );
+
+        // Step 110 MUST immediately open Batch 3 (`step_pos == 0`, 100% Keyframe, does NOT reseed EMA yet!)
+        recovered
+            .ingest_step(110, &make_step(110, 2.55, 1e-4, false), &[])
+            .unwrap();
+        let mf_110 = recovered.manifest_snapshot();
+        assert_eq!(mf_110.current_batch_id, 3);
+        assert_eq!(mf_110.steps_in_batch, 1);
+        assert!(!mf_110.force_next_batch_reset);
+        assert!(mf_110.ema_needs_reseed, "step_pos==0 must NOT clear ema_needs_reseed");
+
+        // Step 120 (`step_pos == 1` in Batch 3, new delta step size `0.05` per step) re-seeds EMA directly!
+        recovered
+            .ingest_step(120, &make_step(120, 2.60, 1e-4, false), &[])
+            .unwrap();
+        let mf_120 = recovered.manifest_snapshot();
+        assert!(!mf_120.ema_needs_reseed, "step_pos==1 must re-seed EMA and clear flag");
+        assert!(mf_120.ema_median_upd_ratio.unwrap() > clean_ema * 5.0);
+
+        // Step 130 (`step_pos == 2` in Batch 3): jump `v_scale` by `1024x` (`1e-4 -> 1e-1`) shifting `v_hist` by 10 buckets (`L1 == 1.0 > 0.35`)!
+        recovered
+            .ingest_step(130, &make_step(130, 2.65, 1e-1, false), &[])
+            .unwrap();
+        assert!(
+            recovered.manifest_snapshot().force_next_batch_reset,
+            "v_hist L1 shift > 0.35 must trigger early batch reset"
+        );
+
+        // Step 140 opens Batch 4 (`step_pos == 0`) with `NaN` (`nonfinite > 0`) -> immediately flags reset for Step 150!
+        recovered
+            .ingest_step(140, &make_step(140, 2.70, 1e-1, true), &[])
+            .unwrap();
+        assert_eq!(recovered.manifest_snapshot().current_batch_id, 4);
+        assert!(
+            recovered.manifest_snapshot().force_next_batch_reset,
+            "nonfinite > 0 at step_pos==0 must force reset on next step"
+        );
+        recovered
+            .ingest_step(150, &make_step(150, 2.75, 1e-1, false), &[])
+            .unwrap();
+        assert_eq!(recovered.manifest_snapshot().current_batch_id, 5);
+        recovered.flush().unwrap();
+        assert_eq!(recovered.verify().unwrap().n_steps, 16);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn o1_zero_rebase_auto_prune_analytics_only_views_empty_uint8_and_schema_gc() {
+        // Part A: Multi-segment batch consolidation (`segment_steps=2, delta_batch_steps=4`),
+        // orphan TensorSchema GC with monotonic `next_tensor_id`, and `keep_views` false vs true.
+        for keep_views in [false, true] {
+            let dir = temp_dir(&format!("auto_prune_kv_{keep_views}"));
+            let mut cfg = SeriesConfig {
+                segment_steps: 2,
+                delta_batch_steps: 4,
+                auto_prune_keep_steps: Some(4),
+                auto_prune_keep_views: keep_views,
+                early_batch_reset: false,
+                ..Default::default()
+            };
+            cfg.view.enabled = true;
+            cfg.view.block_elems = 256;
+            let store = SeriesStore::create(&dir, cfg).unwrap();
+
+            for step in 0..9u64 {
+                let w_vals: Vec<f32> = (0..1024)
+                    .map(|i| 0.5 + (i as f32) * 1e-3 + (step as f32) * 1e-4)
+                    .collect();
+                let v_vals: Vec<f32> = (0..1024).map(|i| 1e-4 + (i as f32) * 1e-6).collect();
+                let mut inputs = vec![
+                    TensorInput {
+                        name: "w".to_string(),
+                        tensor_class: TensorClass::Master,
+                        dtype: DType::F32,
+                        shape: vec![1024],
+                        data: make_f32_bytes(&w_vals),
+                    },
+                    TensorInput {
+                        name: "w".to_string(),
+                        tensor_class: TensorClass::V,
+                        dtype: DType::F32,
+                        shape: vec![1024],
+                        data: make_f32_bytes(&v_vals),
+                    },
+                ];
+                // Ephemeral buffer tensor present ONLY in Batch 0 (`steps 0..3`): must be GC'd once Batch 0 tiers!
+                if step < 4 {
+                    inputs.push(TensorInput {
+                        name: "ephemeral_buf".to_string(),
+                        tensor_class: TensorClass::Buffer,
+                        dtype: DType::U32,
+                        shape: vec![32],
+                        data: vec![0xAB; 128],
+                    });
+                }
+                store
+                    .ingest_step(
+                        step,
+                        &inputs,
+                        &[SmallRecord {
+                            step_id: step,
+                            name: "meta".to_string(),
+                            data: format!("s={step}").into_bytes(),
+                        }],
+                    )
+                    .unwrap();
+            }
+
+            // At step 8: Batch 0 (`0..3`) had 2 Full segments (`s000000.seg`, `s000001.seg`),
+            // Batch 1 (`4..7`) has 4 Full steps + Batch 2 (`8`) has 1 Full step in WAL = 5 newer Full steps >= 4!
+            // Batch 0 MUST be consolidated into 1 `AnalyticsOnly` segment!
+            assert_eq!(store.step_ids(), vec![4, 5, 6, 7, 8]);
+            assert_eq!(store.analytics_step_ids(), vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+
+            let mf = store.manifest_snapshot();
+            assert!(
+                !mf.tensors.iter().any(|t| t.name == "ephemeral_buf"),
+                "orphan ephemeral_buf TensorSchema must be GC'd from CKMF v3"
+            );
+            assert!(
+                mf.next_tensor_id >= 3,
+                "next_tensor_id must remain strictly monotonic after GC"
+            );
+            let analytics_segs: Vec<_> = mf
+                .segments
+                .iter()
+                .filter(|s| s.tier_state == crate::types::SegmentTierState::AnalyticsOnly)
+                .collect();
+            assert_eq!(
+                analytics_segs.len(),
+                1,
+                "Batch 0's 2 segments must consolidate into 1 AnalyticsOnly segment"
+            );
+            assert_eq!(analytics_segs[0].batch_id, 0);
+            assert!(!dir.join("s000000.seg").exists(), "old heavy segment 0 must be unlinked");
+            assert!(!dir.join("s000001.seg").exists(), "old heavy segment 1 must be unlinked");
+
+            // Registering a brand-new tensor after GC must NOT reuse `ephemeral_buf`'s old tensor_id (2)!
+            store
+                .ingest_step(
+                    9,
+                    &[
+                        TensorInput {
+                            name: "w".to_string(),
+                            tensor_class: TensorClass::Master,
+                            dtype: DType::F32,
+                            shape: vec![1024],
+                            data: make_f32_bytes(&vec![1.0; 1024]),
+                        },
+                        TensorInput {
+                            name: "brand_new_buf".to_string(),
+                            tensor_class: TensorClass::Buffer,
+                            dtype: DType::U32,
+                            shape: vec![16],
+                            data: vec![1u8; 64],
+                        },
+                    ],
+                    &[],
+                )
+                .unwrap();
+            let new_schema = store
+                .manifest_snapshot()
+                .tensors
+                .into_iter()
+                .find(|t| t.name == "brand_new_buf")
+                .unwrap();
+            assert!(new_schema.tensor_id >= 3);
+
+            // Reopen from disk and verify read_summary, read_view, read_step error, and verify()!
+            store.flush().unwrap();
+            drop(store);
+            let reopened = SeriesStore::open(&dir, None).unwrap();
+            assert_eq!(reopened.analytics_step_ids(), (0..10).collect::<Vec<u64>>());
+            assert!(reopened.read_step(0).is_err());
+            assert!(reopened.read_weights(&[0]).is_err());
+            assert_eq!(reopened.read_summary(None, None).unwrap().len(), 10);
+
+            if keep_views {
+                let all_views = reopened.read_view(None, None).unwrap();
+                assert_eq!(all_views.len(), 10);
+                assert_eq!(all_views[0].1[0].data.len(), 1024);
+                assert_eq!(all_views[3].1[0].data.len(), 1024);
+            } else {
+                assert!(reopened.read_view(Some(&[0]), None).is_err());
+                assert_eq!(
+                    reopened.read_view(None, None).unwrap().len(),
+                    reopened.step_ids().len()
+                );
+            }
+            let vrep = reopened.verify().unwrap();
+            assert_eq!(vrep.n_steps, 10);
+            assert_eq!(vrep.verified_summaries, 10);
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Part B: Pure `U8` `Buffer`-only series (`0` CKSU / `0` CKVW) -> unlinks old segments directly
+        // and records pruned steps in `manifest.empty_analytics_steps`.
+        let dir_u8 = temp_dir("auto_prune_empty_u8");
+        let store_u8 = SeriesStore::create(
+            &dir_u8,
+            SeriesConfig {
+                segment_steps: 2,
+                delta_batch_steps: 2,
+                auto_prune_keep_steps: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for step in 0..5u64 {
+            store_u8
+                .ingest_step(
+                    step,
+                    &[TensorInput {
+                        name: "rng_bytes".to_string(),
+                        tensor_class: TensorClass::Buffer,
+                        dtype: DType::U8,
+                        shape: vec![512],
+                        data: vec![step as u8; 512],
+                    }],
+                    &[],
+                )
+                .unwrap();
+        }
+        assert_eq!(store_u8.step_ids(), vec![2, 3, 4]);
+        assert_eq!(store_u8.analytics_step_ids(), vec![0, 1, 2, 3, 4]);
+        assert_eq!(store_u8.manifest_snapshot().empty_analytics_steps, vec![0, 1]);
+        assert_eq!(
+            store_u8
+                .manifest_snapshot()
+                .segments
+                .iter()
+                .filter(|s| s.tier_state == crate::types::SegmentTierState::AnalyticsOnly)
+                .count(),
+            0
+        );
+        store_u8.flush().unwrap();
+        drop(store_u8);
+        let reopened_u8 = SeriesStore::open(&dir_u8, None).unwrap();
+        assert_eq!(reopened_u8.analytics_step_ids(), vec![0, 1, 2, 3, 4]);
+        assert_eq!(reopened_u8.read_summary(None, None).unwrap().len(), 5);
+        assert_eq!(reopened_u8.verify().unwrap().n_steps, 5);
+        let _ = fs::remove_dir_all(&dir_u8);
+    }
+
+    #[test]
+    fn mixed_batch_autoprune_dynamic_view_toggle_and_deferred_ema_reseed() {
+        // 1. Mixed-content batch (`Master F32` + `Master BF16` + `Buffer U8`-only step 3) + dynamic `auto_prune_keep_views` toggle
+        let dir = temp_dir("mixed_batch_toggle_reseed");
+        let mut cfg = SeriesConfig {
+            segment_steps: 2,
+            delta_batch_steps: 4,
+            auto_prune_keep_steps: Some(4),
+            auto_prune_keep_views: false,
+            early_batch_reset: false,
+            ..Default::default()
+        };
+        cfg.view.enabled = true;
+        cfg.view.block_elems = 256;
+        cfg.view.dtype_mask = crate::view::VIEW_DTYPE_MASK_F32;
+        let store = SeriesStore::create(&dir, cfg).unwrap();
+
+        let mk_f32 = |base: f32| TensorInput {
+            name: "w".to_string(),
+            tensor_class: TensorClass::Master,
+            dtype: DType::F32,
+            shape: vec![512],
+            data: make_f32_bytes(&(0..512).map(|i| base + (i as f32) * 1e-3).collect::<Vec<_>>()),
+        };
+        let mk_bf16 = || TensorInput {
+            name: "w_bf16".to_string(),
+            tensor_class: TensorClass::Master,
+            dtype: DType::BF16,
+            shape: vec![512],
+            data: [0x80u8, 0x3Fu8].repeat(512),
+        };
+        let mk_u8 = |b: u8| TensorInput {
+            name: "buf_only".to_string(),
+            tensor_class: TensorClass::Buffer,
+            dtype: DType::U8,
+            shape: vec![256],
+            data: vec![b; 256],
+        };
+
+        // Batch 0 (`0..=3`, pruned with `keep_views=false`):
+        // steps 0, 1: F32 Master; step 2: BF16 Master (has CKSU, 0 CKVW); step 3: U8 Buffer only (0 CKSU, 0 CKVW).
+        store.ingest_step(0, &[mk_f32(1.0)], &[]).unwrap();
+        store.ingest_step(1, &[mk_f32(1.01)], &[]).unwrap();
+        store.ingest_step(2, &[mk_bf16()], &[]).unwrap();
+        store.ingest_step(3, &[mk_u8(3)], &[]).unwrap();
+
+        // Toggle `auto_prune_keep_views = true` BEFORE Batch 0 is pruned? Wait: first let Batch 0 prune with `keep_views=false`!
+        for step in 4..8u64 {
+            if step == 6 {
+                store.ingest_step(step, &[mk_bf16()], &[]).unwrap();
+            } else {
+                store.ingest_step(step, &[mk_f32(1.1 + step as f32 * 0.01)], &[]).unwrap();
+            }
+        }
+        // Step 8 triggers auto-prune of Batch 0 (`keep_views = false`)!
+        store.ingest_step(8, &[mk_f32(1.25)], &[]).unwrap();
+        assert_eq!(store.step_ids(), vec![4, 5, 6, 7, 8]);
+        assert_eq!(store.analytics_step_ids(), vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let mf0 = store.manifest_snapshot();
+        assert_eq!(mf0.empty_analytics_steps, vec![3], "analytics-free step 3 in mixed Batch 0 must be preserved in empty_analytics_steps");
+        let a_seg0 = mf0
+            .segments
+            .iter()
+            .find(|s| s.tier_state == crate::types::SegmentTierState::AnalyticsOnly && s.batch_id == 0)
+            .unwrap();
+        assert_eq!((a_seg0.first_step, a_seg0.last_step, a_seg0.step_count), (0, 2, 3));
+        // Duplicate ingestion of step 3 must still be rejected!
+        assert!(store.ingest_step(3, &[mk_u8(9)], &[]).is_err());
+
+        // Now dynamically toggle `auto_prune_keep_views = true`!
+        // Batch 0 steps 0 & 1 had F32 views stripped when Batch 0 was pruned -> `read_view(Some(&[0]))` MUST STILL error,
+        // and `read_view(None)` must NOT include steps 0 or 1!
+        store.configure_batch_policy(None, None, Some(true)).unwrap();
+        assert!(store.read_view(Some(&[0]), None).is_err());
+        assert!(store.read_view(Some(&[1]), None).is_err());
+        let views_after_true = store.read_view(None, None).unwrap();
+        let view_sids_true: Vec<u64> = views_after_true.iter().map(|(s, _)| *s).collect();
+        assert!(!view_sids_true.contains(&0) && !view_sids_true.contains(&1));
+
+        // Complete Batch 2 (`8..=11`) and open Batch 3 (`12`) so Batch 1 (`4..=7`, containing BF16-only step 6) prunes WITH `keep_views = true`!
+        for step in 9..=12u64 {
+            store.ingest_step(step, &[mk_f32(1.3 + step as f32 * 0.01)], &[]).unwrap();
+        }
+        assert_eq!(store.step_ids(), vec![8, 9, 10, 11, 12]);
+
+        // Now dynamically toggle `auto_prune_keep_views = false`!
+        // Batch 1 (`4..=7`) ALREADY retained its views on disk (and step 6 was BF16-only with 0 views) ->
+        // `read_view(None)` and `read_view(Some(&[4, 6]))` MUST succeed without spurious error!
+        store.configure_batch_policy(None, None, Some(false)).unwrap();
+        let b1_views = store.read_view(Some(&[4, 6]), None).unwrap();
+        assert_eq!(b1_views[0].1.len(), 1);
+        assert!(b1_views[1].1.is_empty());
+        let all_views_now = store.read_view(None, None).unwrap();
+        let sids_now: Vec<u64> = all_views_now.iter().map(|(s, _)| *s).collect();
+        assert!(sids_now.contains(&4) && sids_now.contains(&6));
+        assert!(!sids_now.contains(&0));
+
+        store.flush().unwrap();
+        drop(store);
+        let reopened = SeriesStore::open(&dir, None).unwrap();
+        assert_eq!(reopened.analytics_step_ids(), (0..=12).collect::<Vec<u64>>());
+        assert_eq!(reopened.verify().unwrap().n_steps, 13);
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Deferred `ema_needs_reseed` across a `Buffer`-only step at `step_pos_in_batch == 1`
+        let dir2 = temp_dir("deferred_ema_reseed");
+        let store2 = SeriesStore::create(
+            &dir2,
+            SeriesConfig {
+                segment_steps: 16,
+                delta_batch_steps: 6,
+                early_batch_reset: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Batch 0: tiny updates (`~0.01` upd_ratio) at steps 0, 1, followed by huge spike (`+5.0`) at step 2 -> triggers reset & `ema_needs_reseed = true`.
+        store2.ingest_step(0, &[mk_f32(1.00)], &[]).unwrap();
+        store2.ingest_step(1, &[mk_f32(1.01)], &[]).unwrap();
+        store2.ingest_step(2, &[mk_f32(6.00)], &[]).unwrap();
+        assert!(store2.manifest_snapshot().force_next_batch_reset);
+        assert!(store2.manifest_snapshot().ema_needs_reseed);
+
+        // Batch 1 opens at step 3 (`step_pos == 0`) in a new steady higher-LR regime (`+0.20` per step > `4 * old_ema`!).
+        // Step 4 (`step_pos == 1`) is `Buffer`-only (`med_upd == None`), deferring reseed to Step 5 (`step_pos == 2`)!
+        store2.ingest_step(3, &[mk_f32(6.20)], &[]).unwrap();
+        store2.ingest_step(4, &[mk_u8(4)], &[]).unwrap();
+        assert!(store2.manifest_snapshot().ema_needs_reseed, "ema_needs_reseed must remain true after Buffer-only step_pos==1");
+
+        // Step 5 (`step_pos == 2`) has `Master F32` at `6.60`: MUST reseed EMA cleanly without firing a false anomaly against stale Batch-0 EMA!
+        store2.ingest_step(5, &[mk_f32(6.60)], &[]).unwrap();
+        let mf2 = store2.manifest_snapshot();
+        assert!(!mf2.force_next_batch_reset, "deferred reseed at step_pos>=2 must not compare against stale pre-spike EMA");
+        assert!(!mf2.ema_needs_reseed);
+        assert!(mf2.ema_median_upd_ratio.unwrap() > 0.02);
+        let _ = fs::remove_dir_all(&dir2);
+    }
