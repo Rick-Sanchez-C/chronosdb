@@ -17,6 +17,7 @@ use crate::types::{DType, DerivedRule, TensorClass};
 
 use super::forest::{
     materialize_derived_chunk_bytes, DerivedRneParsed, TargetBinding, TensorForestPlan,
+    FOREST_BATCH_PREFETCH_BUDGET_BYTES,
 };
 use super::{AverageReport, SeriesStore};
 
@@ -321,7 +322,6 @@ impl SeriesStore {
         );
         let tmp_path = out_path.with_file_name(tmp_name);
 
-        const AVG_PAR_BATCH_CHUNKS: usize = 32;
         const AVG_FALLBACK_CHUNK_ELEMS: usize = 65_536;
 
         let write_result = (|| -> Result<u64> {
@@ -360,15 +360,20 @@ impl SeriesStore {
                                 unreachable!();
                             };
                             let n_chunks = chunk_elem_counts.len();
-                            for batch_start in (0..n_chunks).step_by(AVG_PAR_BATCH_CHUNKS) {
-                                let batch_end = (batch_start + AVG_PAR_BATCH_CHUNKS).min(n_chunks);
+                            let batch_chunks = chunked
+                                .adaptive_batch_chunks(FOREST_BATCH_PREFETCH_BUDGET_BYTES);
+                            for batch_start in (0..n_chunks).step_by(batch_chunks) {
+                                let batch_end = (batch_start + batch_chunks).min(n_chunks);
+                                let node_spans =
+                                    chunked.prefetch_batch_spans(batch_start, batch_end)?;
                                 let process_chunk = |c_idx: usize| -> Result<Vec<u8>> {
                                     let chunk_len = chunk_elem_counts[c_idx] as usize;
                                     let c_start = chunk_elem_starts[c_idx];
                                     let mut acc = vec![0.0_f64; chunk_len];
                                     if dfs_matches_target_order {
-                                        chunked.decode_chunk_forest(
+                                        chunked.decode_chunk_forest_from_spans(
                                             c_idx,
+                                            &node_spans,
                                             decode_counter,
                                             |tb, raw_buf| {
                                                 let t_idx = tb.target_idx();
@@ -400,8 +405,9 @@ impl SeriesStore {
                                     } else {
                                         let mut target_chunks: Vec<Option<Vec<u8>>> =
                                             vec![None; n_targets];
-                                        chunked.decode_chunk_forest(
+                                        chunked.decode_chunk_forest_from_spans(
                                             c_idx,
+                                            &node_spans,
                                             decode_counter,
                                             |tb, raw_buf| {
                                                 let piece = match tb {
@@ -515,13 +521,18 @@ impl SeriesStore {
                                 unreachable!();
                             };
                             let n_chunks = chunk_elem_counts.len();
-                            for batch_start in (0..n_chunks).step_by(AVG_PAR_BATCH_CHUNKS) {
-                                let batch_end = (batch_start + AVG_PAR_BATCH_CHUNKS).min(n_chunks);
+                            let batch_chunks = chunked
+                                .adaptive_batch_chunks(FOREST_BATCH_PREFETCH_BUDGET_BYTES);
+                            for batch_start in (0..n_chunks).step_by(batch_chunks) {
+                                let batch_end = (batch_start + batch_chunks).min(n_chunks);
+                                let node_spans =
+                                    chunked.prefetch_batch_spans(batch_start, batch_end)?;
                                 let decode_chunk = |c_idx: usize| -> Result<Vec<u8>> {
                                     let c_start = chunk_elem_starts[c_idx];
                                     let mut piece: Option<Vec<u8>> = None;
-                                    chunked.decode_chunk_forest(
+                                    chunked.decode_chunk_forest_from_spans(
                                         c_idx,
+                                        &node_spans,
                                         decode_counter,
                                         |tb, raw_buf| {
                                             piece = Some(match tb {

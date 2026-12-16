@@ -70,24 +70,53 @@ pub(crate) fn validate_pred_chain_depth(pred_mode: PredMode, chain_depth: u8) ->
     Ok(())
 }
 
-/// Lock-free positional read of `len` bytes from `&File` at `offset`.
-pub(crate) fn read_exact_at(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; len];
-    if len == 0 {
-        return Ok(buf);
+/// Lock-free positional read into `dst` from `&File` at `offset` (`pread` on Unix, `OVERLAPPED` `seek_read` on Windows).
+pub(crate) fn read_slice_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8]) -> Result<()> {
+    if dst.is_empty() {
+        return Ok(());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
-        file.read_exact_at(&mut buf, offset)?;
+        file.read_exact_at(dst, offset)?;
+        let _ = (&mut offset, &mut dst);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !dst.is_empty() {
+            match file.seek_read(dst, offset) {
+                Ok(0) => {
+                    return Err(ChronosError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer in positional seek_read",
+                    )));
+                }
+                Ok(n) => {
+                    offset = offset.checked_add(n as u64).ok_or_else(|| {
+                        ChronosError::CorruptBlock("positional read offset overflow".to_string())
+                    })?;
+                    dst = &mut dst[n..];
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(ChronosError::Io(e)),
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         use std::io::{Read as _, Seek, SeekFrom};
         let mut cloned = file.try_clone()?;
         cloned.seek(SeekFrom::Start(offset))?;
-        cloned.read_exact(&mut buf)?;
+        cloned.read_exact(dst)?;
     }
+    Ok(())
+}
+
+/// Lock-free positional read of `len` bytes from `&File` at `offset`.
+pub(crate) fn read_exact_at(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    read_slice_exact_at(file, offset, &mut buf)?;
     Ok(buf)
 }
 
@@ -100,18 +129,7 @@ pub(crate) fn stream_crc32c_at(file: &File, offset: u64, len: u64) -> Result<u32
     let mut scratch = vec![0u8; buf_len];
     while remaining > 0 {
         let to_read = remaining.min(scratch.len() as u64) as usize;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            file.read_exact_at(&mut scratch[..to_read], cur_off)?;
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::{Read as _, Seek, SeekFrom};
-            let mut cloned = file.try_clone()?;
-            cloned.seek(SeekFrom::Start(cur_off))?;
-            cloned.read_exact(&mut scratch[..to_read])?;
-        }
+        read_slice_exact_at(file, cur_off, &mut scratch[..to_read])?;
         crc = crc32c_append(crc, &scratch[..to_read]);
         cur_off = cur_off.checked_add(to_read as u64).ok_or_else(|| {
             ChronosError::CorruptBlock("stream_crc32c_at offset overflow".to_string())
@@ -128,7 +146,7 @@ pub(crate) fn sync_dir(dir: &Path) {
 }
 
 /// Positional write of `data` at `offset` on `&File`.
-pub(crate) fn write_all_at(file: &File, offset: u64, data: &[u8]) -> Result<()> {
+pub(crate) fn write_all_at(file: &File, mut offset: u64, mut data: &[u8]) -> Result<()> {
     if data.is_empty() {
         return Ok(());
     }
@@ -136,8 +154,31 @@ pub(crate) fn write_all_at(file: &File, offset: u64, data: &[u8]) -> Result<()> 
     {
         use std::os::unix::fs::FileExt;
         file.write_all_at(data, offset)?;
+        let _ = (&mut offset, &mut data);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !data.is_empty() {
+            match file.seek_write(data, offset) {
+                Ok(0) => {
+                    return Err(ChronosError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole buffer in positional seek_write",
+                    )));
+                }
+                Ok(n) => {
+                    offset = offset.checked_add(n as u64).ok_or_else(|| {
+                        ChronosError::CorruptBlock("positional write offset overflow".to_string())
+                    })?;
+                    data = &data[n..];
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(ChronosError::Io(e)),
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let mut cloned = file.try_clone()?;
         cloned.seek(SeekFrom::Start(offset))?;
@@ -630,18 +671,7 @@ fn copy_file_slice<W: Write>(
     let mut cur = src_offset;
     while remaining > 0 {
         let to_read = remaining.min(scratch.len() as u64) as usize;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            src_file.read_exact_at(&mut scratch[..to_read], cur)?;
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::{Read as _, Seek, SeekFrom};
-            let mut cloned = src_file.try_clone()?;
-            cloned.seek(SeekFrom::Start(cur))?;
-            cloned.read_exact(&mut scratch[..to_read])?;
-        }
+        read_slice_exact_at(src_file, cur, &mut scratch[..to_read])?;
         dst.write_all(&scratch[..to_read])?;
         cur = cur
             .checked_add(to_read as u64)
