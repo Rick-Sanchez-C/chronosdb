@@ -23,6 +23,34 @@ pub const DEFAULT_CHUNK_ELEMS: u32 = 65_536;
 pub const DEFAULT_MAX_CHAIN_DEPTH: u8 = 8;
 /// Maximum allowed wire reference chain depth (`spec.md` §2.4).
 pub const MAX_CHAIN_DEPTH: u8 = 16;
+/// Sentinel `batch_id` marking unpartitioned post-training optimized segments (`optimize_chains`).
+pub const BATCH_ID_UNPARTITIONED: u64 = u64::MAX;
+
+/// Storage tier of a flushed unified segment (`CKMF` v3).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum SegmentTierState {
+    /// Complete checkpoint segment (`SUMMARY` + `WEIGHTS` + `OPTIMIZER` + optional `VIEW`/`SMALL`).
+    #[default]
+    Full = 0,
+    /// Compacted analytics-only segment (`SUMMARY` + optional `VIEW`; heavy blocks removed).
+    AnalyticsOnly = 1,
+}
+
+impl TryFrom<u8> for SegmentTierState {
+    type Error = ChronosError;
+
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            0 => Ok(Self::Full),
+            1 => Ok(Self::AnalyticsOnly),
+            _ => Err(ChronosError::InvalidEnum {
+                field: "SegmentTierState",
+                value,
+            }),
+        }
+    }
+}
 
 /// Semantic tensor role within a training checkpoint.
 #[repr(u8)]
@@ -229,7 +257,7 @@ impl TryFrom<u8> for Codec {
     }
 }
 
-/// Per-plane compression codec packed in the top 3 bits of each 4-byte `CKBK` v2 `PlaneDesc`.
+/// Per-plane compression codec packed in the top 3 bits of each 4-byte `CKBK` v3 `PlaneDesc`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PlaneCodec {
@@ -241,6 +269,8 @@ pub enum PlaneCodec {
     ConstByte = 2,
     /// Escape-0 run-length encoding for sparse planes (`98% <= zeros < 100%`).
     RleZero = 3,
+    /// Canonical 4-stream SIMD/BMI2 `Huff0` entropy coding for skewed exponent/mantissa planes (`arXiv:2411.05239`).
+    Huffman = 4,
 }
 
 impl TryFrom<u8> for PlaneCodec {
@@ -252,6 +282,7 @@ impl TryFrom<u8> for PlaneCodec {
             1 => Ok(Self::Zstd),
             2 => Ok(Self::ConstByte),
             3 => Ok(Self::RleZero),
+            4 => Ok(Self::Huffman),
             _ => Err(ChronosError::InvalidEnum {
                 field: "PlaneCodec",
                 value,

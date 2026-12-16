@@ -10,7 +10,7 @@ use crate::manifest::SegmentMeta;
 use crate::segment::{
     is_weights_section_class, sync_dir, CompactedSegmentWriter, SegBlockEntry, SegmentReader,
 };
-use crate::types::PredMode;
+use crate::types::{PredMode, SegmentTierState, BATCH_ID_UNPARTITIONED};
 use crate::view::encode_view_unit;
 
 use super::{PruneReport, SeriesStore, StepLoc};
@@ -138,6 +138,12 @@ impl SeriesStore {
             let st = self.state.read().map_err(|_| {
                 ChronosError::InvalidState("state lock poisoned".to_string())
             })?;
+            let seg_batch_by_id: HashMap<u32, u64> = st
+                .manifest
+                .segments
+                .iter()
+                .map(|m| (m.segment_id, m.batch_id))
+                .collect();
             for chunk in affected_kept_steps.chunks(segment_steps) {
                 let seg_id = next_seg_id;
                 next_seg_id = next_seg_id.checked_add(1).ok_or_else(|| {
@@ -158,38 +164,7 @@ impl SeriesStore {
                     }
                 }
 
-                // Section 1: VIEW (rebase broken views into standalone keyframes)
-                for &sid in chunk {
-                    let StepLoc::Segment(src_seg_id) = st.step_to_loc[&sid] else {
-                        unreachable!();
-                    };
-                    let src_seg = &st.segments[&src_seg_id];
-                    let mut views = src_seg.step_views(sid);
-                    views.sort_by_key(|v| v.tensor_id);
-                    for v in views {
-                        if v.ref_step_id == u64::MAX || keep_set.contains(&v.ref_step_id) {
-                            writer.copy_view(src_seg.file(), v)?;
-                        } else {
-                            let schema = st.manifest.tensor_by_id(v.tensor_id).ok_or_else(|| {
-                                ChronosError::CorruptBlock(format!("unknown tensor_id {}", v.tensor_id))
-                            })?;
-                            let raw = st.decode_tensor_chain(sid, v.tensor_id, schema.tensor_class)?;
-                            let (unit_bytes, _) = encode_view_unit(
-                                v.tensor_id,
-                                sid,
-                                None,
-                                &raw,
-                                schema.dtype,
-                                None,
-                                &st.manifest.view_config,
-                            )?;
-                            writer.write_view_bytes(sid, v.tensor_id, u64::MAX, &unit_bytes)?;
-                            rebased_views += 1;
-                        }
-                    }
-                }
-
-                // Section 2: WEIGHTS (`Master`, `Derived`, `Buffer`) & Section 3: OPTIMIZER (`M`, `V`)
+                // Section 1: WEIGHTS (`Master`, `Derived`, `Buffer`) & Section 2: OPTIMIZER (`M`, `V`)
                 for want_weights in [true, false] {
                     for &sid in chunk {
                         let StepLoc::Segment(src_seg_id) = st.step_to_loc[&sid] else {
@@ -237,6 +212,37 @@ impl SeriesStore {
                     }
                 }
 
+                // Section 3: VIEW (rebase broken views into standalone keyframes)
+                for &sid in chunk {
+                    let StepLoc::Segment(src_seg_id) = st.step_to_loc[&sid] else {
+                        unreachable!();
+                    };
+                    let src_seg = &st.segments[&src_seg_id];
+                    let mut views = src_seg.step_views(sid);
+                    views.sort_by_key(|v| v.tensor_id);
+                    for v in views {
+                        if v.ref_step_id == u64::MAX || keep_set.contains(&v.ref_step_id) {
+                            writer.copy_view(src_seg.file(), v)?;
+                        } else {
+                            let schema = st.manifest.tensor_by_id(v.tensor_id).ok_or_else(|| {
+                                ChronosError::CorruptBlock(format!("unknown tensor_id {}", v.tensor_id))
+                            })?;
+                            let raw = st.decode_tensor_chain(sid, v.tensor_id, schema.tensor_class)?;
+                            let (unit_bytes, _) = encode_view_unit(
+                                v.tensor_id,
+                                sid,
+                                None,
+                                &raw,
+                                schema.dtype,
+                                None,
+                                &st.manifest.view_config,
+                            )?;
+                            writer.write_view_bytes(sid, v.tensor_id, u64::MAX, &unit_bytes)?;
+                            rebased_views += 1;
+                        }
+                    }
+                }
+
                 // Section 4: SMALL
                 for &sid in chunk {
                     let StepLoc::Segment(src_seg_id) = st.step_to_loc[&sid] else {
@@ -250,9 +256,32 @@ impl SeriesStore {
                     }
                 }
 
+                let mut common_batch_id: Option<u64> = None;
+                for &sid in chunk {
+                    let StepLoc::Segment(src_seg_id) = st.step_to_loc[&sid] else {
+                        unreachable!();
+                    };
+                    let bid = seg_batch_by_id
+                        .get(&src_seg_id)
+                        .copied()
+                        .unwrap_or(BATCH_ID_UNPARTITIONED);
+                    common_batch_id = match common_batch_id {
+                        None => Some(bid),
+                        Some(prev) if prev == bid => Some(prev),
+                        Some(_) => Some(BATCH_ID_UNPARTITIONED),
+                    };
+                }
+                let out_batch_id = common_batch_id.unwrap_or(BATCH_ID_UNPARTITIONED);
+
                 let first_step = *chunk.first().unwrap();
                 let last_step = *chunk.last().unwrap();
-                let (meta, reader) = writer.finish(first_step, last_step, chunk.len() as u32)?;
+                let (meta, reader) = writer.finish(
+                    first_step,
+                    last_step,
+                    chunk.len() as u32,
+                    out_batch_id,
+                    SegmentTierState::Full,
+                )?;
                 bytes_rewritten += meta.file_len;
                 new_readers.push((meta.segment_id, Arc::new(reader)));
                 new_metas.push(meta);

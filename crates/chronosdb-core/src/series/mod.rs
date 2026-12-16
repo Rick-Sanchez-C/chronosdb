@@ -802,6 +802,11 @@ impl SeriesStore {
             config.exact_zstd_level,
             config.view,
         )?;
+        manifest.m_max_chain_depth = config.m_max_chain_depth;
+        manifest.min_delta_savings_pct = config.min_delta_savings_pct.min(100);
+        manifest.max_keyframe_span = config.max_keyframe_span;
+        manifest.segment_max_bytes = config.segment_max_bytes;
+        manifest.direct_segment_threshold_bytes = config.direct_segment_threshold_bytes;
         for (name, tc, dt, shape) in initial_schema {
             if name.is_empty() {
                 return Err(ChronosError::InvalidState(
@@ -973,12 +978,12 @@ impl SeriesStore {
 
         let config = SeriesConfig {
             segment_steps: manifest.segment_steps,
-            segment_max_bytes: DEFAULT_SEGMENT_MAX_BYTES,
-            direct_segment_threshold_bytes: DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES,
+            segment_max_bytes: manifest.segment_max_bytes,
+            direct_segment_threshold_bytes: manifest.direct_segment_threshold_bytes,
             max_chain_depth: manifest.max_chain_depth,
-            m_max_chain_depth: 0,
-            min_delta_savings_pct: DEFAULT_MIN_DELTA_SAVINGS_PCT,
-            max_keyframe_span: DEFAULT_MAX_KEYFRAME_SPAN,
+            m_max_chain_depth: manifest.m_max_chain_depth,
+            min_delta_savings_pct: manifest.min_delta_savings_pct,
+            max_keyframe_span: manifest.max_keyframe_span,
             exact_zstd_level: manifest.exact_zstd_level,
             fast_ingest: fast_ingest_override.unwrap_or(false),
             predictor_policy: PredictorPolicy::Sampled,

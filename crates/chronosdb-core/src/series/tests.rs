@@ -1894,81 +1894,41 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
                 .flatten()
                 .collect();
 
-        // Case 1: view_enabled = true and direct path (total_bytes >= direct_threshold)
-        // Master is extracted twice (Pass 1 VIEW, Pass 2 WEIGHTS) and must drop right after Pass 2.
+        // In CKSG v3 (`C3`), both direct-to-segment (view_enabled = true) and WAL modes extract
+        // Master paired with Derived in a single pass and drop the payload immediately.
         let master_drops_view = Arc::new(AtomicUsize::new(0));
-        let mut provider_view = super::ingest::OwnedBatchProvider::new(
-            vec![
-                SharedTensorInput {
-                    name: "w".to_string(),
-                    tensor_class: TensorClass::Master,
-                    dtype: DType::F32,
-                    shape: vec![n_elems as u64],
-                    data: TensorBytes::from_shared(TrackedPayload {
-                        bytes: master_bytes.clone(),
-                        drops: Arc::clone(&master_drops_view),
-                    }),
-                },
-                SharedTensorInput {
-                    name: "w".to_string(),
-                    tensor_class: TensorClass::Derived,
-                    dtype: DType::BF16,
-                    shape: vec![n_elems as u64],
-                    data: TensorBytes::from_vec(derived_bytes.clone()),
-                },
-            ],
-            &ViewConfig {
-                enabled: true,
-                ..ViewConfig::default()
+        let mut provider_view = super::ingest::OwnedBatchProvider::new(vec![
+            SharedTensorInput {
+                name: "w".to_string(),
+                tensor_class: TensorClass::Master,
+                dtype: DType::F32,
+                shape: vec![n_elems as u64],
+                data: TensorBytes::from_shared(TrackedPayload {
+                    bytes: master_bytes.clone(),
+                    drops: Arc::clone(&master_drops_view),
+                }),
             },
-            1,
-        )
+            SharedTensorInput {
+                name: "w".to_string(),
+                tensor_class: TensorClass::Derived,
+                dtype: DType::BF16,
+                shape: vec![n_elems as u64],
+                data: TensorBytes::from_vec(derived_bytes.clone()),
+            },
+        ])
         .unwrap();
 
-        let b1 = provider_view.extract_batch(&[0]).unwrap();
+        let b1 = provider_view.extract_batch(&[0, 1]).unwrap();
         drop(b1);
-        assert_eq!(master_drops_view.load(Ordering::SeqCst), 0);
-        let b2 = provider_view.extract_batch(&[0, 1]).unwrap();
-        drop(b2);
         assert_eq!(
             master_drops_view.load(Ordering::SeqCst),
             1,
-            "Master paired with Derived must drop immediately after Pass 2 without waiting for provider drop"
+            "Master paired with Derived must drop immediately after single fused C3 pass"
         );
-
-        // Case 2: view_enabled = false -> Master is extracted once and drops immediately
-        let master_drops_noview = Arc::new(AtomicUsize::new(0));
-        let mut provider_noview = super::ingest::OwnedBatchProvider::new(
-            vec![
-                SharedTensorInput {
-                    name: "w".to_string(),
-                    tensor_class: TensorClass::Master,
-                    dtype: DType::F32,
-                    shape: vec![n_elems as u64],
-                    data: TensorBytes::from_shared(TrackedPayload {
-                        bytes: master_bytes,
-                        drops: Arc::clone(&master_drops_noview),
-                    }),
-                },
-                SharedTensorInput {
-                    name: "w".to_string(),
-                    tensor_class: TensorClass::Derived,
-                    dtype: DType::BF16,
-                    shape: vec![n_elems as u64],
-                    data: TensorBytes::from_vec(derived_bytes),
-                },
-            ],
-            &ViewConfig {
-                enabled: false,
-                ..ViewConfig::default()
-            },
-            1,
-        )
-        .unwrap();
-
-        let b_only = provider_noview.extract_batch(&[0, 1]).unwrap();
-        drop(b_only);
-        assert_eq!(master_drops_noview.load(Ordering::SeqCst), 1);
+        assert!(
+            provider_view.extract_batch(&[0]).is_err(),
+            "second extraction after single-pass consumption must error"
+        );
     }
 
     #[test]
