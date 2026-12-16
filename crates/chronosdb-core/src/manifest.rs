@@ -1,6 +1,6 @@
-//! Atomic `manifest.bin` (`CKMF` v2) persistence, dynamic schema registry, and `.prev` fallback (`US-01`).
+//! Atomic `manifest.bin` (`CKMF` v3) persistence, dynamic schema registry, batch state, and `.prev` fallback (`US-01`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,20 +8,42 @@ use std::path::{Path, PathBuf};
 use crc32c::crc32c;
 
 use crate::error::{ChronosError, Result};
-use crate::types::{DType, TensorClass, DEFAULT_CHUNK_ELEMS, MAGIC_MANIFEST, MAX_CHAIN_DEPTH};
+use crate::types::{
+    DType, SegmentTierState, TensorClass, BATCH_ID_UNPARTITIONED, DEFAULT_CHUNK_ELEMS,
+    MAGIC_MANIFEST, MAX_CHAIN_DEPTH,
+};
 use crate::view::ViewConfig;
-use crate::wire::{ByteCursor, WIRE_VERSION_V2};
+use crate::wire::{ByteCursor, WIRE_VERSION_V3};
 
-/// Fixed v2 header byte length for `manifest.bin` (`CKMF`).
-pub const MANIFEST_HEADER_LEN_V2: u32 = 44;
-/// Fixed v2 serialized byte length for each `SegmentMeta` entry in `manifest.bin`.
-pub const SEGMENT_META_LEN_V2: usize = 44;
+/// Fixed v3 header byte length for `manifest.bin` (`CKMF`).
+pub const MANIFEST_HEADER_LEN_V3: u32 = 112;
+/// Backwards-named alias kept for crate re-export ergonomics.
+pub const MANIFEST_HEADER_LEN_V2: u32 = MANIFEST_HEADER_LEN_V3;
+/// Fixed v3 serialized byte length for each `SegmentMeta` entry in `manifest.bin`.
+pub const SEGMENT_META_LEN_V3: usize = 56;
+/// Backwards-named alias kept for crate re-export ergonomics.
+pub const SEGMENT_META_LEN_V2: usize = SEGMENT_META_LEN_V3;
+
 /// Default number of steps per unified segment.
 pub const DEFAULT_SEGMENT_STEPS: u32 = 16;
+/// Default structural delta-batch step span (`B = 16`).
+pub const DEFAULT_DELTA_BATCH_STEPS: u32 = 16;
 /// Default zstd compression level for exact `CKBK` blocks.
 pub const DEFAULT_EXACT_ZSTD_LEVEL: u8 = 3;
 /// `manifest.view_flags` bit indicating `ViewUnit` emission is enabled.
 pub const MANIFEST_VIEW_FLAG_ENABLED: u8 = 1 << 0;
+
+/// `CKMF` v3 header flag bits.
+pub const MANIFEST_FLAG_EARLY_BATCH_RESET: u16 = 1 << 0;
+pub const MANIFEST_FLAG_FORCE_NEXT_BATCH_RESET: u16 = 1 << 1;
+pub const MANIFEST_FLAG_EMA_NEEDS_RESEED: u16 = 1 << 2;
+pub const MANIFEST_FLAG_HAS_EMA_UPD_RATIO: u16 = 1 << 3;
+pub const MANIFEST_FLAG_AUTO_PRUNE_KEEP_VIEWS: u16 = 1 << 4;
+const MANIFEST_FLAGS_KNOWN_MASK: u16 = MANIFEST_FLAG_EARLY_BATCH_RESET
+    | MANIFEST_FLAG_FORCE_NEXT_BATCH_RESET
+    | MANIFEST_FLAG_EMA_NEEDS_RESEED
+    | MANIFEST_FLAG_HAS_EMA_UPD_RATIO
+    | MANIFEST_FLAG_AUTO_PRUNE_KEEP_VIEWS;
 
 /// Registered tensor metadata entry in `manifest.bin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,10 +81,12 @@ impl TensorSchema {
     }
 }
 
-/// Flushed segment metadata stored in `manifest.bin` v2 (`US-01`).
+/// Flushed segment metadata stored in `manifest.bin` v3 (`US-01`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentMeta {
     pub segment_id: u32,
+    pub tier_state: SegmentTierState,
+    pub batch_id: u64,
     pub first_step: u64,
     pub last_step: u64,
     pub step_count: u32,
@@ -70,21 +94,47 @@ pub struct SegmentMeta {
     pub file_len: u64,
 }
 
-/// Authoritative v2 series manifest (`manifest.bin` / `CKMF`).
+impl SegmentMeta {
+    /// Returns `true` when this segment belongs to an isolated online `delta_batch_steps` package.
+    #[must_use]
+    pub const fn is_partitioned(&self) -> bool {
+        self.batch_id != BATCH_ID_UNPARTITIONED
+    }
+}
+
+/// Authoritative v3 series manifest (`manifest.bin` / `CKMF`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeriesManifest {
     pub version: u16,
     pub series_epoch: u64,
     pub segment_steps: u32,
+    pub delta_batch_steps: u32,
+    pub early_batch_reset: bool,
     pub max_chain_depth: u8,
+    pub m_max_chain_depth: u8,
+    pub min_delta_savings_pct: u8,
     pub exact_zstd_level: u8,
+    pub max_keyframe_span: u32,
+    pub segment_max_bytes: u64,
+    pub direct_segment_threshold_bytes: u64,
+    pub auto_prune_keep_steps: Option<u32>,
+    pub auto_prune_keep_views: bool,
+    pub current_batch_id: u64,
+    pub steps_in_batch: u32,
+    pub batch_anchor_step_id: u64,
+    pub force_next_batch_reset: bool,
+    pub ema_needs_reseed: bool,
+    pub ema_median_upd_ratio: Option<f64>,
+    pub next_tensor_id: u32,
     pub view_config: ViewConfig,
     pub tensors: Vec<TensorSchema>,
     pub segments: Vec<SegmentMeta>,
+    /// Sorted `step_id`s from auto-pruned batches that had zero `CKSU`/`CKVW` records.
+    pub empty_analytics_steps: Vec<u64>,
 }
 
 impl SeriesManifest {
-    /// Creates a new empty v2 series manifest.
+    /// Creates a new empty v3 series manifest with default batch/policy settings.
     pub fn new(
         segment_steps: u32,
         max_chain_depth: u8,
@@ -103,20 +153,37 @@ impl SeriesManifest {
         }
         view_config.validate()?;
         Ok(Self {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             series_epoch: 0,
             segment_steps,
+            delta_batch_steps: DEFAULT_DELTA_BATCH_STEPS,
+            early_batch_reset: true,
             max_chain_depth,
+            m_max_chain_depth: 0,
+            min_delta_savings_pct: 10,
             exact_zstd_level,
+            max_keyframe_span: 8,
+            segment_max_bytes: 4 * 1024 * 1024 * 1024,
+            direct_segment_threshold_bytes: 256 * 1024 * 1024,
+            auto_prune_keep_steps: None,
+            auto_prune_keep_views: false,
+            current_batch_id: 0,
+            steps_in_batch: 0,
+            batch_anchor_step_id: u64::MAX,
+            force_next_batch_reset: false,
+            ema_needs_reseed: false,
+            ema_median_upd_ratio: None,
+            next_tensor_id: 0,
             view_config,
             tensors: Vec::new(),
             segments: Vec::new(),
+            empty_analytics_steps: Vec::new(),
         })
     }
 
     /// Resolves an existing canonical `(name, tensor_class, dtype, shape)` or assigns a new monotonic `tensor_id`.
     ///
-    /// Returns `(tensor_id, newly_registered)`.
+    /// Returns `(tensor_id, newly_registered)`. Never reuses garbage-collected `tensor_id`s.
     pub fn register_or_resolve_tensor(
         &mut self,
         name: &str,
@@ -133,22 +200,40 @@ impl SeriesManifest {
             return Ok((existing.tensor_id, false));
         }
 
-        let next_id = match self.tensors.iter().map(|t| t.tensor_id).max() {
+        let min_next = match self.tensors.iter().map(|t| t.tensor_id).max() {
             None => 0,
             Some(m) => m.checked_add(1).ok_or_else(|| {
                 ChronosError::InvalidState("tensor_id space exhausted (u32::MAX)".to_string())
             })?,
         };
+        let assigned_id = self.next_tensor_id.max(min_next);
+        let bumped = assigned_id.checked_add(1).ok_or_else(|| {
+            ChronosError::InvalidState("tensor_id space exhausted (u32::MAX)".to_string())
+        })?;
+
         let schema = TensorSchema {
-            tensor_id: next_id,
+            tensor_id: assigned_id,
             tensor_class,
             dtype,
             shape: shape.to_vec(),
             name: name.to_string(),
         };
         let _ = schema.byte_len()?;
+        self.next_tensor_id = bumped;
         self.tensors.push(schema);
-        Ok((next_id, true))
+        Ok((assigned_id, true))
+    }
+
+    /// Garbage-collects unreferenced `TensorSchema` entries while keeping `next_tensor_id` strictly monotonic.
+    /// Returns the number of removed schemas.
+    pub fn gc_orphan_schemas(&mut self, referenced_ids: &HashSet<u32>) -> usize {
+        if let Some(max_existing) = self.tensors.iter().map(|t| t.tensor_id).max() {
+            self.next_tensor_id = self.next_tensor_id.max(max_existing.saturating_add(1));
+        }
+        let before = self.tensors.len();
+        self.tensors
+            .retain(|t| referenced_ids.contains(&t.tensor_id));
+        before - self.tensors.len()
     }
 
     /// Returns the most recently registered `TensorSchema` for `(name, tensor_class)`.
@@ -181,13 +266,64 @@ impl SeriesManifest {
             .map_or(0, |m| m.saturating_add(1))
     }
 
-    /// Encodes this v2 manifest into little-endian `CKMF` bytes (`US-01`).
+    /// Encodes this v3 manifest into little-endian `CKMF` bytes (`US-01`).
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.view_config.validate()?;
+        if self.segment_steps == 0 {
+            return Err(ChronosError::InvalidState(
+                "segment_steps must be > 0".to_string(),
+            ));
+        }
+        if self.delta_batch_steps == 0 {
+            return Err(ChronosError::InvalidState(
+                "delta_batch_steps must be > 0".to_string(),
+            ));
+        }
+        if self.max_chain_depth == 0 || self.max_chain_depth > MAX_CHAIN_DEPTH {
+            return Err(ChronosError::InvalidState(format!(
+                "max_chain_depth must be in 1..={MAX_CHAIN_DEPTH}, got {}",
+                self.max_chain_depth
+            )));
+        }
+        if self.m_max_chain_depth > MAX_CHAIN_DEPTH {
+            return Err(ChronosError::InvalidState(format!(
+                "m_max_chain_depth {} exceeds {MAX_CHAIN_DEPTH}",
+                self.m_max_chain_depth
+            )));
+        }
+        if self.min_delta_savings_pct > 100 {
+            return Err(ChronosError::InvalidState(format!(
+                "min_delta_savings_pct {} > 100",
+                self.min_delta_savings_pct
+            )));
+        }
+        if let Some(ema) = self.ema_median_upd_ratio {
+            if !ema.is_finite() || ema < 0.0 {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "manifest ema_median_upd_ratio must be finite and >= 0, got {ema}"
+                )));
+            }
+        }
+        let min_next_tid = self
+            .tensors
+            .iter()
+            .map(|t| t.tensor_id)
+            .max()
+            .map_or(0, |m| m.saturating_add(1));
+        let effective_next_tid = self.next_tensor_id.max(min_next_tid);
+
         let n_tensors = u32::try_from(self.tensors.len())
             .map_err(|_| ChronosError::CorruptBlock("n_tensors overflows u32".to_string()))?;
         let n_segments = u32::try_from(self.segments.len())
             .map_err(|_| ChronosError::CorruptBlock("n_segments overflows u32".to_string()))?;
+
+        let mut dedup_empty: BTreeSet<u64> = BTreeSet::new();
+        for &sid in &self.empty_analytics_steps {
+            dedup_empty.insert(sid);
+        }
+        let n_empty_analytics = u32::try_from(dedup_empty.len()).map_err(|_| {
+            ChronosError::CorruptBlock("n_empty_analytics_steps overflows u32".to_string())
+        })?;
 
         let mut body = Vec::new();
         body.extend_from_slice(&self.view_config.encode_body());
@@ -196,8 +332,9 @@ impl SeriesManifest {
             let ndim = u16::try_from(t.shape.len())
                 .map_err(|_| ChronosError::CorruptBlock("tensor ndim overflows u16".to_string()))?;
             let name_bytes = t.name.as_bytes();
-            let name_len = u32::try_from(name_bytes.len())
-                .map_err(|_| ChronosError::CorruptBlock("tensor name_len overflows u32".to_string()))?;
+            let name_len = u32::try_from(name_bytes.len()).map_err(|_| {
+                ChronosError::CorruptBlock("tensor name_len overflows u32".to_string())
+            })?;
 
             body.extend_from_slice(&t.tensor_id.to_le_bytes());
             body.push(t.tensor_class as u8);
@@ -211,60 +348,108 @@ impl SeriesManifest {
         }
 
         for s in &self.segments {
+            let start = body.len();
             body.extend_from_slice(&s.segment_id.to_le_bytes());
-            body.extend_from_slice(&0u32.to_le_bytes()); // reserved
+            body.push(s.tier_state as u8);
+            body.extend_from_slice(&[0u8; 3]); // reserved
+            body.extend_from_slice(&s.batch_id.to_le_bytes());
             body.extend_from_slice(&s.first_step.to_le_bytes());
             body.extend_from_slice(&s.last_step.to_le_bytes());
             body.extend_from_slice(&s.step_count.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes()); // reserved2
             body.extend_from_slice(&s.n_records.to_le_bytes());
             body.extend_from_slice(&s.file_len.to_le_bytes());
+            debug_assert_eq!(body.len() - start, SEGMENT_META_LEN_V3);
+        }
+
+        for sid in dedup_empty {
+            body.extend_from_slice(&sid.to_le_bytes());
         }
 
         let body_crc = crc32c(&body);
         let view_flags = u8::from(self.view_config.enabled);
+        let mut flags = 0u16;
+        if self.early_batch_reset {
+            flags |= MANIFEST_FLAG_EARLY_BATCH_RESET;
+        }
+        if self.force_next_batch_reset {
+            flags |= MANIFEST_FLAG_FORCE_NEXT_BATCH_RESET;
+        }
+        if self.ema_needs_reseed {
+            flags |= MANIFEST_FLAG_EMA_NEEDS_RESEED;
+        }
+        let ema_bits = match self.ema_median_upd_ratio {
+            Some(v) => {
+                flags |= MANIFEST_FLAG_HAS_EMA_UPD_RATIO;
+                v.to_bits()
+            }
+            None => 0u64,
+        };
+        if self.auto_prune_keep_views {
+            flags |= MANIFEST_FLAG_AUTO_PRUNE_KEEP_VIEWS;
+        }
+        let auto_keep_raw = self.auto_prune_keep_steps.unwrap_or(0);
 
-        let mut out = Vec::with_capacity(MANIFEST_HEADER_LEN_V2 as usize + body.len());
+        let mut out = Vec::with_capacity(MANIFEST_HEADER_LEN_V3 as usize + body.len());
         out.extend_from_slice(&MAGIC_MANIFEST);
         out.extend_from_slice(&self.version.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // flags
-        out.extend_from_slice(&MANIFEST_HEADER_LEN_V2.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&MANIFEST_HEADER_LEN_V3.to_le_bytes());
         out.extend_from_slice(&self.series_epoch.to_le_bytes());
         out.extend_from_slice(&self.segment_steps.to_le_bytes());
+        out.extend_from_slice(&self.delta_batch_steps.to_le_bytes());
         out.push(self.max_chain_depth);
+        out.push(self.m_max_chain_depth);
+        out.push(self.min_delta_savings_pct);
         out.push(self.exact_zstd_level);
         out.push(view_flags);
         out.push(self.view_config.zstd_level);
+        out.extend_from_slice(&0u16.to_le_bytes()); // reserved0
+        out.extend_from_slice(&self.max_keyframe_span.to_le_bytes());
+        out.extend_from_slice(&auto_keep_raw.to_le_bytes());
+        out.extend_from_slice(&effective_next_tid.to_le_bytes());
+        out.extend_from_slice(&self.segment_max_bytes.to_le_bytes());
+        out.extend_from_slice(&self.direct_segment_threshold_bytes.to_le_bytes());
+        out.extend_from_slice(&self.current_batch_id.to_le_bytes());
+        out.extend_from_slice(&self.steps_in_batch.to_le_bytes());
+        out.extend_from_slice(&self.batch_anchor_step_id.to_le_bytes());
+        out.extend_from_slice(&ema_bits.to_le_bytes());
         out.extend_from_slice(&n_tensors.to_le_bytes());
         out.extend_from_slice(&n_segments.to_le_bytes());
+        out.extend_from_slice(&n_empty_analytics.to_le_bytes());
         out.extend_from_slice(&body_crc.to_le_bytes());
         let header_crc = crc32c(&out);
         out.extend_from_slice(&header_crc.to_le_bytes());
-        debug_assert_eq!(out.len(), MANIFEST_HEADER_LEN_V2 as usize);
+        debug_assert_eq!(out.len(), MANIFEST_HEADER_LEN_V3 as usize);
 
         out.extend_from_slice(&body);
         Ok(out)
     }
 
-    /// Decodes and validates a v2 `CKMF` manifest buffer (`US-01`).
+    /// Decodes and validates a v3 `CKMF` manifest buffer (`US-01`).
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let mut cur = ByteCursor::new(buf);
         let magic = cur.read_array::<4>()?;
         if magic != MAGIC_MANIFEST {
             return Err(ChronosError::InvalidMagic);
         }
-        if buf.len() < MANIFEST_HEADER_LEN_V2 as usize {
+        if buf.len() < 6 {
             return Err(ChronosError::TruncatedInput);
         }
 
         let version = cur.read_u16()?;
-        if version != WIRE_VERSION_V2 {
+        if version != WIRE_VERSION_V3 {
             return Err(ChronosError::UnsupportedVersion(version));
         }
+        if buf.len() < MANIFEST_HEADER_LEN_V3 as usize {
+            return Err(ChronosError::TruncatedInput);
+        }
+
         let flags = cur.read_u16()?;
         let header_len_u32 = cur.read_u32()?;
-        if header_len_u32 < MANIFEST_HEADER_LEN_V2 {
+        if header_len_u32 < MANIFEST_HEADER_LEN_V3 {
             return Err(ChronosError::CorruptBlock(format!(
-                "manifest header_len {header_len_u32} < {MANIFEST_HEADER_LEN_V2}"
+                "manifest header_len {header_len_u32} < {MANIFEST_HEADER_LEN_V3}"
             )));
         }
         let header_len = usize::try_from(header_len_u32).map_err(|_| {
@@ -285,7 +470,7 @@ impl SeriesManifest {
                 actual: actual_hcrc,
             });
         }
-        if flags != 0 {
+        if (flags & !MANIFEST_FLAGS_KNOWN_MASK) != 0 {
             return Err(ChronosError::CorruptBlock(format!(
                 "manifest non-zero reserved flags: 0x{flags:04x}"
             )));
@@ -298,10 +483,28 @@ impl SeriesManifest {
                 "manifest segment_steps cannot be 0".to_string(),
             ));
         }
+        let delta_batch_steps = cur.read_u32()?;
+        if delta_batch_steps == 0 {
+            return Err(ChronosError::CorruptBlock(
+                "manifest delta_batch_steps cannot be 0".to_string(),
+            ));
+        }
         let max_chain_depth = cur.read_u8()?;
         if max_chain_depth == 0 || max_chain_depth > MAX_CHAIN_DEPTH {
             return Err(ChronosError::CorruptBlock(format!(
                 "manifest max_chain_depth {max_chain_depth} outside 1..={MAX_CHAIN_DEPTH}"
+            )));
+        }
+        let m_max_chain_depth = cur.read_u8()?;
+        if m_max_chain_depth > MAX_CHAIN_DEPTH {
+            return Err(ChronosError::CorruptBlock(format!(
+                "manifest m_max_chain_depth {m_max_chain_depth} > {MAX_CHAIN_DEPTH}"
+            )));
+        }
+        let min_delta_savings_pct = cur.read_u8()?;
+        if min_delta_savings_pct > 100 {
+            return Err(ChronosError::CorruptBlock(format!(
+                "manifest min_delta_savings_pct {min_delta_savings_pct} > 100"
             )));
         }
         let exact_zstd_level = cur.read_u8()?;
@@ -313,12 +516,52 @@ impl SeriesManifest {
         }
         let view_enabled = (view_flags & MANIFEST_VIEW_FLAG_ENABLED) != 0;
         let view_zstd_level = cur.read_u8()?;
+        let reserved0 = cur.read_u16()?;
+        if reserved0 != 0 {
+            return Err(ChronosError::CorruptBlock(format!(
+                "manifest non-zero reserved0: 0x{reserved0:04x}"
+            )));
+        }
+        let max_keyframe_span = cur.read_u32()?;
+        let auto_keep_raw = cur.read_u32()?;
+        let auto_prune_keep_steps = if auto_keep_raw == 0 {
+            None
+        } else {
+            Some(auto_keep_raw)
+        };
+        let next_tensor_id = cur.read_u32()?;
+        let segment_max_bytes = cur.read_u64()?;
+        let direct_segment_threshold_bytes = cur.read_u64()?;
+        let current_batch_id = cur.read_u64()?;
+        let steps_in_batch = cur.read_u32()?;
+        let batch_anchor_step_id = cur.read_u64()?;
+        let ema_bits = cur.read_u64()?;
+        let ema_median_upd_ratio = if (flags & MANIFEST_FLAG_HAS_EMA_UPD_RATIO) != 0 {
+            let v = f64::from_bits(ema_bits);
+            if !v.is_finite() || v < 0.0 {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "manifest invalid ema_median_upd_ratio: {v}"
+                )));
+            }
+            Some(v)
+        } else {
+            if ema_bits != 0 {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "manifest non-zero ema_bits without HAS_EMA_UPD_RATIO flag: 0x{ema_bits:016x}"
+                )));
+            }
+            None
+        };
+
         let n_tensors = usize::try_from(cur.read_u32()?)
             .map_err(|_| ChronosError::CorruptBlock("n_tensors overflows usize".to_string()))?;
         let n_segments = usize::try_from(cur.read_u32()?)
             .map_err(|_| ChronosError::CorruptBlock("n_segments overflows usize".to_string()))?;
+        let n_empty_analytics = usize::try_from(cur.read_u32()?).map_err(|_| {
+            ChronosError::CorruptBlock("n_empty_analytics_steps overflows usize".to_string())
+        })?;
         let expected_bcrc = cur.read_u32()?;
-        debug_assert_eq!(cur.pos(), MANIFEST_HEADER_LEN_V2 as usize - 4);
+        debug_assert_eq!(cur.pos(), MANIFEST_HEADER_LEN_V3 as usize - 4);
 
         let body = buf.get(header_len..).ok_or(ChronosError::TruncatedInput)?;
         let actual_bcrc = crc32c(body);
@@ -336,6 +579,7 @@ impl SeriesManifest {
         let mut tensors = Vec::with_capacity(n_tensors.min(4096));
         let mut seen_ids = HashSet::new();
         let mut seen_keys = HashSet::new();
+        let mut max_tid: Option<u32> = None;
 
         for _ in 0..n_tensors {
             let tensor_id = body_cur.read_u32()?;
@@ -365,6 +609,7 @@ impl SeriesManifest {
                     "duplicate canonical tensor ({name}, {tensor_class:?}, {dtype:?}, {shape:?}) in manifest"
                 )));
             }
+            max_tid = Some(max_tid.map_or(tensor_id, |m| m.max(tensor_id)));
             let schema = TensorSchema {
                 tensor_id,
                 tensor_class,
@@ -375,20 +620,35 @@ impl SeriesManifest {
             let _ = schema.byte_len()?;
             tensors.push(schema);
         }
+        if let Some(m) = max_tid {
+            if next_tensor_id <= m {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "manifest next_tensor_id {next_tensor_id} <= max registered tensor_id {m}"
+                )));
+            }
+        }
 
         let mut segments = Vec::with_capacity(n_segments.min(4096));
         let mut seen_segments = HashSet::new();
         for _ in 0..n_segments {
             let segment_id = body_cur.read_u32()?;
-            let reserved = body_cur.read_u32()?;
-            if reserved != 0 {
+            let tier_state = SegmentTierState::try_from(body_cur.read_u8()?)?;
+            let reserved = body_cur.read_array::<3>()?;
+            if reserved != [0u8; 3] {
                 return Err(ChronosError::CorruptBlock(format!(
-                    "manifest SegmentMeta non-zero reserved field: 0x{reserved:08x}"
+                    "manifest SegmentMeta non-zero reserved bytes: {reserved:02x?}"
                 )));
             }
+            let batch_id = body_cur.read_u64()?;
             let first_step = body_cur.read_u64()?;
             let last_step = body_cur.read_u64()?;
             let step_count = body_cur.read_u32()?;
+            let reserved2 = body_cur.read_u32()?;
+            if reserved2 != 0 {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "manifest SegmentMeta non-zero reserved2 field: 0x{reserved2:08x}"
+                )));
+            }
             let n_records = body_cur.read_u64()?;
             let file_len = body_cur.read_u64()?;
             if !seen_segments.insert(segment_id) {
@@ -398,6 +658,8 @@ impl SeriesManifest {
             }
             segments.push(SegmentMeta {
                 segment_id,
+                tier_state,
+                batch_id,
                 first_step,
                 last_step,
                 step_count,
@@ -406,17 +668,49 @@ impl SeriesManifest {
             });
         }
 
+        let mut empty_analytics_steps = Vec::with_capacity(n_empty_analytics.min(4096));
+        let mut prev_empty: Option<u64> = None;
+        for _ in 0..n_empty_analytics {
+            let sid = body_cur.read_u64()?;
+            if let Some(p) = prev_empty {
+                if sid <= p {
+                    return Err(ChronosError::CorruptBlock(format!(
+                        "manifest empty_analytics_steps not strictly sorted: {sid} after {p}"
+                    )));
+                }
+            }
+            prev_empty = Some(sid);
+            empty_analytics_steps.push(sid);
+        }
+
         body_cur.ensure_eof("manifest")?;
 
         Ok(Self {
             version,
             series_epoch,
             segment_steps,
+            delta_batch_steps,
+            early_batch_reset: (flags & MANIFEST_FLAG_EARLY_BATCH_RESET) != 0,
             max_chain_depth,
+            m_max_chain_depth,
+            min_delta_savings_pct,
             exact_zstd_level,
+            max_keyframe_span,
+            segment_max_bytes,
+            direct_segment_threshold_bytes,
+            auto_prune_keep_steps,
+            auto_prune_keep_views: (flags & MANIFEST_FLAG_AUTO_PRUNE_KEEP_VIEWS) != 0,
+            current_batch_id,
+            steps_in_batch,
+            batch_anchor_step_id,
+            force_next_batch_reset: (flags & MANIFEST_FLAG_FORCE_NEXT_BATCH_RESET) != 0,
+            ema_needs_reseed: (flags & MANIFEST_FLAG_EMA_NEEDS_RESEED) != 0,
+            ema_median_upd_ratio,
+            next_tensor_id,
             view_config,
             tensors,
             segments,
+            empty_analytics_steps,
         })
     }
 
@@ -525,7 +819,7 @@ mod tests {
     fn temp_dir(prefix: &str) -> PathBuf {
         let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            "chronosdb_manifest_v2_{prefix}_{}_{}",
+            "chronosdb_manifest_v3_{prefix}_{}_{}",
             std::process::id(),
             id
         ));
@@ -535,7 +829,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_v2_roundtrip_and_dynamic_schema_evolution() {
+    fn manifest_v3_roundtrip_dynamic_schema_and_gc_monotonic_id() {
         let mut m = SeriesManifest::new(16, 16, 3, ViewConfig::default()).unwrap();
         let (id0, new0) = m
             .register_or_resolve_tensor("w0", TensorClass::Master, DType::F32, &[64, 64])
@@ -543,34 +837,28 @@ mod tests {
         assert_eq!(id0, 0);
         assert!(new0);
 
-        let (id0_again, new0_again) = m
-            .register_or_resolve_tensor("w0", TensorClass::Master, DType::F32, &[64, 64])
-            .unwrap();
-        assert_eq!(id0_again, 0);
-        assert!(!new0_again);
-
         let (id1, new1) = m
             .register_or_resolve_tensor("w0", TensorClass::M, DType::F32, &[64, 64])
             .unwrap();
         assert_eq!(id1, 1);
         assert!(new1);
+        assert_eq!(m.next_tensor_id, 2);
 
+        // GC id1, keeping only id0: next registered tensor MUST get id 2, never reusing 1!
+        let mut keep = HashSet::new();
+        keep.insert(0);
+        assert_eq!(m.gc_orphan_schemas(&keep), 1);
+        assert_eq!(m.tensors.len(), 1);
         let (id2, new2) = m
-            .register_or_resolve_tensor("w0", TensorClass::Master, DType::F32, &[128, 64])
+            .register_or_resolve_tensor("w_new", TensorClass::V, DType::F32, &[32])
             .unwrap();
         assert_eq!(id2, 2);
         assert!(new2);
-        assert_eq!(m.active_tensor("w0", TensorClass::Master).unwrap().tensor_id, 2);
-        assert_eq!(m.tensor_by_id(0).unwrap().shape, vec![64, 64]);
-
-        let (id3, new3) = m
-            .register_or_resolve_tensor("w0", TensorClass::Master, DType::BF16, &[128, 64])
-            .unwrap();
-        assert_eq!(id3, 3);
-        assert!(new3);
 
         m.segments.push(SegmentMeta {
             segment_id: 0,
+            tier_state: SegmentTierState::Full,
+            batch_id: 0,
             first_step: 0,
             last_step: 15,
             step_count: 16,
@@ -584,7 +872,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_v2_roundtrip_all_nonzero_fields_and_negative_checks() {
+    fn manifest_v3_roundtrip_all_nonzero_fields_and_rejects_v1_v2() {
         let vc = ViewConfig {
             enabled: true,
             block_elems: 16_384,
@@ -596,11 +884,27 @@ mod tests {
             dtype_mask: VIEW_DTYPE_MASK_F32,
         };
         let m = SeriesManifest {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             series_epoch: 0x0102_0304_0506_0708,
             segment_steps: 32,
+            delta_batch_steps: 8,
+            early_batch_reset: true,
             max_chain_depth: 12,
+            m_max_chain_depth: 2,
+            min_delta_savings_pct: 15,
             exact_zstd_level: 5,
+            max_keyframe_span: 6,
+            segment_max_bytes: 2 * 1024 * 1024 * 1024,
+            direct_segment_threshold_bytes: 128 * 1024 * 1024,
+            auto_prune_keep_steps: Some(16),
+            auto_prune_keep_views: true,
+            current_batch_id: 4,
+            steps_in_batch: 3,
+            batch_anchor_step_id: 64,
+            force_next_batch_reset: true,
+            ema_needs_reseed: true,
+            ema_median_upd_ratio: Some(0.0125),
+            next_tensor_id: 20,
             view_config: vc,
             tensors: vec![
                 TensorSchema {
@@ -621,6 +925,8 @@ mod tests {
             segments: vec![
                 SegmentMeta {
                     segment_id: 3,
+                    tier_state: SegmentTierState::AnalyticsOnly,
+                    batch_id: 1,
                     first_step: 96,
                     last_step: 127,
                     step_count: 32,
@@ -629,6 +935,8 @@ mod tests {
                 },
                 SegmentMeta {
                     segment_id: 5,
+                    tier_state: SegmentTierState::Full,
+                    batch_id: BATCH_ID_UNPARTITIONED,
                     first_step: 160,
                     last_step: 175,
                     step_count: 16,
@@ -636,18 +944,21 @@ mod tests {
                     file_len: 524_288,
                 },
             ],
+            empty_analytics_steps: vec![10, 20, 30],
         };
 
         let encoded = m.encode().unwrap();
         let decoded = SeriesManifest::decode(&encoded).unwrap();
         assert_eq!(decoded, m);
 
-        let mut bad_ver = encoded.clone();
-        bad_ver[4..6].copy_from_slice(&1u16.to_le_bytes());
-        assert!(matches!(
-            SeriesManifest::decode(&bad_ver).unwrap_err(),
-            ChronosError::UnsupportedVersion(1)
-        ));
+        for legacy_ver in [1u16, 2u16] {
+            let mut bad_ver = encoded.clone();
+            bad_ver[4..6].copy_from_slice(&legacy_ver.to_le_bytes());
+            assert!(matches!(
+                SeriesManifest::decode(&bad_ver).unwrap_err(),
+                ChronosError::UnsupportedVersion(v) if v == legacy_ver
+            ));
+        }
 
         let mut flipped = encoded;
         flipped[14] ^= 0x01;

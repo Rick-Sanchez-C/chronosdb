@@ -17,13 +17,23 @@ use crate::types::{
 };
 use crate::view::{ViewHeader, VIEW_HEADER_LEN_V2};
 use crate::wire::{
-    BlockHeader, ByteCursor, SmallRecord, BLOCK_HEADER_LEN_V2, SMALL_HEADER_LEN_V2, WIRE_VERSION_V2,
+    BlockHeader, ByteCursor, SmallRecord, BLOCK_HEADER_LEN_V2, SMALL_HEADER_LEN_V2, WIRE_VERSION_V3,
 };
 
-/// Canonical WAL filename inside a v2 series directory.
+/// Canonical WAL filename inside a v3 series directory.
 pub const WAL_FILENAME: &str = "wal.log";
-/// Fixed header byte length of a `CKCM` WAL commit record.
-pub const COMMIT_HEADER_LEN_V2: u32 = 40;
+/// Fixed header byte length of a v3 `CKCM` WAL commit record.
+pub const COMMIT_HEADER_LEN_V3: u32 = 68;
+/// Backwards-named alias kept for crate re-export ergonomics.
+pub const COMMIT_HEADER_LEN_V2: u32 = COMMIT_HEADER_LEN_V3;
+
+/// `CKCM` v3 commit flag bits persisting online batch state across crashes.
+pub const COMMIT_FLAG_FORCE_NEXT_BATCH_RESET: u16 = 1 << 0;
+pub const COMMIT_FLAG_EMA_NEEDS_RESEED: u16 = 1 << 1;
+pub const COMMIT_FLAG_HAS_EMA_UPD_RATIO: u16 = 1 << 2;
+const COMMIT_FLAGS_KNOWN_MASK: u16 = COMMIT_FLAG_FORCE_NEXT_BATCH_RESET
+    | COMMIT_FLAG_EMA_NEEDS_RESEED
+    | COMMIT_FLAG_HAS_EMA_UPD_RATIO;
 /// Fixed serialized byte length of each `WalRecordEntry` inside `CKCM`.
 pub const WAL_RECORD_ENTRY_LEN: usize = 24;
 /// Upper bound on `CKCM` payload size (`64 MiB`).
@@ -105,15 +115,40 @@ impl WalRecordEntry {
     }
 }
 
+/// Batch state metadata persisted in each `CKCM` v3 WAL commit header.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WalCommitBatchMeta {
+    pub batch_id: u64,
+    pub steps_in_batch: u32,
+    pub batch_anchor_step_id: u64,
+    pub force_next_batch_reset: bool,
+    pub ema_needs_reseed: bool,
+    pub ema_median_upd_ratio: Option<f64>,
+}
+
+impl Default for WalCommitBatchMeta {
+    fn default() -> Self {
+        Self {
+            batch_id: 0,
+            steps_in_batch: 1,
+            batch_anchor_step_id: 0,
+            force_next_batch_reset: false,
+            ema_needs_reseed: false,
+            ema_median_upd_ratio: None,
+        }
+    }
+}
+
 /// Step commit record (`CKCM`) appended at the end of every ingested step in `wal.log` (`US-02`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WalCommitRecord {
     pub step_id: u64,
+    pub batch_meta: WalCommitBatchMeta,
     pub entries: Vec<WalRecordEntry>,
 }
 
 impl WalCommitRecord {
-    /// Serializes this `CKCM` commit record into little-endian bytes with header + payload CRCs.
+    /// Serializes this v3 `CKCM` commit record into little-endian bytes with header + payload CRCs.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let n_entries = u32::try_from(self.entries.len())
             .map_err(|_| ChronosError::CorruptBlock("CKCM n_entries overflows u32".to_string()))?;
@@ -128,19 +163,42 @@ impl WalCommitRecord {
             )));
         }
         let payload_len = payload_len_usize as u64;
+        let mut flags = 0u16;
+        if self.batch_meta.force_next_batch_reset {
+            flags |= COMMIT_FLAG_FORCE_NEXT_BATCH_RESET;
+        }
+        if self.batch_meta.ema_needs_reseed {
+            flags |= COMMIT_FLAG_EMA_NEEDS_RESEED;
+        }
+        let ema_bits = match self.batch_meta.ema_median_upd_ratio {
+            Some(v) => {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(ChronosError::CorruptBlock(format!(
+                        "CKCM ema_median_upd_ratio must be finite and >= 0, got {v}"
+                    )));
+                }
+                flags |= COMMIT_FLAG_HAS_EMA_UPD_RATIO;
+                v.to_bits()
+            }
+            None => 0u64,
+        };
 
-        let mut out = Vec::with_capacity(COMMIT_HEADER_LEN_V2 as usize + payload_len_usize + 4);
+        let mut out = Vec::with_capacity(COMMIT_HEADER_LEN_V3 as usize + payload_len_usize + 4);
         out.extend_from_slice(&MAGIC_COMMIT);
-        out.extend_from_slice(&WIRE_VERSION_V2.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // flags
-        out.extend_from_slice(&COMMIT_HEADER_LEN_V2.to_le_bytes());
+        out.extend_from_slice(&WIRE_VERSION_V3.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&COMMIT_HEADER_LEN_V3.to_le_bytes());
         out.extend_from_slice(&self.step_id.to_le_bytes());
         out.extend_from_slice(&n_entries.to_le_bytes());
         out.extend_from_slice(&payload_len.to_le_bytes());
+        out.extend_from_slice(&self.batch_meta.batch_id.to_le_bytes());
+        out.extend_from_slice(&self.batch_meta.steps_in_batch.to_le_bytes());
+        out.extend_from_slice(&self.batch_meta.batch_anchor_step_id.to_le_bytes());
+        out.extend_from_slice(&ema_bits.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // reserved
         let hcrc = crc32c(&out);
         out.extend_from_slice(&hcrc.to_le_bytes());
-        debug_assert_eq!(out.len(), COMMIT_HEADER_LEN_V2 as usize);
+        debug_assert_eq!(out.len(), COMMIT_HEADER_LEN_V3 as usize);
 
         let payload_start = out.len();
         for entry in &self.entries {
@@ -151,25 +209,28 @@ impl WalCommitRecord {
         Ok(out)
     }
 
-    /// Parses and validates the 40-byte `CKCM` header, returning `(step_id, n_entries, payload_len, header_len)`.
-    pub fn decode_header(buf: &[u8]) -> Result<(u64, usize, usize, usize)> {
+    /// Parses and validates the 68-byte v3 `CKCM` header, returning `(step_id, batch_meta, n_entries, payload_len, header_len)`.
+    pub fn decode_header(buf: &[u8]) -> Result<(u64, WalCommitBatchMeta, usize, usize, usize)> {
         let mut cur = ByteCursor::new(buf);
         let magic = cur.read_array::<4>()?;
         if magic != MAGIC_COMMIT {
             return Err(ChronosError::InvalidMagic);
         }
-        if buf.len() < COMMIT_HEADER_LEN_V2 as usize {
+        if buf.len() < 6 {
             return Err(ChronosError::TruncatedInput);
         }
         let version = cur.read_u16()?;
-        if version != WIRE_VERSION_V2 {
+        if version != WIRE_VERSION_V3 {
             return Err(ChronosError::UnsupportedVersion(version));
+        }
+        if buf.len() < COMMIT_HEADER_LEN_V3 as usize {
+            return Err(ChronosError::TruncatedInput);
         }
         let flags = cur.read_u16()?;
         let header_len_u32 = cur.read_u32()?;
-        if header_len_u32 < COMMIT_HEADER_LEN_V2 {
+        if header_len_u32 < COMMIT_HEADER_LEN_V3 {
             return Err(ChronosError::CorruptBlock(format!(
-                "CKCM header_len {header_len_u32} < {COMMIT_HEADER_LEN_V2}"
+                "CKCM header_len {header_len_u32} < {COMMIT_HEADER_LEN_V3}"
             )));
         }
         let header_len = usize::try_from(header_len_u32)
@@ -188,7 +249,7 @@ impl WalCommitRecord {
                 actual: actual_hcrc,
             });
         }
-        if flags != 0 {
+        if (flags & !COMMIT_FLAGS_KNOWN_MASK) != 0 {
             return Err(ChronosError::CorruptBlock(format!(
                 "CKCM non-zero reserved flags: 0x{flags:04x}"
             )));
@@ -199,12 +260,32 @@ impl WalCommitRecord {
             .map_err(|_| ChronosError::CorruptBlock("CKCM n_entries overflows usize".to_string()))?;
         let payload_len = usize::try_from(cur.read_u64()?)
             .map_err(|_| ChronosError::CorruptBlock("CKCM payload_len overflows usize".to_string()))?;
+        let batch_id = cur.read_u64()?;
+        let steps_in_batch = cur.read_u32()?;
+        let batch_anchor_step_id = cur.read_u64()?;
+        let ema_bits = cur.read_u64()?;
         let reserved = cur.read_u32()?;
         if reserved != 0 {
             return Err(ChronosError::CorruptBlock(format!(
                 "CKCM non-zero reserved field: 0x{reserved:08x}"
             )));
         }
+        let ema_median_upd_ratio = if (flags & COMMIT_FLAG_HAS_EMA_UPD_RATIO) != 0 {
+            let v = f64::from_bits(ema_bits);
+            if !v.is_finite() || v < 0.0 {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "CKCM invalid ema_median_upd_ratio: {v}"
+                )));
+            }
+            Some(v)
+        } else {
+            if ema_bits != 0 {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "CKCM non-zero ema_bits without HAS_EMA_UPD_RATIO: 0x{ema_bits:016x}"
+                )));
+            }
+            None
+        };
         if payload_len > MAX_COMMIT_PAYLOAD_BYTES {
             return Err(ChronosError::CorruptBlock(format!(
                 "CKCM payload_len {payload_len} exceeds max {MAX_COMMIT_PAYLOAD_BYTES}"
@@ -218,12 +299,20 @@ impl WalCommitRecord {
                 "CKCM payload_len {payload_len} != expected {expected_plen}"
             )));
         }
-        Ok((step_id, n_entries, payload_len, header_len))
+        let batch_meta = WalCommitBatchMeta {
+            batch_id,
+            steps_in_batch,
+            batch_anchor_step_id,
+            force_next_batch_reset: (flags & COMMIT_FLAG_FORCE_NEXT_BATCH_RESET) != 0,
+            ema_needs_reseed: (flags & COMMIT_FLAG_EMA_NEEDS_RESEED) != 0,
+            ema_median_upd_ratio,
+        };
+        Ok((step_id, batch_meta, n_entries, payload_len, header_len))
     }
 
     /// Decodes and validates a complete `CKCM` record buffer, returning `(record, total_bytes_consumed)`.
     pub fn decode(buf: &[u8]) -> Result<(Self, usize)> {
-        let (step_id, n_entries, payload_len, header_len) = Self::decode_header(buf)?;
+        let (step_id, batch_meta, n_entries, payload_len, header_len) = Self::decode_header(buf)?;
         let payload_end = header_len
             .checked_add(payload_len)
             .ok_or_else(|| ChronosError::CorruptBlock("CKCM payload_end overflow".to_string()))?;
@@ -251,14 +340,22 @@ impl WalCommitRecord {
             entries.push(WalRecordEntry::decode(&mut pcur)?);
         }
         pcur.ensure_eof("CKCM payload")?;
-        Ok((Self { step_id, entries }, total_len))
+        Ok((
+            Self {
+                step_id,
+                batch_meta,
+                entries,
+            },
+            total_len,
+        ))
     }
 }
 
 /// In-memory index for one committed step living inside `wal.log`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WalCommittedStep {
     pub step_id: u64,
+    pub batch_meta: WalCommitBatchMeta,
     pub blocks: Vec<SegBlockEntry>,
     pub smalls: Vec<SegSmallEntry>,
     pub views: Vec<SegViewEntry>,
@@ -619,21 +716,42 @@ pub fn scan_wal(wal_path: &Path, recover: bool) -> Result<(Vec<WalCommittedStep>
             );
             offset += total_len;
         } else if magic == MAGIC_COMMIT {
-            if remaining < u64::from(COMMIT_HEADER_LEN_V2) {
+            if remaining < u64::from(COMMIT_HEADER_LEN_V3) {
                 fail_or_break!(ChronosError::TruncatedInput);
             }
-            let hbuf = match read_exact_at(&file, offset, COMMIT_HEADER_LEN_V2 as usize) {
+            let hprefix = match read_exact_at(&file, offset, COMMIT_HEADER_LEN_V3 as usize) {
                 Ok(b) => b,
                 Err(e) => {
                     fail_or_break!(e);
                 }
             };
-            let (step_id, _n_entries, payload_len, header_len) = match WalCommitRecord::decode_header(&hbuf) {
-                Ok(v) => v,
-                Err(e) => {
-                    fail_or_break!(e);
+            let hlen_u32 = u32::from_le_bytes([hprefix[8], hprefix[9], hprefix[10], hprefix[11]]);
+            if hlen_u32 < COMMIT_HEADER_LEN_V3 || (hlen_u32 as usize) > MAX_WAL_HEADER_LEN {
+                fail_or_break!(ChronosError::CorruptBlock(
+                    "invalid WAL WalCommitRecord header_len".to_string()
+                ));
+            }
+            let hlen = hlen_u32 as usize;
+            if (hlen as u64) > remaining {
+                fail_or_break!(ChronosError::TruncatedInput);
+            }
+            let hbuf = if hlen == COMMIT_HEADER_LEN_V3 as usize {
+                hprefix
+            } else {
+                match read_exact_at(&file, offset, hlen) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        fail_or_break!(e);
+                    }
                 }
             };
+            let (step_id, _batch_meta, _n_entries, payload_len, header_len) =
+                match WalCommitRecord::decode_header(&hbuf) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        fail_or_break!(e);
+                    }
+                };
             let total_len_usize = match header_len
                 .checked_add(payload_len)
                 .and_then(|v| v.checked_add(4))
@@ -754,6 +872,7 @@ pub fn scan_wal(wal_path: &Path, recover: bool) -> Result<(Vec<WalCommittedStep>
 
             committed.push(WalCommittedStep {
                 step_id,
+                batch_meta: cm.batch_meta,
                 blocks: step_blocks,
                 smalls: step_smalls,
                 views: step_views,
@@ -811,6 +930,14 @@ mod tests {
     fn wal_commit_record_and_entry_nonzero_roundtrip() {
         let cm = WalCommitRecord {
             step_id: 987_654_321,
+            batch_meta: WalCommitBatchMeta {
+                batch_id: 7,
+                steps_in_batch: 3,
+                batch_anchor_step_id: 100,
+                force_next_batch_reset: true,
+                ema_needs_reseed: true,
+                ema_median_upd_ratio: Some(0.03125),
+            },
             entries: vec![
                 WalRecordEntry {
                     kind: WalRecordKind::ExactBlock,
@@ -847,9 +974,9 @@ mod tests {
         assert_eq!(consumed, encoded.len());
         assert_eq!(decoded, cm);
 
-        // Bit flip -> CrcMismatch
+        // Bit flip in payload -> CrcMismatch
         let mut flipped = encoded;
-        flipped[42] ^= 0x01;
+        flipped[COMMIT_HEADER_LEN_V3 as usize + 2] ^= 0x01;
         assert!(matches!(
             WalCommitRecord::decode(&flipped).unwrap_err(),
             ChronosError::CrcMismatch { context: "CKCM payload", .. }
@@ -871,6 +998,7 @@ mod tests {
             .unwrap();
         let cm = WalCommitRecord {
             step_id: 0,
+            batch_meta: WalCommitBatchMeta::default(),
             entries: vec![WalRecordEntry {
                 kind: WalRecordKind::Summary,
                 tensor_class: TensorClass::Master as u8,

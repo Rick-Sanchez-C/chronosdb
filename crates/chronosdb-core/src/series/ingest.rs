@@ -24,7 +24,10 @@ use crate::types::{
     Codec, DType, DerivedRule, PredMode, TensorClass, TransformMode, DEFAULT_CHUNK_ELEMS,
 };
 use crate::view::{encode_view_unit, ViewConfig};
-use crate::wal::{WalCommitRecord, WalCommittedStep, WalRecordEntry, WalRecordKind, WAL_FILENAME};
+use crate::wal::{
+    WalCommitBatchMeta, WalCommitRecord, WalCommittedStep, WalRecordEntry, WalRecordKind,
+    WAL_FILENAME,
+};
 use crate::wire::SmallRecord;
 
 use super::cache::{class_cache_priority, ExactCacheItem, ViewCacheItem};
@@ -226,13 +229,7 @@ impl SeriesStore {
         tensors: Vec<SharedTensorInput>,
         small_records: Vec<SmallRecord>,
     ) -> Result<usize> {
-        let (view_cfg, direct_threshold) = {
-            let ws = self.write_state.lock().map_err(|_| {
-                ChronosError::InvalidState("write_state mutex poisoned".to_string())
-            })?;
-            (ws.config.view, ws.config.direct_segment_threshold_bytes)
-        };
-        let mut provider = OwnedBatchProvider::new(tensors, &view_cfg, direct_threshold)?;
+        let mut provider = OwnedBatchProvider::new(tensors)?;
         self.ingest_step_with_provider(step_id, &mut provider, &small_records)
     }
 
@@ -1275,8 +1272,26 @@ impl SeriesStore {
             cursor += s_len;
         }
 
+        let batch_meta = {
+            let st = self.state.read().map_err(|_| {
+                ChronosError::InvalidState("state lock poisoned".to_string())
+            })?;
+            WalCommitBatchMeta {
+                batch_id: st.manifest.current_batch_id,
+                steps_in_batch: st.manifest.steps_in_batch.saturating_add(1),
+                batch_anchor_step_id: if st.manifest.batch_anchor_step_id == u64::MAX {
+                    step_id
+                } else {
+                    st.manifest.batch_anchor_step_id
+                },
+                force_next_batch_reset: st.manifest.force_next_batch_reset,
+                ema_needs_reseed: st.manifest.ema_needs_reseed,
+                ema_median_upd_ratio: st.manifest.ema_median_upd_ratio,
+            }
+        };
         let commit_bytes = WalCommitRecord {
             step_id,
+            batch_meta,
             entries: wal_entries,
         }
         .encode()?;
@@ -1292,6 +1307,7 @@ impl SeriesStore {
             block_counts,
             WalCommittedStep {
                 step_id,
+                batch_meta,
                 blocks: step_blocks_meta,
                 smalls: step_smalls_meta,
                 views: step_views_meta,
@@ -1395,11 +1411,11 @@ impl SeriesStore {
             .count();
 
         let exact_zstd_level = i32::from(ws.config.exact_zstd_level);
-        let view_cfg = ws.config.view;
 
         let mut writer =
             StreamingSegmentWriter::create(&self.dir, next_seg_id, step_id, n_summary_slots)?;
         let mut summary_accs: HashMap<&str, (u32, SummaryAccumulator)> = HashMap::new();
+        let mut pending_views: Vec<(u32, u64, Vec<u8>)> = Vec::new();
         let mut block_counts = IngestBlockCounts::default();
 
         {
@@ -1407,66 +1423,7 @@ impl SeriesStore {
                 ChronosError::InvalidState("state lock poisoned".to_string())
             })?;
 
-            // Section 1: VIEW (eligible Master tensors) in bounded parallel batches
-            let view_indices: Vec<usize> = metas
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| {
-                    m.tensor_class == TensorClass::Master
-                        && is_summary_eligible_dtype(m.dtype)
-                        && view_cfg.tau_for(m.dtype).is_some()
-                })
-                .map(|(i, _)| i)
-                .collect();
-            for batch in partition_index_batches(&view_indices, metas, master_by_name, false) {
-                let mut scope = DeferredBatchScope::new(deferred_drops);
-                scope.extracted =
-                    Self::extract_batch_map(provider, &batch, metas, master_by_name, false)?;
-                scope.jobs = Self::prepare_batch_jobs(
-                    ws,
-                    &st,
-                    &self.metrics,
-                    &batch,
-                    metas,
-                    &scope.extracted,
-                    tensor_ids,
-                    master_by_name,
-                    false,
-                    true,
-                )?;
-                let encoded = scope
-                    .jobs
-                    .par_iter()
-                    .map(|job| Self::encode_tensor_job(&st, step_id, job, false))
-                    .collect::<Result<Vec<BatchEncodedOutput>>>()?;
-                for (job_idx, item) in encoded.into_iter().enumerate() {
-                    let tid = scope.jobs[job_idx].tid;
-                    if let Some((ref_step_or_max, units_since_kf, view_bytes, w_hat)) = item.view
-                    {
-                        writer.write_view(tid, ref_step_or_max, &view_bytes)?;
-                        let sz = w_hat.len() * 4;
-                        ws.view_prev_cache.insert(
-                            tid,
-                            sz,
-                            ViewCacheItem {
-                                step_id,
-                                units_since_keyframe: units_since_kf,
-                                w_hat,
-                            },
-                        );
-                    }
-                    let job_data = std::mem::replace(
-                        &mut scope.jobs[job_idx].data,
-                        TensorBytes::from_vec(Vec::new()),
-                    );
-                    Self::defer_pinned_bytes(job_data, scope.deferred);
-                    if let Some((master_b, _)) = scope.jobs[job_idx].derived_pair.take() {
-                        Self::defer_pinned_bytes(master_b, scope.deferred);
-                    }
-                }
-            }
-
-            // Section 2: WEIGHTS (Master, Derived, Buffer) in bounded parallel batches
+            // Section 1: WEIGHTS (Master, Derived, Buffer) + fused single-pass VIEW & SUMMARY (`C3`)
             let weight_indices: Vec<usize> = metas
                 .iter()
                 .enumerate()
@@ -1487,7 +1444,7 @@ impl SeriesStore {
                     tensor_ids,
                     master_by_name,
                     true,
-                    false,
+                    true,
                 )?;
                 let encoded = scope
                     .jobs
@@ -1495,9 +1452,9 @@ impl SeriesStore {
                     .map(|job| Self::encode_tensor_job(&st, step_id, job, true))
                     .collect::<Result<Vec<BatchEncodedOutput>>>()?;
                 for (job_idx, item) in encoded.into_iter().enumerate() {
+                    let t = scope.jobs[job_idx].meta;
+                    let tid = scope.jobs[job_idx].tid;
                     if let Some(ex) = item.exact {
-                        let t = scope.jobs[job_idx].meta;
-                        let tid = scope.jobs[job_idx].tid;
                         block_counts.record(ex.pred_mode, ex.skip_cache);
                         writer.write_weight_block(
                             tid,
@@ -1539,10 +1496,24 @@ impl SeriesStore {
                             Self::defer_pinned_bytes(master_b, scope.deferred);
                         }
                     }
+
+                    if let Some((ref_step_or_max, units_since_kf, view_bytes, w_hat)) = item.view {
+                        pending_views.push((tid, ref_step_or_max, view_bytes));
+                        let sz = w_hat.len() * 4;
+                        ws.view_prev_cache.insert(
+                            tid,
+                            sz,
+                            ViewCacheItem {
+                                step_id,
+                                units_since_keyframe: units_since_kf,
+                                w_hat,
+                            },
+                        );
+                    }
                 }
             }
 
-            // Section 3: OPTIMIZER (M, V) in bounded parallel batches
+            // Section 2: OPTIMIZER (M, V) in bounded parallel batches
             let opt_indices: Vec<usize> = metas
                 .iter()
                 .enumerate()
@@ -1624,6 +1595,12 @@ impl SeriesStore {
             }
         }
 
+        // Section 3: VIEW (flush compressed ViewUnits buffered during Section 1 pass)
+        pending_views.sort_by_key(|(tid, _, _)| *tid);
+        for (tid, ref_step_or_max, view_bytes) in pending_views {
+            writer.write_view(tid, ref_step_or_max, &view_bytes)?;
+        }
+
         // Section 4: SMALL
         for s in small_records {
             let s_bytes = s.encode(Codec::Zstd, exact_zstd_level)?;
@@ -1636,7 +1613,8 @@ impl SeriesStore {
             let sum_bytes = acc.finish().encode()?;
             encoded_summaries.push((tid, sum_bytes));
         }
-        let (meta, reader) = writer.finish(encoded_summaries)?;
+        let seg_batch_id = next_manifest.current_batch_id;
+        let (meta, reader) = writer.finish_with_batch(encoded_summaries, seg_batch_id)?;
 
         next_manifest.segments.push(meta.clone());
         next_manifest.save_atomic(&self.dir)?;
@@ -1678,9 +1656,18 @@ impl SeriesStore {
         let flush_start = Instant::now();
 
         let wal_refs: Vec<&WalCommittedStep> = wal_steps_vec.iter().collect();
+        let seg_batch_id = wal_steps_vec
+            .last()
+            .map(|s| s.batch_meta.batch_id)
+            .unwrap_or(next_manifest.current_batch_id);
         let wal_ro = File::open(self.dir.join(WAL_FILENAME))?;
-        let (meta, reader) =
-            SegmentWriter::write_segment_from_wal(&self.dir, next_seg_id, &wal_ro, &wal_refs)?;
+        let (meta, reader) = SegmentWriter::write_segment_from_wal(
+            &self.dir,
+            next_seg_id,
+            seg_batch_id,
+            &wal_ro,
+            &wal_refs,
+        )?;
 
         next_manifest.segments.push(meta.clone());
         next_manifest.save_atomic(&self.dir)?;
@@ -2003,14 +1990,9 @@ pub(super) struct OwnedBatchProvider {
 }
 
 impl OwnedBatchProvider {
-    pub(super) fn new(
-        tensors: Vec<SharedTensorInput>,
-        view_cfg: &ViewConfig,
-        direct_threshold: u64,
-    ) -> Result<Self> {
+    pub(super) fn new(tensors: Vec<SharedTensorInput>) -> Result<Self> {
         let mut metas = Vec::with_capacity(tensors.len());
         let mut payloads = Vec::with_capacity(tensors.len());
-        let mut step_bytes = 0u64;
         for t in tensors {
             let tmp_schema = TensorSchema {
                 tensor_id: 0,
@@ -2029,7 +2011,6 @@ impl OwnedBatchProvider {
                     expected_bytes
                 )));
             }
-            step_bytes = step_bytes.saturating_add(expected_bytes as u64);
             metas.push(TensorBatchMeta {
                 name: t.name,
                 tensor_class: t.tensor_class,
@@ -2039,20 +2020,10 @@ impl OwnedBatchProvider {
             });
             payloads.push(Some(t.data));
         }
-        let is_direct = step_bytes >= direct_threshold;
-        // `partition_index_batches(..., pair_derived_with_master = true)` pairs every eligible
-        // `Derived` with its `Master` inside the same batch and `extract_batch_map` extracts
-        // `Master` at most once per batch. Thus `Master` is extracted at most `1 + used_by_view` times.
-        let remaining_uses: Vec<u8> = metas
-            .iter()
-            .map(|m| {
-                let used_by_view = is_direct
-                    && m.tensor_class == TensorClass::Master
-                    && is_summary_eligible_dtype(m.dtype)
-                    && view_cfg.tau_for(m.dtype).is_some();
-                1u8 + u8::from(used_by_view)
-            })
-            .collect();
+        // In CKSG v3 (`C3`), both WAL and Direct-to-Segment modes perform a single pass over
+        // `Master` (fusing `SEC_WEIGHTS` + `SEC_VIEW` + `SEC_SUMMARY` and pairing `Derived`
+        // inside the same batch). Every tensor is extracted at most once (`1u8`).
+        let remaining_uses = vec![1u8; metas.len()];
         Ok(Self {
             metas,
             payloads,

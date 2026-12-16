@@ -248,8 +248,8 @@ def test_unified_segments_view_summary_reopen_and_section_isolation(tmp_path: Pa
     idx_off, idx_comp_len = struct.unpack_from("<QQ", seg0_bytes[-64:], 16)
     idx_raw = chronosdb.zstd_decompress(seg0_bytes[idx_off : idx_off + idx_comp_len])
     section_spans = [struct.unpack_from("<QQ", idx_raw, i * 16) for i in range(5)]
-    sec_wts_off, sec_wts_len = section_spans[2]
-    sec_opt_off, sec_opt_len = section_spans[3]
+    sec_wts_off, sec_wts_len = section_spans[1]
+    sec_opt_off, sec_opt_len = section_spans[2]
     assert sec_wts_len > 0 and sec_opt_len > 0
 
     # Zero SEC_OPTIMIZER -> read_weights, read_view, read_summary succeed; read_step fails
@@ -453,8 +453,15 @@ def test_open_strict_vs_open_recover_wal_truncation(tmp_path: Path) -> None:
     del store
 
     wal_path = series_dir / "wal.log"
+    # Appending an 84-byte legacy v2 CKBK header must fail strict open with ChronosFormatError
+    orig_wal_bytes = wal_path.read_bytes()
     with wal_path.open("ab") as f:
-        f.write(b"CKBK\x02\x00\x00\x00")
+        f.write(b"CKBK\x02\x00\x00\x00\x50\x00\x00\x00" + b"\x00" * 72)
+    with pytest.raises(chronosdb.ChronosFormatError, match="unsupported format version: 2"):
+        SeriesStore.open(series_dir)
+
+    # Restore valid WAL and append a truncated v3 CKBK header tail (8 bytes < 80-byte header)
+    wal_path.write_bytes(orig_wal_bytes + b"CKBK\x03\x00\x00\x00")
 
     with pytest.raises(chronosdb.ChronosCorruptionError, match="truncated input buffer"):
         SeriesStore.open(series_dir)

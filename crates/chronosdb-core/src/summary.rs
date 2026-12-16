@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use crate::error::{ChronosError, Result};
 use crate::math::{bf16_to_f32, f16_to_f32};
 use crate::types::{DType, MAGIC_SUMMARY};
-use crate::wire::{ByteCursor, WIRE_VERSION_V2};
+use crate::wire::{ByteCursor, WIRE_VERSION_V3};
 
 const SUMMARY_CHUNK_ELEMS: usize = 65_536;
 const SUMMARY_PAR_THRESHOLD_ELEMS: usize = 262_144;
@@ -638,7 +638,7 @@ impl TensorSummary {
         }
         let mut out = Vec::with_capacity(SUMMARY_RECORD_LEN_V2);
         out.extend_from_slice(&MAGIC_SUMMARY);
-        out.extend_from_slice(&WIRE_VERSION_V2.to_le_bytes());
+        out.extend_from_slice(&WIRE_VERSION_V3.to_le_bytes());
         out.extend_from_slice(&self.flags.to_le_bytes());
         out.extend_from_slice(&self.step_id.to_le_bytes());
         out.extend_from_slice(&self.tensor_id.to_le_bytes());
@@ -672,7 +672,7 @@ impl TensorSummary {
             return Err(ChronosError::TruncatedInput);
         }
         let version = cur.read_u16()?;
-        if version != WIRE_VERSION_V2 {
+        if version != WIRE_VERSION_V3 {
             return Err(ChronosError::UnsupportedVersion(version));
         }
         let flags = cur.read_u16()?;

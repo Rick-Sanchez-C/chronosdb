@@ -8,7 +8,7 @@ use crate::block::{compress_zstd_tls, decompress_zstd_tls_exact};
 use crate::error::{ChronosError, Result};
 use crate::math::{inv_zz32, raw_floats_to_f32, zz32};
 use crate::types::{DType, ViewBlockMode, ViewResidualCodec, MAGIC_VIEW};
-use crate::wire::{ByteCursor, WIRE_VERSION_V2};
+use crate::wire::{ByteCursor, WIRE_VERSION_V3};
 
 /// Fixed v2 header byte length for `CKVW` view units (`VW-05`).
 pub const VIEW_HEADER_LEN_V2: u32 = 68;
@@ -242,7 +242,7 @@ impl ViewHeader {
         }
 
         let version = cur.read_u16()?;
-        if version != WIRE_VERSION_V2 {
+        if version != WIRE_VERSION_V3 {
             return Err(ChronosError::UnsupportedVersion(version));
         }
         let flags = cur.read_u16()?;
@@ -731,7 +731,7 @@ pub fn encode_view_unit(
     }
 
     let header = ViewHeader {
-        version: WIRE_VERSION_V2,
+        version: WIRE_VERSION_V3,
         flags: u16::from(is_keyframe),
         header_len: VIEW_HEADER_LEN_V2,
         tensor_id,
@@ -996,7 +996,7 @@ mod tests {
         assert_eq!(cfg_dec, cfg);
 
         let hdr = ViewHeader {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: VIEW_FLAG_IS_KEYFRAME,
             header_len: VIEW_HEADER_LEN_V2,
             tensor_id: 7,
@@ -1233,7 +1233,7 @@ mod tests {
 
         // Reject oversized n_blocks in ViewHeader
         let evil_hdr = ViewHeader {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: VIEW_FLAG_IS_KEYFRAME,
             header_len: VIEW_HEADER_LEN_V2,
             tensor_id: 0,
@@ -1257,7 +1257,7 @@ mod tests {
 
         // Reject !is_keyframe() && ref_step_id == u64::MAX
         let bad_non_kf = ViewHeader {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: 0,
             header_len: VIEW_HEADER_LEN_V2,
             tensor_id: 0,
