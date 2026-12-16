@@ -2154,7 +2154,6 @@ impl<'a> ParsedDiskBlock<'a> {
 
 /// Validates an on-disk `CKBK` block's header and payload `CRC32C` without decompressing planes,
 /// then patches `(pred_mode, chain_depth, ref_step_id)` and re-signs `header_crc` in place (`optimize_chains`).
-#[allow(dead_code)]
 pub(crate) fn verify_and_patch_raw_block_header(
     raw_block: &mut [u8],
     new_pred_mode: PredMode,
