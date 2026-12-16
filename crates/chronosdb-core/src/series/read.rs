@@ -19,8 +19,8 @@ use crate::wal::{scan_wal, WAL_FILENAME};
 use crate::wire::SmallRecord;
 
 use super::forest::{
-    materialize_derived_chunk_bytes, materialize_derived_slice_bytes, TargetBinding,
-    TensorForestPlan,
+    materialize_derived_chunk_into, materialize_derived_slice_bytes, NodeBatchSpan, TargetBinding,
+    TensorForestPlan, FOREST_BATCH_PREFETCH_BUDGET_BYTES,
 };
 use super::{
     SeriesState, SeriesStore, StepData, StepLoc, StorageBreakdown, TensorInput, VerifyReport,
@@ -686,54 +686,61 @@ impl SeriesState {
                     }
                 }
 
-                let decode_one = |&(c_idx, c_start, c_end): &(usize, u64, u64)| -> Result<Vec<u8>> {
-                    let slice_start = elem_start.max(c_start);
-                    let slice_end = elem_end.min(c_end);
-                    let mut piece: Option<Vec<u8>> = None;
-                    chunked.decode_chunk_forest(c_idx, None, |tb, raw_buf| {
-                        let part = match tb {
-                            TargetBinding::Direct { .. } => {
-                                let local_start =
-                                    usize::try_from(slice_start - c_start).unwrap() * elem_size;
-                                let local_end =
-                                    usize::try_from(slice_end - c_start).unwrap() * elem_size;
-                                raw_buf[local_start..local_end].to_vec()
-                            }
-                            TargetBinding::DerivedRne { parsed, .. } => {
-                                materialize_derived_slice_bytes(
-                                    raw_buf,
-                                    c_start,
-                                    slice_start,
-                                    slice_end,
-                                    parsed,
-                                )
-                            }
-                        };
-                        piece = Some(part);
-                        Ok(())
-                    })?;
-                    piece.ok_or_else(|| {
-                        ChronosError::CorruptBlock("missing target binding in forest slice".to_string())
-                    })
-                };
-
-                let pieces: Vec<Vec<u8>> = if selected_chunks.len() > 1 {
-                    selected_chunks
-                        .par_iter()
-                        .map(decode_one)
-                        .collect::<Result<Vec<_>>>()?
-                } else {
-                    selected_chunks
-                        .iter()
-                        .map(decode_one)
-                        .collect::<Result<Vec<_>>>()?
-                };
-
+                let batch_chunks = chunked.adaptive_batch_chunks(FOREST_BATCH_PREFETCH_BUDGET_BYTES);
                 let mut out = Vec::with_capacity(slice_bytes);
-                for part in pieces {
-                    out.extend_from_slice(&part);
+                for sel_batch in selected_chunks.chunks(batch_chunks) {
+                    let b_first_c = sel_batch.first().unwrap().0;
+                    let b_end_c = sel_batch.last().unwrap().0 + 1;
+                    let node_spans = chunked.prefetch_batch_spans(b_first_c, b_end_c)?;
+                    let decode_one = |&(c_idx, c_start, c_end): &(usize, u64, u64)| -> Result<Vec<u8>> {
+                        let slice_start = elem_start.max(c_start);
+                        let slice_end = elem_end.min(c_end);
+                        let mut piece: Option<Vec<u8>> = None;
+                        chunked.decode_chunk_forest_from_spans(c_idx, &node_spans, None, |tb, raw_buf| {
+                            let part = match tb {
+                                TargetBinding::Direct { .. } => {
+                                    let local_start =
+                                        usize::try_from(slice_start - c_start).unwrap() * elem_size;
+                                    let local_end =
+                                        usize::try_from(slice_end - c_start).unwrap() * elem_size;
+                                    raw_buf[local_start..local_end].to_vec()
+                                }
+                                TargetBinding::DerivedRne { parsed, .. } => {
+                                    materialize_derived_slice_bytes(
+                                        raw_buf,
+                                        c_start,
+                                        slice_start,
+                                        slice_end,
+                                        parsed,
+                                    )
+                                }
+                            };
+                            piece = Some(part);
+                            Ok(())
+                        })?;
+                        piece.ok_or_else(|| {
+                            ChronosError::CorruptBlock(
+                                "missing target binding in forest slice".to_string(),
+                            )
+                        })
+                    };
+
+                    let pieces: Vec<Vec<u8>> = if sel_batch.len() > 1 {
+                        sel_batch
+                            .par_iter()
+                            .map(decode_one)
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        sel_batch
+                            .iter()
+                            .map(decode_one)
+                            .collect::<Result<Vec<_>>>()?
+                    };
+                    for part in pieces {
+                        out.extend_from_slice(&part);
+                    }
                 }
-        self.metrics.add_blocks_decoded(nodes.len() as u64);
+                self.metrics.add_blocks_decoded(nodes.len() as u64);
                 Ok((dtype, shape.clone(), out))
             }
         }
@@ -910,106 +917,167 @@ impl SeriesState {
                     }
                 }
 
+                type SelectedChunkSpec = (usize, u64, u64, usize, usize);
                 type ChunkSliceParts = (Vec<u8>, Vec<(usize, usize)>);
-                let decode_chunk = |&(c_idx, c_start, c_end, first_iv, end_iv): &(
-                    usize,
-                    u64,
-                    u64,
-                    usize,
-                    usize,
-                )|
-                 -> Result<ChunkSliceParts> {
-                    let mut total_chunk_bytes = 0usize;
-                    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(end_iv - first_iv);
-                    for (iv_idx, &(iv_s, iv_e)) in intervals[first_iv..end_iv]
-                        .iter()
-                        .enumerate()
-                        .map(|(rel, iv)| (first_iv + rel, iv))
-                    {
-                        let s0 = iv_s.max(c_start);
-                        let s1 = iv_e.min(c_end);
-                        if s0 >= s1 {
-                            continue;
-                        }
-                        let span_bytes = usize::try_from(s1 - s0)
-                            .ok()
-                            .and_then(|e| e.checked_mul(elem_size))
-                            .ok_or_else(|| {
-                                ChronosError::CorruptBlock("N-D chunk span overflow".to_string())
-                            })?;
-                        let dst_byte_off = iv_out_offsets[iv_idx]
-                            + usize::try_from(s0 - iv_s).map_err(|_| {
-                                ChronosError::CorruptBlock("N-D interval offset overflow".to_string())
-                            })? * elem_size;
-                        spans.push((dst_byte_off, span_bytes));
-                        total_chunk_bytes = total_chunk_bytes.checked_add(span_bytes).ok_or_else(|| {
-                            ChronosError::CorruptBlock("N-D chunk byte sum overflow".to_string())
-                        })?;
-                    }
-                    let mut chunk_buf = Vec::with_capacity(total_chunk_bytes);
-                    let mut hit_target = false;
-                    chunked.decode_chunk_forest(c_idx, None, |tb, raw_buf| {
-                        hit_target = true;
-                        for &(iv_s, iv_e) in &intervals[first_iv..end_iv] {
-                            let s0 = iv_s.max(c_start);
-                            let s1 = iv_e.min(c_end);
-                            if s0 >= s1 {
-                                continue;
-                            }
-                            match tb {
-                                TargetBinding::Direct { .. } => {
-                                    let local_start =
-                                        usize::try_from(s0 - c_start).unwrap() * elem_size;
-                                    let local_end =
-                                        usize::try_from(s1 - c_start).unwrap() * elem_size;
-                                    chunk_buf.extend_from_slice(&raw_buf[local_start..local_end]);
-                                }
-                                TargetBinding::DerivedRne { parsed, .. } => {
-                                    let part = materialize_derived_slice_bytes(
-                                        raw_buf, c_start, s0, s1, parsed,
-                                    );
-                                    chunk_buf.extend_from_slice(&part);
-                                }
-                            }
-                        }
-                        Ok(())
-                    })?;
-                    if !hit_target {
-                        return Err(ChronosError::CorruptBlock(
-                            "missing target binding in forest N-D slice".to_string(),
-                        ));
-                    }
-                    if chunk_buf.len() != total_chunk_bytes {
-                        return Err(ChronosError::CorruptBlock(format!(
-                            "N-D chunk slice decoded {} bytes != expected {total_chunk_bytes}",
-                            chunk_buf.len()
-                        )));
-                    }
-                    Ok((chunk_buf, spans))
-                };
 
-                let all_chunks: Vec<ChunkSliceParts> = if selected_chunks.len() > 1 {
-                    selected_chunks
-                        .par_iter()
-                        .map(decode_chunk)
-                        .collect::<Result<Vec<_>>>()?
-                } else {
-                    selected_chunks
-                        .iter()
-                        .map(decode_chunk)
-                        .collect::<Result<Vec<_>>>()?
-                };
+                // Group selected chunks into contiguous chunk runs (each capped to `batch_chunks`)
+                // so contiguous spans execute 1 `pread64` per node while sparse N-D selections
+                // skip unselected gaps on disk.
+                let batch_chunks = chunked.adaptive_batch_chunks(FOREST_BATCH_PREFETCH_BUDGET_BYTES);
+                let mut contig_runs: Vec<&[SelectedChunkSpec]> = Vec::new();
+                let mut r_start = 0usize;
+                while r_start < selected_chunks.len() {
+                    let mut r_end = r_start + 1;
+                    while r_end < selected_chunks.len()
+                        && (r_end - r_start) < batch_chunks
+                        && selected_chunks[r_end].0 == selected_chunks[r_end - 1].0 + 1
+                    {
+                        r_end += 1;
+                    }
+                    contig_runs.push(&selected_chunks[r_start..r_end]);
+                    r_start = r_end;
+                }
 
                 let mut out = vec![0u8; out_bytes];
                 let mut total_copied = 0usize;
-                for (chunk_buf, spans) in all_chunks {
-                    let mut pos = 0usize;
-                    for (dst_off, span_len) in spans {
-                        out[dst_off..dst_off + span_len]
-                            .copy_from_slice(&chunk_buf[pos..pos + span_len]);
-                        pos += span_len;
-                        total_copied += span_len;
+                let mut run_cursor = 0usize;
+                while run_cursor < contig_runs.len() {
+                    let mut sb_end = run_cursor;
+                    let mut sb_chunks = 0usize;
+                    while sb_end < contig_runs.len()
+                        && (sb_chunks == 0 || sb_chunks + contig_runs[sb_end].len() <= batch_chunks)
+                    {
+                        sb_chunks += contig_runs[sb_end].len();
+                        sb_end += 1;
                     }
+                    let sb_runs = &contig_runs[run_cursor..sb_end];
+                    let mut sb_spans: Vec<Vec<NodeBatchSpan>> = Vec::with_capacity(sb_runs.len());
+                    let mut sb_items: Vec<(usize, &SelectedChunkSpec)> =
+                        Vec::with_capacity(sb_chunks);
+                    for (local_run_idx, run) in sb_runs.iter().enumerate() {
+                        let first_c = run.first().unwrap().0;
+                        let end_c = run.last().unwrap().0 + 1;
+                        sb_spans.push(chunked.prefetch_batch_spans(first_c, end_c)?);
+                        for item in *run {
+                            sb_items.push((local_run_idx, item));
+                        }
+                    }
+
+                    let decode_chunk =
+                        |&(local_run_idx, &(c_idx, c_start, c_end, first_iv, end_iv)): &(
+                            usize,
+                            &SelectedChunkSpec,
+                        )|
+                         -> Result<ChunkSliceParts> {
+                            let node_spans = &sb_spans[local_run_idx];
+                            let mut total_chunk_bytes = 0usize;
+                            let mut spans: Vec<(usize, usize)> =
+                                Vec::with_capacity(end_iv - first_iv);
+                            for (iv_idx, &(iv_s, iv_e)) in intervals[first_iv..end_iv]
+                                .iter()
+                                .enumerate()
+                                .map(|(rel, iv)| (first_iv + rel, iv))
+                            {
+                                let s0 = iv_s.max(c_start);
+                                let s1 = iv_e.min(c_end);
+                                if s0 >= s1 {
+                                    continue;
+                                }
+                                let span_bytes = usize::try_from(s1 - s0)
+                                    .ok()
+                                    .and_then(|e| e.checked_mul(elem_size))
+                                    .ok_or_else(|| {
+                                        ChronosError::CorruptBlock(
+                                            "N-D chunk span overflow".to_string(),
+                                        )
+                                    })?;
+                                let dst_byte_off = iv_out_offsets[iv_idx]
+                                    + usize::try_from(s0 - iv_s).map_err(|_| {
+                                        ChronosError::CorruptBlock(
+                                            "N-D interval offset overflow".to_string(),
+                                        )
+                                    })? * elem_size;
+                                spans.push((dst_byte_off, span_bytes));
+                                total_chunk_bytes =
+                                    total_chunk_bytes.checked_add(span_bytes).ok_or_else(|| {
+                                        ChronosError::CorruptBlock(
+                                            "N-D chunk byte sum overflow".to_string(),
+                                        )
+                                    })?;
+                            }
+                            let mut chunk_buf = Vec::with_capacity(total_chunk_bytes);
+                            let mut hit_target = false;
+                            chunked.decode_chunk_forest_from_spans(
+                                c_idx,
+                                node_spans,
+                                None,
+                                |tb, raw_buf| {
+                                    hit_target = true;
+                                    for &(iv_s, iv_e) in &intervals[first_iv..end_iv] {
+                                        let s0 = iv_s.max(c_start);
+                                        let s1 = iv_e.min(c_end);
+                                        if s0 >= s1 {
+                                            continue;
+                                        }
+                                        match tb {
+                                            TargetBinding::Direct { .. } => {
+                                                let local_start =
+                                                    usize::try_from(s0 - c_start).unwrap()
+                                                        * elem_size;
+                                                let local_end =
+                                                    usize::try_from(s1 - c_start).unwrap()
+                                                        * elem_size;
+                                                chunk_buf.extend_from_slice(
+                                                    &raw_buf[local_start..local_end],
+                                                );
+                                            }
+                                            TargetBinding::DerivedRne { parsed, .. } => {
+                                                let part = materialize_derived_slice_bytes(
+                                                    raw_buf, c_start, s0, s1, parsed,
+                                                );
+                                                chunk_buf.extend_from_slice(&part);
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                            if !hit_target {
+                                return Err(ChronosError::CorruptBlock(
+                                    "missing target binding in forest N-D slice".to_string(),
+                                ));
+                            }
+                            if chunk_buf.len() != total_chunk_bytes {
+                                return Err(ChronosError::CorruptBlock(format!(
+                                    "N-D chunk slice decoded {} bytes != expected {total_chunk_bytes}",
+                                    chunk_buf.len()
+                                )));
+                            }
+                            Ok((chunk_buf, spans))
+                        };
+
+                    let batch_parts: Vec<ChunkSliceParts> = if sb_items.len() > 1 {
+                        sb_items
+                            .par_iter()
+                            .map(decode_chunk)
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        sb_items
+                            .iter()
+                            .map(decode_chunk)
+                            .collect::<Result<Vec<_>>>()?
+                    };
+
+                    for (chunk_buf, spans) in batch_parts {
+                        let mut pos = 0usize;
+                        for (dst_off, span_len) in spans {
+                            out[dst_off..dst_off + span_len]
+                                .copy_from_slice(&chunk_buf[pos..pos + span_len]);
+                            pos += span_len;
+                            total_copied += span_len;
+                        }
+                    }
+                    run_cursor = sb_end;
                 }
                 if total_copied != out_bytes {
                     return Err(ChronosError::CorruptBlock(format!(
@@ -1619,7 +1687,6 @@ impl SeriesStore {
             return Ok(Vec::new());
         }
 
-        const TRAJ_PAR_BATCH_CHUNKS: usize = 32;
         let mut out = Vec::with_capacity(present.len());
         let mut idx = 0usize;
         while idx < present.len() {
@@ -1658,53 +1725,98 @@ impl SeriesStore {
                     else {
                         unreachable!();
                     };
-                    let total_bytes: usize = chunk_elem_counts
-                        .iter()
-                        .map(|&c| c as usize * dtype.byte_size())
-                        .sum();
-                    let mut run_bufs: Vec<Vec<u8>> =
-                        (0..n_targets).map(|_| Vec::with_capacity(total_bytes)).collect();
+                    let elem_size = dtype.byte_size();
                     let n_chunks = chunk_elem_counts.len();
-
-                    for batch_start in (0..n_chunks).step_by(TRAJ_PAR_BATCH_CHUNKS) {
-                        let batch_end = (batch_start + TRAJ_PAR_BATCH_CHUNKS).min(n_chunks);
-                        let decode_chunk_targets = |c_idx: usize| -> Result<Vec<Vec<u8>>> {
-                            let c_start = chunk_elem_starts[c_idx];
-                            let mut slots: Vec<Option<Vec<u8>>> = vec![None; n_targets];
-                            chunked.decode_chunk_forest(c_idx, None, |tb, raw_buf| {
-                                let piece = match tb {
-                                    TargetBinding::Direct { .. } => raw_buf.to_vec(),
-                                    TargetBinding::DerivedRne { parsed, .. } => {
-                                        materialize_derived_chunk_bytes(raw_buf, c_start, parsed)
-                                    }
-                                };
-                                slots[tb.target_idx()] = Some(piece);
-                                Ok(())
+                    let mut chunk_byte_starts = Vec::with_capacity(n_chunks + 1);
+                    let mut total_bytes = 0usize;
+                    for &c in chunk_elem_counts {
+                        chunk_byte_starts.push(total_bytes);
+                        total_bytes = total_bytes
+                            .checked_add((c as usize).saturating_mul(elem_size))
+                            .ok_or_else(|| {
+                                ChronosError::CorruptBlock(
+                                    "trajectory byte length overflow".to_string(),
+                                )
                             })?;
-                            slots
-                                .into_iter()
-                                .map(|s| {
-                                    s.ok_or_else(|| {
-                                        ChronosError::CorruptBlock(
-                                            "missing target piece in forest trajectory".to_string(),
-                                        )
-                                    })
-                                })
-                                .collect()
-                        };
-                        let batch_pieces: Vec<Vec<Vec<u8>>> = if batch_end - batch_start > 1 {
+                    }
+                    chunk_byte_starts.push(total_bytes);
+
+                    let mut run_bufs: Vec<Vec<u8>> =
+                        (0..n_targets).map(|_| vec![0u8; total_bytes]).collect();
+                    let batch_chunks =
+                        chunked.adaptive_batch_chunks(FOREST_BATCH_PREFETCH_BUDGET_BYTES);
+
+                    for batch_start in (0..n_chunks).step_by(batch_chunks) {
+                        let batch_end = (batch_start + batch_chunks).min(n_chunks);
+                        // 1) Prefetch 1 contiguous `pread64` per node on the calling thread (`0` syscalls inside Rayon).
+                        let node_spans = chunked.prefetch_batch_spans(batch_start, batch_end)?;
+
+                        // 2) Partition each target's pre-allocated output slice into disjoint per-chunk `&mut [u8]`
+                        //    slices in 100% safe Rust so Rayon threads write directly in place with zero per-chunk Vec mallocs.
+                        let batch_byte_start = chunk_byte_starts[batch_start];
+                        let batch_byte_end = chunk_byte_starts[batch_end];
+                        let mut target_tails: Vec<&mut [u8]> = run_bufs
+                            .iter_mut()
+                            .map(|buf| &mut buf[batch_byte_start..batch_byte_end])
+                            .collect();
+                        let mut per_chunk_dsts: Vec<Vec<&mut [u8]>> =
+                            Vec::with_capacity(batch_end - batch_start);
+                        for c_idx in batch_start..batch_end {
+                            let c_bytes =
+                                chunk_byte_starts[c_idx + 1] - chunk_byte_starts[c_idx];
+                            let mut dsts = Vec::with_capacity(n_targets);
+                            for tail in &mut target_tails {
+                                let (head, rest) = std::mem::take(tail).split_at_mut(c_bytes);
+                                dsts.push(head);
+                                *tail = rest;
+                            }
+                            per_chunk_dsts.push(dsts);
+                        }
+
+                        let decode_chunk_into =
+                            |(c_idx, mut dsts): (usize, Vec<&mut [u8]>)| -> Result<()> {
+                                let c_start = chunk_elem_starts[c_idx];
+                                let mut seen = vec![false; n_targets];
+                                let mut hits = 0usize;
+                                chunked.decode_chunk_forest_from_spans(
+                                    c_idx,
+                                    &node_spans,
+                                    None,
+                                    |tb, raw_buf| {
+                                        let t_idx = tb.target_idx();
+                                        let dst = &mut *dsts[t_idx];
+                                        match tb {
+                                            TargetBinding::Direct { .. } => {
+                                                dst.copy_from_slice(raw_buf);
+                                            }
+                                            TargetBinding::DerivedRne { parsed, .. } => {
+                                                materialize_derived_chunk_into(
+                                                    raw_buf, c_start, parsed, dst,
+                                                );
+                                            }
+                                        }
+                                        if !std::mem::replace(&mut seen[t_idx], true) {
+                                            hits += 1;
+                                        }
+                                        Ok(())
+                                    },
+                                )?;
+                                if hits != n_targets {
+                                    return Err(ChronosError::CorruptBlock(
+                                        "missing target piece in forest trajectory".to_string(),
+                                    ));
+                                }
+                                Ok(())
+                            };
+
+                        if batch_end - batch_start > 1 {
                             (batch_start..batch_end)
                                 .into_par_iter()
-                                .map(decode_chunk_targets)
-                                .collect::<Result<Vec<_>>>()?
+                                .zip(per_chunk_dsts.into_par_iter())
+                                .try_for_each(decode_chunk_into)?;
                         } else {
-                            (batch_start..batch_end)
-                                .map(decode_chunk_targets)
-                                .collect::<Result<Vec<_>>>()?
-                        };
-                        for chunk_slots in batch_pieces {
-                            for (t_idx, piece) in chunk_slots.into_iter().enumerate() {
-                                run_bufs[t_idx].extend_from_slice(&piece);
+                            for pair in (batch_start..batch_end).zip(per_chunk_dsts) {
+                                decode_chunk_into(pair)?;
                             }
                         }
                     }

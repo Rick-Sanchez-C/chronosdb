@@ -2245,3 +2245,212 @@ use super::ingest::{partition_index_batches_with_target, TensorBatchMeta};
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn multihop_subkeyframe_skiptree_batch_span_trajectory_slice_and_average() {
+        use crate::block::{default_transform_mode, encode_block, EncodeConfig};
+        use crate::segment::CompactedSegmentWriter;
+        use crate::types::{Codec, DerivedRule, SegmentTierState, TransformMode, DEFAULT_CHUNK_ELEMS};
+
+        let dir = temp_dir("multihop_skiptree_batch_span");
+        // 40 chunks (39 * 65_536 + 1024 = 2_556_928 elems -> [4, 4994, 128] 3D shape;
+        // outer stride = 4994 * 128 = 639,232 elems >> 65,536 so N-D slicing across dim 0
+        // creates non-adjacent `contig_runs` separated by unselected gap chunks).
+        let blocks_3d = 4usize;
+        let rows = 4_994usize;
+        let cols = 128usize;
+        let n_elems = blocks_3d * rows * cols;
+        assert_eq!(n_elems.div_ceil(DEFAULT_CHUNK_ELEMS as usize), 40);
+
+        let mut cfg = SeriesConfig::default();
+        cfg.view.enabled = false;
+        cfg.max_chain_depth = 8;
+        let store = SeriesStore::create_with_schema(
+            &dir,
+            cfg,
+            &[
+                (
+                    "w".to_string(),
+                    TensorClass::Master,
+                    DType::F32,
+                    vec![blocks_3d as u64, rows as u64, cols as u64],
+                ),
+                (
+                    "w".to_string(),
+                    TensorClass::Derived,
+                    DType::BF16,
+                    vec![blocks_3d as u64, rows as u64, cols as u64],
+                ),
+            ],
+        )
+        .unwrap();
+        let mut manifest = store.manifest_snapshot();
+        drop(store);
+
+        // Build 6 steps forming a multi-hop branching Skip-Tree:
+        //   0: None (d=0)
+        //   2: SubKeyframe(ref=0, d=1)
+        //   3: SubPrev(ref=2, d=2)
+        //   4: SubKeyframe(ref=0, d=1)
+        //   6: SubKeyframe(ref=4, d=2)  <-- multi-hop SubKeyframe -> SubKeyframe!
+        //   7: SubPrev(ref=6, d=3)
+        let topo: &[(u64, PredMode, u8, u64)] = &[
+            (0, PredMode::None, 0, 0),
+            (2, PredMode::SubKeyframe, 1, 0),
+            (3, PredMode::SubPrev, 2, 2),
+            (4, PredMode::SubKeyframe, 1, 0),
+            (6, PredMode::SubKeyframe, 2, 4),
+            (7, PredMode::SubPrev, 3, 6),
+        ];
+
+        // Use pseudo-random mantissa bits so the 6 compressed blocks exceed `2 MiB` total,
+        // exercising the `nodes.len() >= 4 && est_bytes >= 2 MiB` parallel prefetch branch.
+        let mut base_f32 = Vec::with_capacity(n_elems);
+        let mut rng_state = 0xCAFE_BABE_1234_5678u64;
+        for i in 0..n_elems {
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let sign = ((rng_state >> 63) as u32) << 31;
+            let exp = (121u32 + ((i + (rng_state >> 48) as usize) % 6) as u32) << 23;
+            let mant = ((rng_state >> 16) as u32) & 0x007F_FFFF;
+            base_f32.push(f32::from_bits(sign | exp | mant));
+        }
+
+        let mut raw_master: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let mut raw_derived: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        for &(sid, _, _, _) in topo {
+            let mut m = Vec::with_capacity(n_elems * 4);
+            let mut d = Vec::with_capacity(n_elems * 2);
+            let mut step_rng = 0x9E37_79B9_7F4A_7C15u64 ^ sid;
+            for (i, &bval) in base_f32.iter().enumerate() {
+                step_rng = step_rng
+                    .wrapping_mul(2862933555777941757)
+                    .wrapping_add(3037000493);
+                let jitter = (((step_rng >> 40) as i32 - 8_388_608) as f32) * 1e-10;
+                let v = bval + (sid as f32) * 2.5e-4 + jitter;
+                let bits = v.to_bits();
+                m.extend_from_slice(&bits.to_le_bytes());
+                let mut bf = rne_f32_to_bf16(bits);
+                // Inject deterministic sparse RNE exception every 50,000 elements
+                if i % 50_000 == (sid as usize) {
+                    bf ^= 0x0001;
+                }
+                d.extend_from_slice(&bf.to_le_bytes());
+            }
+            raw_master.insert(sid, m);
+            raw_derived.insert(sid, d);
+        }
+
+        let mut seg_writer = CompactedSegmentWriter::create(&dir, 0).unwrap();
+        for &(sid, pmode, depth, ref_sid) in topo {
+            let mut ecfg = EncodeConfig::baseline(0, sid, TensorClass::Master, DType::F32, 3);
+            ecfg.pred_mode = pmode;
+            ecfg.chain_depth = depth;
+            ecfg.ref_step_id = ref_sid;
+            ecfg.transform_mode = default_transform_mode(DType::F32, pmode);
+            let ref_slice = if pmode == PredMode::None {
+                None
+            } else {
+                Some(raw_master[&ref_sid].as_slice())
+            };
+            let m_blk = encode_block(&raw_master[&sid], ref_slice, &ecfg, None).unwrap();
+            seg_writer
+                .write_block_bytes(sid, 0, TensorClass::Master, pmode, depth, ref_sid, &m_blk)
+                .unwrap();
+
+            let dcfg = EncodeConfig {
+                tensor_id: 1,
+                step_id: sid,
+                ref_step_id: 0,
+                block_version: 1,
+                tensor_class: TensorClass::Derived,
+                dtype: DType::BF16,
+                pred_mode: PredMode::None,
+                transform_mode: TransformMode::DerivedExceptions,
+                derived_rule: DerivedRule::RneBf16,
+                codec: Codec::None,
+                chain_depth: 0,
+                zstd_level: 0,
+                chunk_elems: DEFAULT_CHUNK_ELEMS,
+            };
+            let d_blk = encode_block(
+                &raw_derived[&sid],
+                Some(raw_master[&sid].as_slice()),
+                &dcfg,
+                None,
+            )
+            .unwrap();
+            seg_writer
+                .write_block_bytes(sid, 1, TensorClass::Derived, PredMode::None, 0, 0, &d_blk)
+                .unwrap();
+        }
+        let (meta, _) = seg_writer
+            .finish(0, 7, topo.len() as u32, crate::types::BATCH_ID_UNPARTITIONED, SegmentTierState::Full)
+            .unwrap();
+        manifest.segments.push(meta);
+        manifest.save_atomic(&dir).unwrap();
+
+        let reopened = SeriesStore::open(&dir, None).unwrap();
+        let rep = reopened.verify().unwrap();
+        assert_eq!(rep.n_steps, 6);
+        assert_eq!(rep.verified_blocks, 12);
+
+        // 1) Trajectory across both Master and Derived (exercises prefetch_batch_spans + direct in-place slice writes)
+        let sids: Vec<u64> = topo.iter().map(|t| t.0).collect();
+        let traj_m = reopened
+            .read_tensor_trajectory("w", TensorClass::Master, Some(&sids))
+            .unwrap();
+        let traj_d = reopened
+            .read_tensor_trajectory("w", TensorClass::Derived, Some(&sids))
+            .unwrap();
+        for ((sid_m, _, _, bytes_m), (sid_d, _, _, bytes_d)) in traj_m.iter().zip(traj_d.iter()) {
+            assert_eq!(&raw_master[sid_m], bytes_m);
+            assert_eq!(&raw_derived[sid_d], bytes_d);
+        }
+
+        // 2) 1D slice crossing chunks 1..=3 on leaf step 7
+        let (_, _, sl_m) = reopened
+            .read_tensor_slice(7, "w", TensorClass::Master, 70_000, 210_000)
+            .unwrap();
+        assert_eq!(&sl_m, &raw_master[&7][70_000 * 4..210_000 * 4]);
+        let (_, _, sl_d) = reopened
+            .read_tensor_slice(7, "w", TensorClass::Derived, 70_000, 210_000)
+            .unwrap();
+        assert_eq!(&sl_d, &raw_derived[&7][70_000 * 2..210_000 * 2]);
+
+        // 3) Sparse non-adjacent multi-run 3D N-D slice on leaf step 7:
+        //    `blocks [0..4) x rows [10..20) x cols [16..48)` selects 4 disjoint non-adjacent chunks
+        //    separated by ~9.75 unselected gap chunks (`contig_runs.len() == 4`).
+        let (_, nd_shape, nd_d) = reopened
+            .read_tensor_nd_slice(7, "w", TensorClass::Derived, &[0, 10, 16], &[4, 10, 32])
+            .unwrap();
+        assert_eq!(nd_shape, vec![4, 10, 32]);
+        let mut expected_nd = Vec::with_capacity(4 * 10 * 32 * 2);
+        for blk in 0..4 {
+            for r in 10..20 {
+                let base_elem = (blk * rows + r) * cols;
+                let b0 = (base_elem + 16) * 2;
+                let b1 = (base_elem + 48) * 2;
+                expected_nd.extend_from_slice(&raw_derived[&7][b0..b1]);
+            }
+        }
+        assert_eq!(nd_d, expected_nd);
+
+        // 4) Streaming average across leaves `[3, 7]` decodes each active ancestor strictly once per chunk (`6` nodes * `40` chunks = `240` chunk decodes)
+        let decode_counter = AtomicUsize::new(0);
+        let avg_out = dir.join("skiptree_avg.safetensors");
+        let avg_rep = reopened
+            .average_steps_to_safetensors_impl(
+                &[3, 7],
+                None,
+                TensorClass::Derived,
+                &avg_out,
+                Some(&decode_counter),
+            )
+            .unwrap();
+        assert_eq!(avg_rep.n_steps, 2);
+        assert_eq!(decode_counter.load(Ordering::Relaxed), 6 * 40);
+
+        let _ = fs::remove_dir_all(&dir);
+    }

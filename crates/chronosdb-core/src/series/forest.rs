@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crc32c::crc32c;
+use rayon::prelude::*;
 
 use crate::block::ParsedDiskBlock;
 use crate::derived::{rne_f32_to_bf16, rne_f32_to_fp16};
 use crate::error::{ChronosError, Result};
 use crate::segment::SegBlockEntry;
-use crate::types::{DType, DerivedRule, PredMode, TensorClass};
+use crate::types::{Codec, DType, DerivedRule, PredMode, TensorClass, TransformMode};
 use crate::wire::{BlockHeader, ByteCursor};
 
 use super::{SeriesState, StepLoc};
@@ -50,7 +51,36 @@ impl SeriesState {
             )));
         }
         if hdr.derived_rule == DerivedRule::None {
+            if hdr.transform_mode == TransformMode::DerivedExceptions {
+                return Err(ChronosError::CorruptBlock(
+                    "DerivedExceptions block missing derived_rule".to_string(),
+                ));
+            }
             return Ok(None);
+        }
+        if hdr.tensor_class != TensorClass::Derived
+            || hdr.pred_mode != PredMode::None
+            || hdr.transform_mode != TransformMode::DerivedExceptions
+            || hdr.codec != Codec::None
+            || hdr.flags != 0
+            || hdr.chain_depth != 0
+            || hdr.ref_step_id != 0
+            || hdr.n_chunks != 0
+            || hdr.chunk_elems != 0
+        {
+            return Err(ChronosError::CorruptBlock(
+                "invalid DERIVED_RNE BlockHeader invariants".to_string(),
+            ));
+        }
+        let rule_matches_dtype = matches!(
+            (hdr.derived_rule, expected_dtype),
+            (DerivedRule::RneBf16, DType::BF16) | (DerivedRule::RneFp16, DType::F16)
+        );
+        if !rule_matches_dtype {
+            return Err(ChronosError::CorruptBlock(format!(
+                "DERIVED_RNE rule {:?} incompatible with dtype {:?}",
+                hdr.derived_rule, expected_dtype
+            )));
         }
         let raw_derived = match raw_derived {
             Some(r) => r,
@@ -228,6 +258,22 @@ impl SeriesState {
                             } else {
                                 self.find_derived_master_entry(*sid, tensor_name)?
                             };
+                            let master_schema =
+                                self.manifest.tensor_by_id(master_tid).ok_or_else(|| {
+                                    ChronosError::CorruptBlock(format!(
+                                        "unknown Master tensor_id {master_tid}"
+                                    ))
+                                })?;
+                            if master_schema.dtype != DType::F32
+                                || master_schema.n_elems()? != target_elems
+                            {
+                                return Err(ChronosError::CorruptBlock(format!(
+                                    "DERIVED_RNE Master '{tensor_name}' schema ({:?}, {} elems) incompatible with Derived ({expected_elems} elems)",
+                                    master_schema.dtype,
+                                    master_schema.n_elems()?,
+                                    expected_elems = target_elems
+                                )));
+                            }
                             Some((master_tid, Arc::new(p)))
                         }
                         None => None,
@@ -488,6 +534,17 @@ fn collect_dfs_target_order(node_idx: usize, nodes: &[ForestNode<'_>], out: &mut
     }
 }
 
+/// Target compressed byte budget (`128 MiB`) per prefetched multi-node chunk batch.
+pub(super) const FOREST_BATCH_PREFETCH_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+/// Minimum chunk batch floor (`32` chunks = `8 MiB` raw `f32` per tensor) to amortize Rayon scheduling.
+const MIN_FOREST_BATCH_CHUNKS: usize = 32;
+
+/// Contiguous compressed byte span prefetched in a single `pread64` for one `ForestNode`.
+pub(super) struct NodeBatchSpan {
+    pub(super) raw: Vec<u8>,
+    pub(super) span_start: u64,
+}
+
 pub(super) enum TensorForestPlan<'a> {
     Empty {
         dtype: DType,
@@ -511,9 +568,80 @@ pub(super) enum TensorForestPlan<'a> {
 }
 
 impl TensorForestPlan<'_> {
-    pub(super) fn decode_chunk_forest<F>(
+    /// Computes an adaptive chunk batch size in `[min(32, n_chunks) ..= n_chunks]` so the
+    /// prefetched compressed spans across all `nodes` fit within `budget_bytes`.
+    pub(super) fn adaptive_batch_chunks(&self, budget_bytes: usize) -> usize {
+        let TensorForestPlan::Chunked {
+            chunk_elem_counts,
+            nodes,
+            ..
+        } = self
+        else {
+            return MIN_FOREST_BATCH_CHUNKS;
+        };
+        let n_chunks = chunk_elem_counts.len();
+        if n_chunks <= MIN_FOREST_BATCH_CHUNKS {
+            return n_chunks.max(1);
+        }
+        let mut total_comp_bytes: u64 = 0;
+        for node in nodes {
+            if let Ok((_, span_len)) = node.block.batch_compressed_span_bounds(0, n_chunks) {
+                total_comp_bytes = total_comp_bytes.saturating_add(span_len as u64);
+            }
+        }
+        let avg_comp_per_chunk =
+            usize::try_from((total_comp_bytes / (n_chunks as u64)).max(1)).unwrap_or(usize::MAX);
+        (budget_bytes / avg_comp_per_chunk).clamp(MIN_FOREST_BATCH_CHUNKS, n_chunks)
+    }
+
+    /// Prefetches `[batch_start..batch_end)` compressed plane spans across every `ForestNode`
+    /// using **1 contiguous `pread64` per node** prior to entering chunk-level Rayon loops.
+    /// When `nodes.len() >= 4` and total batch span `>= 2 MiB`, issues the per-node contiguous
+    /// `pread64`s concurrently (`QD = nodes.len()`) to saturate NVMe queue depth while keeping
+    /// total `pread64` syscalls at `1` per node per batch.
+    pub(super) fn prefetch_batch_spans(
+        &self,
+        batch_start: usize,
+        batch_end: usize,
+    ) -> Result<Vec<NodeBatchSpan>> {
+        let TensorForestPlan::Chunked { nodes, .. } = self else {
+            return Err(ChronosError::InvalidState(
+                "prefetch_batch_spans called on non-chunked plan".to_string(),
+            ));
+        };
+        let mut est_bytes: usize = 0;
+        if nodes.len() >= 4 {
+            for node in nodes {
+                if let Ok((_, len)) = node.block.batch_compressed_span_bounds(batch_start, batch_end)
+                {
+                    est_bytes = est_bytes.saturating_add(len);
+                }
+            }
+        }
+        if nodes.len() >= 4 && est_bytes >= 2 * 1024 * 1024 {
+            return nodes
+                .par_iter()
+                .map(|node| {
+                    let (raw, span_start) =
+                        node.block.read_chunk_batch_span(batch_start, batch_end)?;
+                    Ok(NodeBatchSpan { raw, span_start })
+                })
+                .collect();
+        }
+        let mut spans = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let (raw, span_start) = node.block.read_chunk_batch_span(batch_start, batch_end)?;
+            spans.push(NodeBatchSpan { raw, span_start });
+        }
+        Ok(spans)
+    }
+
+    /// Decodes chunk `c_idx` across the entire delta forest strictly in memory from `spans`
+    /// (`0` `pread64` syscalls inside Rayon worker threads).
+    pub(super) fn decode_chunk_forest_from_spans<F>(
         &self,
         c_idx: usize,
+        spans: &[NodeBatchSpan],
         decode_counter: Option<&AtomicUsize>,
         mut on_target: F,
     ) -> Result<()>
@@ -522,24 +650,45 @@ impl TensorForestPlan<'_> {
     {
         let TensorForestPlan::Chunked { nodes, roots, .. } = self else {
             return Err(ChronosError::InvalidState(
-                "decode_chunk_forest called on non-chunked plan".to_string(),
+                "decode_chunk_forest_from_spans called on non-chunked plan".to_string(),
             ));
         };
+        if spans.len() != nodes.len() {
+            return Err(ChronosError::InvalidState(format!(
+                "node batch span count {} != forest nodes {}",
+                spans.len(),
+                nodes.len()
+            )));
+        }
         for &root_idx in roots {
-            let buf = nodes[root_idx].block.decode_chunk(c_idx)?;
+            let rspan = &spans[root_idx];
+            let buf = nodes[root_idx].block.decode_chunk_from_batch_span(
+                c_idx,
+                &rspan.raw,
+                rspan.span_start,
+            )?;
             if let Some(c) = decode_counter {
                 c.fetch_add(1, Ordering::Relaxed);
             }
-            visit_forest_node(root_idx, buf, nodes, c_idx, decode_counter, &mut on_target)?;
+            visit_forest_node_from_spans(
+                root_idx,
+                buf,
+                nodes,
+                spans,
+                c_idx,
+                decode_counter,
+                &mut on_target,
+            )?;
         }
         Ok(())
     }
 }
 
-fn visit_forest_node<F>(
+fn visit_forest_node_from_spans<F>(
     node_idx: usize,
     mut buf: Vec<u8>,
     nodes: &[ForestNode<'_>],
+    spans: &[NodeBatchSpan],
     c_idx: usize,
     decode_counter: Option<&AtomicUsize>,
     on_target: &mut F,
@@ -557,43 +706,74 @@ where
     }
     for &child_idx in &node.children[..n_children - 1] {
         let mut child_buf = buf.clone();
-        nodes[child_idx].block.decode_chunk_in_place(c_idx, &mut child_buf)?;
+        let cspan = &spans[child_idx];
+        nodes[child_idx].block.decode_chunk_in_place_from_batch_span(
+            c_idx,
+            &cspan.raw,
+            cspan.span_start,
+            &mut child_buf,
+        )?;
         if let Some(c) = decode_counter {
             c.fetch_add(1, Ordering::Relaxed);
         }
-        visit_forest_node(child_idx, child_buf, nodes, c_idx, decode_counter, on_target)?;
+        visit_forest_node_from_spans(
+            child_idx,
+            child_buf,
+            nodes,
+            spans,
+            c_idx,
+            decode_counter,
+            on_target,
+        )?;
     }
     let last_child = node.children[n_children - 1];
-    nodes[last_child].block.decode_chunk_in_place(c_idx, &mut buf)?;
+    let lspan = &spans[last_child];
+    nodes[last_child].block.decode_chunk_in_place_from_batch_span(
+        c_idx,
+        &lspan.raw,
+        lspan.span_start,
+        &mut buf,
+    )?;
     if let Some(c) = decode_counter {
         c.fetch_add(1, Ordering::Relaxed);
     }
-    visit_forest_node(last_child, buf, nodes, c_idx, decode_counter, on_target)
+    visit_forest_node_from_spans(last_child, buf, nodes, spans, c_idx, decode_counter, on_target)
 }
 
-pub(super) fn materialize_derived_slice_bytes(
+pub(super) fn materialize_derived_slice_into(
     master_chunk: &[u8],
     c_start: u64,
     slice_start: u64,
     slice_end: u64,
     parsed: &DerivedRneParsed,
-) -> Vec<u8> {
+    out: &mut [u8],
+) {
     let local_start = (slice_start - c_start) as usize;
     let local_end = (slice_end - c_start) as usize;
     let n_elems = local_end - local_start;
+    debug_assert_eq!(out.len(), n_elems * 2);
     let master_slice = &master_chunk[local_start * 4..local_end * 4];
-    let mut out = Vec::with_capacity(n_elems * 2);
     match parsed.rule {
         DerivedRule::RneBf16 => {
-            for &m in master_slice.as_chunks::<4>().0 {
+            for (dst, &m) in out
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(master_slice.as_chunks::<4>().0)
+            {
                 let m_bits = u32::from_le_bytes(m);
-                out.extend_from_slice(&rne_f32_to_bf16(m_bits).to_le_bytes());
+                *dst = rne_f32_to_bf16(m_bits).to_le_bytes();
             }
         }
         DerivedRule::RneFp16 => {
-            for &m in master_slice.as_chunks::<4>().0 {
+            for (dst, &m) in out
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(master_slice.as_chunks::<4>().0)
+            {
                 let m_bits = u32::from_le_bytes(m);
-                out.extend_from_slice(&rne_f32_to_fp16(m_bits).to_le_bytes());
+                *dst = rne_f32_to_fp16(m_bits).to_le_bytes();
             }
         }
         DerivedRule::None => unreachable!("validated in parse_derived_rne_block"),
@@ -605,7 +785,29 @@ pub(super) fn materialize_derived_slice_bytes(
         out[rel..rel + 2].copy_from_slice(&e_bits.to_le_bytes());
         exc_pos += 1;
     }
+}
+
+pub(super) fn materialize_derived_slice_bytes(
+    master_chunk: &[u8],
+    c_start: u64,
+    slice_start: u64,
+    slice_end: u64,
+    parsed: &DerivedRneParsed,
+) -> Vec<u8> {
+    let n_elems = (slice_end - slice_start) as usize;
+    let mut out = vec![0u8; n_elems * 2];
+    materialize_derived_slice_into(master_chunk, c_start, slice_start, slice_end, parsed, &mut out);
     out
+}
+
+pub(super) fn materialize_derived_chunk_into(
+    master_chunk: &[u8],
+    c_start: u64,
+    parsed: &DerivedRneParsed,
+    out: &mut [u8],
+) {
+    let c_end = c_start + (master_chunk.len() / 4) as u64;
+    materialize_derived_slice_into(master_chunk, c_start, c_start, c_end, parsed, out);
 }
 
 pub(super) fn materialize_derived_chunk_bytes(
@@ -613,6 +815,7 @@ pub(super) fn materialize_derived_chunk_bytes(
     c_start: u64,
     parsed: &DerivedRneParsed,
 ) -> Vec<u8> {
-    let c_end = c_start + (master_chunk.len() / 4) as u64;
-    materialize_derived_slice_bytes(master_chunk, c_start, c_start, c_end, parsed)
+    let mut out = vec![0u8; (master_chunk.len() / 4) * 2];
+    materialize_derived_chunk_into(master_chunk, c_start, parsed, &mut out);
+    out
 }
