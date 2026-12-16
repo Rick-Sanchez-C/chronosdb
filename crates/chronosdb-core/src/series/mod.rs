@@ -5,6 +5,7 @@ mod cache;
 mod forest;
 mod ingest;
 mod metrics;
+mod optimize;
 mod prune;
 mod read;
 #[cfg(test)]
@@ -12,6 +13,12 @@ mod tests;
 
 pub use ingest::{BatchTensorProvider, FileRangeSpec, MultiFileRangeSpec, TensorBatchMeta};
 pub use metrics::StoreMetrics;
+pub use optimize::{
+    OfflineStepInput, OfflineTensorEntry, OfflineTensorSource, OptimizeConfig, OptimizePreset,
+    OptimizeReport, DEFAULT_OPTIMIZE_MAX_DEPTH, DEFAULT_OPTIMIZE_MAX_EPOCH_STEPS,
+    DEFAULT_OPTIMIZE_MAX_OPEN_FDS, DEFAULT_OPTIMIZE_MAX_READ_AMP, DEFAULT_OPTIMIZE_STRIPE_BYTES,
+    DEFAULT_OPTIMIZE_STRIPE_THRESHOLD_BYTES,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -936,6 +943,11 @@ fn cleanup_temp_and_orphan_files(
         let fname = entry.file_name();
         let name = fname.to_string_lossy();
         let path = entry.path();
+        if path.is_dir() && name.starts_with(".optimize_tmp_") {
+            fs::remove_dir_all(&path)?;
+            cleaned += 1;
+            continue;
+        }
         if !path.is_file() {
             continue;
         }

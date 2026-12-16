@@ -898,12 +898,22 @@ pub(crate) struct CompactedSegmentWriter {
     segment_id: u32,
     seg_path: PathBuf,
     tmp_path: PathBuf,
-    writer: BufWriter<File>,
+    writer: Option<BufWriter<File>>,
     table: SegmentIndexTable,
     cursor: u64,
     stage: usize,
     sec_start: u64,
     scratch: Vec<u8>,
+    finished: bool,
+}
+
+impl Drop for CompactedSegmentWriter {
+    fn drop(&mut self) {
+        drop(self.writer.take());
+        if !self.finished {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 impl CompactedSegmentWriter {
@@ -919,12 +929,13 @@ impl CompactedSegmentWriter {
             segment_id,
             seg_path,
             tmp_path,
-            writer,
+            writer: Some(writer),
             table: SegmentIndexTable::default(),
             cursor: 0,
             stage: SEC_SUMMARY,
             sec_start: 0,
             scratch: vec![0u8; IO_CHUNK_BYTES],
+            finished: false,
         })
     }
 
@@ -945,7 +956,8 @@ impl CompactedSegmentWriter {
 
     pub(crate) fn copy_summary(&mut self, src: &File, entry: &SegSummaryEntry) -> Result<()> {
         self.advance_stage(SEC_SUMMARY)?;
-        copy_file_slice(src, entry.file_offset, entry.total_len, &mut self.writer, &mut self.scratch)?;
+        let w = self.writer.as_mut().expect("CompactedSegmentWriter active");
+        copy_file_slice(src, entry.file_offset, entry.total_len, w, &mut self.scratch)?;
         self.table.summaries.push(SegSummaryEntry {
             step_id: entry.step_id,
             tensor_id: entry.tensor_id,
@@ -958,7 +970,8 @@ impl CompactedSegmentWriter {
 
     pub(crate) fn copy_view(&mut self, src: &File, entry: &SegViewEntry) -> Result<()> {
         self.advance_stage(SEC_VIEW)?;
-        copy_file_slice(src, entry.file_offset, entry.total_len, &mut self.writer, &mut self.scratch)?;
+        let w = self.writer.as_mut().expect("CompactedSegmentWriter active");
+        copy_file_slice(src, entry.file_offset, entry.total_len, w, &mut self.scratch)?;
         self.table.views.push(SegViewEntry {
             step_id: entry.step_id,
             tensor_id: entry.tensor_id,
@@ -979,7 +992,10 @@ impl CompactedSegmentWriter {
     ) -> Result<()> {
         self.advance_stage(SEC_VIEW)?;
         let len = bytes.len() as u64;
-        self.writer.write_all(bytes)?;
+        self.writer
+            .as_mut()
+            .expect("CompactedSegmentWriter active")
+            .write_all(bytes)?;
         self.table.views.push(SegViewEntry {
             step_id,
             tensor_id,
@@ -998,7 +1014,8 @@ impl CompactedSegmentWriter {
             SEC_OPTIMIZER
         };
         self.advance_stage(target_sec)?;
-        copy_file_slice(src, entry.file_offset, entry.total_len, &mut self.writer, &mut self.scratch)?;
+        let w = self.writer.as_mut().expect("CompactedSegmentWriter active");
+        copy_file_slice(src, entry.file_offset, entry.total_len, w, &mut self.scratch)?;
         self.table.blocks.push(SegBlockEntry {
             step_id: entry.step_id,
             tensor_id: entry.tensor_id,
@@ -1031,7 +1048,10 @@ impl CompactedSegmentWriter {
         };
         self.advance_stage(target_sec)?;
         let len = bytes.len() as u64;
-        self.writer.write_all(bytes)?;
+        self.writer
+            .as_mut()
+            .expect("CompactedSegmentWriter active")
+            .write_all(bytes)?;
         self.table.blocks.push(SegBlockEntry {
             step_id,
             tensor_id,
@@ -1048,7 +1068,8 @@ impl CompactedSegmentWriter {
 
     pub(crate) fn copy_small(&mut self, src: &File, entry: &SegSmallEntry) -> Result<()> {
         self.advance_stage(SEC_SMALL)?;
-        copy_file_slice(src, entry.file_offset, entry.total_len, &mut self.writer, &mut self.scratch)?;
+        let w = self.writer.as_mut().expect("CompactedSegmentWriter active");
+        copy_file_slice(src, entry.file_offset, entry.total_len, w, &mut self.scratch)?;
         self.table.smalls.push(SegSmallEntry {
             step_id: entry.step_id,
             name: entry.name.clone(),
@@ -1059,7 +1080,6 @@ impl CompactedSegmentWriter {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(crate) fn copy_file_range(
         &mut self,
         target_sec: usize,
@@ -1069,22 +1089,20 @@ impl CompactedSegmentWriter {
     ) -> Result<u64> {
         self.advance_stage(target_sec)?;
         let out_off = self.cursor;
-        copy_file_slice(src, src_offset, len, &mut self.writer, &mut self.scratch)?;
+        let w = self.writer.as_mut().expect("CompactedSegmentWriter active");
+        copy_file_slice(src, src_offset, len, w, &mut self.scratch)?;
         self.cursor += len;
         Ok(out_off)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn push_summary_entry(&mut self, entry: SegSummaryEntry) {
         self.table.summaries.push(entry);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn push_block_entry(&mut self, entry: SegBlockEntry) {
         self.table.blocks.push(entry);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn push_view_entry(&mut self, entry: SegViewEntry) {
         self.table.views.push(entry);
     }
@@ -1094,11 +1112,13 @@ impl CompactedSegmentWriter {
         self.table.smalls.push(entry);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn write_small_bytes(&mut self, step_id: u64, name: String, bytes: &[u8]) -> Result<()> {
         self.advance_stage(SEC_SMALL)?;
         let len = bytes.len() as u64;
-        self.writer.write_all(bytes)?;
+        self.writer
+            .as_mut()
+            .expect("CompactedSegmentWriter active")
+            .write_all(bytes)?;
         self.table.smalls.push(SegSmallEntry {
             step_id,
             name,
@@ -1128,22 +1148,23 @@ impl CompactedSegmentWriter {
             .smalls
             .sort_by(|a, b| a.step_id.cmp(&b.step_id).then_with(|| a.name.cmp(&b.name)));
 
+        let mut writer = self.writer.take().expect("CompactedSegmentWriter active");
         let file_len = write_index_and_footer(
-            &mut self.writer,
+            &mut writer,
             &self.table,
             self.segment_id,
             self.cursor,
             first_step,
             last_step,
         )?;
-        let inner = self
-            .writer
+        let inner = writer
             .into_inner()
             .map_err(|e| ChronosError::Io(e.into_error()))?;
         inner.sync_all()?;
         drop(inner);
 
         fs::rename(&self.tmp_path, &self.seg_path)?;
+        self.finished = true;
         sync_dir(&self.dir);
 
         let n_records = (self.table.summaries.len()
@@ -1184,13 +1205,23 @@ pub struct StreamingSegmentWriter {
     step_id: u64,
     seg_path: PathBuf,
     tmp_path: PathBuf,
-    writer: BufWriter<File>,
+    writer: Option<BufWriter<File>>,
     table: SegmentIndexTable,
     reserved_summary_slots: usize,
     summary_reserved_bytes: u64,
     cursor: u64,
     stage: StreamSectionStage,
     sec_start: u64,
+    finished: bool,
+}
+
+impl Drop for StreamingSegmentWriter {
+    fn drop(&mut self) {
+        drop(self.writer.take());
+        if !self.finished {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 impl StreamingSegmentWriter {
@@ -1228,13 +1259,14 @@ impl StreamingSegmentWriter {
             step_id,
             seg_path,
             tmp_path,
-            writer,
+            writer: Some(writer),
             table,
             reserved_summary_slots: n_summary_slots,
             summary_reserved_bytes,
             cursor: summary_reserved_bytes,
             stage: StreamSectionStage::Weights,
             sec_start: summary_reserved_bytes,
+            finished: false,
         })
     }
 
@@ -1263,7 +1295,10 @@ impl StreamingSegmentWriter {
     pub fn write_view(&mut self, tensor_id: u32, ref_step_id: u64, bytes: &[u8]) -> Result<()> {
         self.advance_stage(StreamSectionStage::View)?;
         let len = bytes.len() as u64;
-        self.writer.write_all(bytes)?;
+        self.writer
+            .as_mut()
+            .expect("StreamingSegmentWriter active")
+            .write_all(bytes)?;
         self.table.views.push(SegViewEntry {
             step_id: self.step_id,
             tensor_id,
@@ -1292,7 +1327,10 @@ impl StreamingSegmentWriter {
         }
         self.advance_stage(StreamSectionStage::Weights)?;
         let len = bytes.len() as u64;
-        self.writer.write_all(bytes)?;
+        self.writer
+            .as_mut()
+            .expect("StreamingSegmentWriter active")
+            .write_all(bytes)?;
         self.table.blocks.push(SegBlockEntry {
             step_id: self.step_id,
             tensor_id,
@@ -1324,7 +1362,10 @@ impl StreamingSegmentWriter {
         }
         self.advance_stage(StreamSectionStage::Optimizer)?;
         let len = bytes.len() as u64;
-        self.writer.write_all(bytes)?;
+        self.writer
+            .as_mut()
+            .expect("StreamingSegmentWriter active")
+            .write_all(bytes)?;
         self.table.blocks.push(SegBlockEntry {
             step_id: self.step_id,
             tensor_id,
@@ -1343,7 +1384,10 @@ impl StreamingSegmentWriter {
     pub fn write_small(&mut self, name: String, bytes: &[u8]) -> Result<()> {
         self.advance_stage(StreamSectionStage::Small)?;
         let len = bytes.len() as u64;
-        self.writer.write_all(bytes)?;
+        self.writer
+            .as_mut()
+            .expect("StreamingSegmentWriter active")
+            .write_all(bytes)?;
         self.table.smalls.push(SegSmallEntry {
             step_id: self.step_id,
             name,
@@ -1429,13 +1473,13 @@ impl StreamingSegmentWriter {
             last_step: self.step_id,
             footer_crc: 0,
         };
-        self.writer.write_all(&comp_index)?;
-        self.writer.write_all(&footer.encode())?;
-        self.writer.flush()?;
+        let mut writer = self.writer.take().expect("StreamingSegmentWriter active");
+        writer.write_all(&comp_index)?;
+        writer.write_all(&footer.encode())?;
+        writer.flush()?;
         let file_len = self.cursor + comp_index.len() as u64 + SEG_FOOTER_LEN_V2 as u64;
 
-        let inner = self
-            .writer
+        let inner = writer
             .into_inner()
             .map_err(|e| ChronosError::Io(e.into_error()))?;
         if !summary_buf.is_empty() {
@@ -1445,6 +1489,7 @@ impl StreamingSegmentWriter {
         drop(inner);
 
         fs::rename(&self.tmp_path, &self.seg_path)?;
+        self.finished = true;
         sync_dir(&self.dir);
 
         let n_records = (self.table.summaries.len()

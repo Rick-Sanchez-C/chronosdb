@@ -374,12 +374,137 @@ pub fn compute_q(w: &[f32], tau: f32) -> Result<f32> {
             finite_count += 1;
         }
     }
+    compute_q_from_stats(sq_sum, finite_count, tau)
+}
+
+/// Computes `(finite_sq_sum, finite_count)` over raw float bytes without retaining the decoded `Vec<f32>`.
+pub(crate) fn view_finite_sq_and_count(w_raw: &[u8], w_dtype: DType) -> Result<(f64, usize)> {
+    let w_f32 = raw_floats_to_f32(w_raw, w_dtype)?;
+    let mut sq_sum = 0.0_f64;
+    let mut finite_count = 0usize;
+    for val in w_f32 {
+        if val.is_finite() {
+            let d = val as f64;
+            sq_sum += d * d;
+            finite_count += 1;
+        }
+    }
+    Ok((sq_sum, finite_count))
+}
+
+/// Finalizes global `q_t` from stripe-accumulated `(finite_sq_sum, finite_count)` (`VW-01`).
+pub(crate) fn compute_q_from_stats(sq_sum: f64, finite_count: usize, tau: f32) -> Result<f32> {
+    if !tau.is_finite() || tau <= 0.0 {
+        return Err(ChronosError::InvalidState(format!(
+            "tau must be finite and > 0, got {tau}"
+        )));
+    }
     let rms = if finite_count == 0 {
         0.0_f64
     } else {
         (sq_sum / (finite_count as f64)).sqrt()
     };
     Ok(((tau as f64) * rms).max(f32::MIN_POSITIVE as f64) as f32)
+}
+
+pub(crate) type EncodedViewStripe = (Vec<ViewBlockEntry>, Vec<u8>, u32, Vec<f32>);
+
+/// Encodes a `cfg.block_elems`-aligned horizontal stripe of `CKVW` blocks using a precomputed global `q`,
+/// returning `(entries, concatenated_block_payloads, payload_crc32c, w_hat_stripe)` so `> 256 MiB` tensors
+/// stream `SEC_VIEW` in bounded `64 MiB` stripes with bit-identical wire output to [`encode_view_unit`].
+pub(crate) fn encode_view_stripe_blocks(
+    w_raw_stripe: &[u8],
+    w_dtype: DType,
+    prev_w_hat_stripe: Option<&[f32]>,
+    q: f32,
+    cfg: &ViewConfig,
+) -> Result<EncodedViewStripe> {
+    cfg.validate()?;
+    let w_f32 = raw_floats_to_f32(w_raw_stripe, w_dtype)?;
+    let n_elems_usize = w_f32.len();
+    if let Some(p) = prev_w_hat_stripe {
+        if p.len() != n_elems_usize {
+            return Err(ChronosError::CorruptBlock(format!(
+                "prev_w_hat_stripe len {} != w_stripe len {n_elems_usize}",
+                p.len()
+            )));
+        }
+    }
+    if n_elems_usize == 0 {
+        return Ok((Vec::new(), Vec::new(), 0, Vec::new()));
+    }
+    let block_elems = cfg.block_elems as usize;
+    let ranges: Vec<(usize, usize)> = (0..n_elems_usize)
+        .step_by(block_elems)
+        .map(|s| (s, s.saturating_add(block_elems).min(n_elems_usize)))
+        .collect();
+
+    let encoded_blocks: Vec<(ViewBlockEntry, Vec<u8>, Vec<f32>)> = ranges
+        .par_iter()
+        .map(|&(start, end)| {
+            let w_blk = &w_f32[start..end];
+            let p_blk = prev_w_hat_stripe.map(|p| &p[start..end]);
+
+            let k_intra_opt = try_quantize_k(w_blk, None, q);
+            let k_delta_opt = p_blk.and_then(|pb| try_quantize_k(w_blk, Some(pb), q));
+
+            let (mode, n_active_planes, block_payload, w_hat_blk) =
+                match (k_intra_opt, k_delta_opt) {
+                    (Some(k_i), Some(k_d)) => {
+                        let cost_i = estimate_zstd_byteplane_cost(&k_i);
+                        let cost_d = estimate_zstd_byteplane_cost(&k_d);
+                        if cost_d < cost_i {
+                            let (np_d, pay_d) = encode_zstd_byteplanes(&k_d, cfg.zstd_level)?;
+                            let wh = reconstruct(p_blk, &k_d, q)?;
+                            (ViewBlockMode::Delta, np_d, pay_d, wh)
+                        } else {
+                            let (np_i, pay_i) = encode_zstd_byteplanes(&k_i, cfg.zstd_level)?;
+                            let wh = reconstruct(None, &k_i, q)?;
+                            (ViewBlockMode::Intra, np_i, pay_i, wh)
+                        }
+                    }
+                    (Some(k_i), None) => {
+                        let (np_i, pay_i) = encode_zstd_byteplanes(&k_i, cfg.zstd_level)?;
+                        let wh = reconstruct(None, &k_i, q)?;
+                        (ViewBlockMode::Intra, np_i, pay_i, wh)
+                    }
+                    (None, Some(k_d)) => {
+                        let (np_d, pay_d) = encode_zstd_byteplanes(&k_d, cfg.zstd_level)?;
+                        let wh = reconstruct(p_blk, &k_d, q)?;
+                        (ViewBlockMode::Delta, np_d, pay_d, wh)
+                    }
+                    (None, None) => {
+                        let raw_bytes = f32_slice_to_le_bytes(w_blk);
+                        (ViewBlockMode::Raw, 0u8, raw_bytes, w_blk.to_vec())
+                    }
+                };
+
+            let w_hat_bytes = f32_slice_to_le_bytes(&w_hat_blk);
+            let hash = xxh3_64(&w_hat_bytes);
+            let data_len = u32::try_from(block_payload.len()).map_err(|_| {
+                ChronosError::CorruptBlock("view block payload overflows u32".to_string())
+            })?;
+            let entry = ViewBlockEntry {
+                mode,
+                n_active_planes,
+                data_len,
+                xxh3_64: hash,
+            };
+            Ok((entry, block_payload, w_hat_blk))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let total_payload: usize = encoded_blocks.iter().map(|(_, p, _)| p.len()).sum();
+    let mut entries = Vec::with_capacity(encoded_blocks.len());
+    let mut payloads = Vec::with_capacity(total_payload);
+    let mut w_hat_out = Vec::with_capacity(n_elems_usize);
+    for (entry, block_payload, w_hat_blk) in encoded_blocks {
+        entries.push(entry);
+        payloads.extend_from_slice(&block_payload);
+        w_hat_out.extend_from_slice(&w_hat_blk);
+    }
+    let stripe_crc = crc32c(&payloads);
+    Ok((entries, payloads, stripe_crc, w_hat_out))
 }
 
 /// Shared closed-loop reconstruction function used identically by encoder and decoder (`VW-02`).

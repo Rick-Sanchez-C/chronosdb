@@ -86,13 +86,17 @@ pub use segment::{
 };
 pub use series::{
     AverageReport, BatchTensorProvider, CacheBudget, ConfigWarning, ConfigWarningKind,
-    FileRangeSpec, MultiFileRangeSpec, PruneReport, RecoveryReport, SeriesConfig, SeriesStore,
-    SharedTensorInput, StepData, StorageBreakdown, StoreMetrics, TensorBatchMeta, TensorBytes,
-    TensorInput, VerifyReport, ViewOutput, WarningSeverity, DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES,
-    DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT, DEFAULT_ASYNC_STAGING_POOL_BYTES,
-    DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF, DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES,
-    DEFAULT_MAX_EXACT_PREV_CACHE_BYTES, DEFAULT_MAX_KEYFRAME_SPAN, DEFAULT_MAX_VIEW_CACHE_BYTES,
-    DEFAULT_MIN_DELTA_SAVINGS_PCT, DEFAULT_SEGMENT_MAX_BYTES,
+    FileRangeSpec, MultiFileRangeSpec, OfflineStepInput, OfflineTensorEntry, OfflineTensorSource,
+    OptimizeConfig, OptimizePreset, OptimizeReport, PruneReport, RecoveryReport, SeriesConfig,
+    SeriesStore, SharedTensorInput, StepData, StorageBreakdown, StoreMetrics, TensorBatchMeta,
+    TensorBytes, TensorInput, VerifyReport, ViewOutput, WarningSeverity,
+    DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES, DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT,
+    DEFAULT_ASYNC_STAGING_POOL_BYTES, DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF,
+    DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES, DEFAULT_MAX_EXACT_PREV_CACHE_BYTES,
+    DEFAULT_MAX_KEYFRAME_SPAN, DEFAULT_MAX_VIEW_CACHE_BYTES, DEFAULT_MIN_DELTA_SAVINGS_PCT,
+    DEFAULT_OPTIMIZE_MAX_DEPTH, DEFAULT_OPTIMIZE_MAX_EPOCH_STEPS, DEFAULT_OPTIMIZE_MAX_OPEN_FDS,
+    DEFAULT_OPTIMIZE_MAX_READ_AMP, DEFAULT_OPTIMIZE_STRIPE_BYTES,
+    DEFAULT_OPTIMIZE_STRIPE_THRESHOLD_BYTES, DEFAULT_SEGMENT_MAX_BYTES,
 };
 pub use sysmem::{
     auto_exact_cache_budget, available_host_ram_bytes, available_ram_per_rank_bytes,

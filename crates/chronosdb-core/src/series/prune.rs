@@ -49,7 +49,12 @@ impl SeriesStore {
             })?;
             for &sid in &keep_set {
                 if !st.step_to_loc.contains_key(&sid) {
-                    return Err(st.missing_restorable_step_err(sid));
+                    if st.analytics_only_locs.contains_key(&sid) {
+                        return Err(st.missing_restorable_step_err(sid));
+                    }
+                    return Err(ChronosError::InvalidState(format!(
+                        "prune_steps: step_id {sid} does not exist in series"
+                    )));
                 }
             }
             if keep_set.len() == st.step_to_loc.len() {
