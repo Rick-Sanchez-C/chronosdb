@@ -256,13 +256,30 @@ def _resolve_megatron_step_id(
     series_root: Path,
     checkpoint_dir: str | PathLike[str],
     explicit_step_id: int | Literal["latest"] | None,
+    *,
+    open_recover: bool = False,
 ) -> int:
     if explicit_step_id is not None:
-        return resolve_step_id(series_root, explicit_step_id, marker_filename=MEGATRON_META_FILENAME)
+        return resolve_step_id(
+            series_root,
+            explicit_step_id,
+            marker_filename=MEGATRON_META_FILENAME,
+            open_recover=open_recover,
+        )
     inferred = _infer_step_id_from_dir(checkpoint_dir)
     if (step_dir(series_root, inferred) / MEGATRON_META_FILENAME).is_file():
-        return inferred
-    return resolve_step_id(series_root, "latest", marker_filename=MEGATRON_META_FILENAME)
+        return resolve_step_id(
+            series_root,
+            inferred,
+            marker_filename=MEGATRON_META_FILENAME,
+            open_recover=open_recover,
+        )
+    return resolve_step_id(
+        series_root,
+        "latest",
+        marker_filename=MEGATRON_META_FILENAME,
+        open_recover=open_recover,
+    )
 
 
 class ChronosSaveShardedStrategy:
@@ -667,7 +684,12 @@ class ChronosLoadShardedStrategy:
         self._open_recover = bool(open_recover)
 
     def _read_megatron_meta(self, checkpoint_dir: str | PathLike[str]) -> tuple[int, dict[str, Any]]:
-        sid = _resolve_megatron_step_id(self.series_root, checkpoint_dir, self._requested_step_id)
+        sid = _resolve_megatron_step_id(
+            self.series_root,
+            checkpoint_dir,
+            self._requested_step_id,
+            open_recover=self._open_recover,
+        )
         meta_path = step_dir(self.series_root, sid) / MEGATRON_META_FILENAME
         return sid, json.loads(meta_path.read_text(encoding="utf-8"))
 
@@ -812,8 +834,18 @@ class ChronosLoadShardedStrategy:
                     store.close()
 
 
-def list_megatron_steps(series_root: str | PathLike[str]) -> list[int]:
-    return list_committed_steps(series_root, marker_filename=MEGATRON_META_FILENAME)
+def list_megatron_steps(
+    series_root: str | PathLike[str],
+    *,
+    include_analytics_only: bool = False,
+    open_recover: bool = False,
+) -> list[int]:
+    return list_committed_steps(
+        series_root,
+        marker_filename=MEGATRON_META_FILENAME,
+        include_analytics_only=include_analytics_only,
+        open_recover=open_recover,
+    )
 
 
 def _dtype_itemsize_from_str(dt_str: str) -> int:

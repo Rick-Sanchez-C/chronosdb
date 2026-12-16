@@ -85,11 +85,12 @@ pub use segment::{
     SEG_BLOCK_ENTRY_LEN, SEG_FOOTER_LEN_V2, SEG_SUMMARY_ENTRY_LEN, SEG_VIEW_ENTRY_LEN,
 };
 pub use series::{
-    AverageReport, BatchTensorProvider, CacheBudget, ConfigWarning, ConfigWarningKind,
-    FileRangeSpec, MultiFileRangeSpec, OfflineStepInput, OfflineTensorEntry, OfflineTensorSource,
-    OptimizeConfig, OptimizePreset, OptimizeReport, PruneReport, RecoveryReport, SeriesConfig,
-    SeriesStore, SharedTensorInput, StepData, StorageBreakdown, StoreMetrics, TensorBatchMeta,
-    TensorBytes, TensorInput, VerifyReport, ViewOutput, WarningSeverity,
+    AverageReport, BatchPolicySnapshot, BatchTensorProvider, CacheBudget, ConfigWarning,
+    ConfigWarningKind, FileRangeSpec, MultiFileRangeSpec, OfflineStepInput, OfflineTensorEntry,
+    OfflineTensorSource, OptimizeConfig, OptimizePreset, OptimizeReport, PruneReport,
+    RecoveryReport, SeriesConfig, SeriesStore, SharedTensorInput, StepData, StorageBreakdown,
+    StoreMetrics, TensorBatchMeta, TensorBytes, TensorInput, VerifyReport, ViewOutput,
+    WarningSeverity,
     DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES, DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT,
     DEFAULT_ASYNC_STAGING_POOL_BYTES, DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF,
     DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES, DEFAULT_MAX_EXACT_PREV_CACHE_BYTES,

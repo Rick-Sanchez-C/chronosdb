@@ -2869,6 +2869,24 @@ impl SeriesStore {
                 "auto_prune_keep_steps must be >= 1 when enabled".to_string(),
             ));
         }
+        if series_config.max_chain_depth == 0 || series_config.max_chain_depth > MAX_CHAIN_DEPTH {
+            return Err(ChronosError::InvalidState(format!(
+                "max_chain_depth {} must be in 1..={MAX_CHAIN_DEPTH}",
+                series_config.max_chain_depth
+            )));
+        }
+        if series_config.m_max_chain_depth > MAX_CHAIN_DEPTH {
+            return Err(ChronosError::InvalidState(format!(
+                "m_max_chain_depth {} exceeds MAX_CHAIN_DEPTH={MAX_CHAIN_DEPTH}",
+                series_config.m_max_chain_depth
+            )));
+        }
+        if series_config.async_staging_min_avail_pct > 95 {
+            return Err(ChronosError::InvalidState(format!(
+                "async_staging_min_avail_pct {} exceeds max 95",
+                series_config.async_staging_min_avail_pct
+            )));
+        }
         series_config.view.validate()?;
         if SeriesManifest::manifest_path(dir).exists() {
             return Err(ChronosError::InvalidState(format!(

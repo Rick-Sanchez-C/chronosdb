@@ -13,6 +13,9 @@
 - If `ViewUnit` (`CKVW`) views are not needed, pass `view=ViewConfig(enabled=False)` to eliminate `View` encoding CPU/RAM and silence `view_enabled_for_low_precision` / `view_cache_undersized`.
 - Keep `async_staging_pressure_relief=True` (default) when using `async_staging_pool_bytes > 0` so idle staging buffers are shed automatically if available RAM drops below `2 GiB` or `15%`.
 
+> [!WARNING]
+> **`delta_batch_steps_too_small` (`delta_batch_steps < 4`):** If you see `[delta_batch_steps_too_small]` in warnings or `store.diagnostics()`, increase `delta_batch_steps` to at least `8`–`32` (default `16`). Values `< 4` force a `1/B` (`33%–100%`) keyframe floor across all tensors and views and flush `wal.log` to a new `.seg` file at every batch boundary, causing severe NVMe write amplification and `fsync` stalls.
+
 ---
 
 ### Recovering After `SIGKILL`, Node Preemption, or OOM Kill
@@ -36,8 +39,8 @@ print(recovery)
 | Exception | Likely Cause | Action |
 | :--- | :--- | :--- |
 | `ChronosCorruptionError` | Disk bit-rot, manual file truncation, or partial unrecovered write | Try `SeriesStore.open_recover(...)`; run `verify_series(path)` to isolate the damaged segment/step |
-| `ChronosFormatError` | Opening a non-ChronosDB file, legacy v1 artifact, or corrupted zstd stream | Verify path points to a v2 `SeriesStore` directory (`manifest.bin` starts with `CKMF`) |
-| `ChronosStateError` | Operating on a closed store, duplicate `step_id`, unknown `step_id`/`tensor_name`, or shape/dtype mismatch on append | Inspect `store.step_ids` and `store.schema`; ensure `TensorInput` dtypes/shapes match registered schema |
+| `ChronosFormatError` | Opening a non-ChronosDB file, legacy v1/v2 artifact (`version != 3`), or corrupted codec stream | Verify path points to a Wire v3 `SeriesStore` directory (`manifest.bin` starts with `CKMF`, `version = 3`) |
+| `ChronosStateError` | Operating on a closed store, reading exact weights from an `AnalyticsOnly` auto-pruned step, duplicate `step_id`, or shape/dtype mismatch | Inspect `store.step_ids` (restorable `Full` steps) vs `store.analytics_step_ids` (`AnalyticsOnly` + `Full`) and `store.schema` |
 
 ---
 
@@ -60,8 +63,8 @@ print(recovery)
 
 ## 2. Frequently Asked Questions (FAQ)
 
-### How does ChronosDB achieve smaller sizes than ZipNN and Zarr v3?
-ZipNN and Zarr compress each checkpoint independently. ChronosDB combines **`ROTL1_BYTEPLANES`** (exponent-aligned byte planes) with **cross-step temporal deltas** (`SUB_PREV` / `SUB_KEYFRAME`), **`DERIVED_RNE`** (`fp32 -> bf16/fp16` deduplication with sparse exceptions), and **`ConstByte` / `RleZero`** zero-payload plane codecs—reducing a `1.359 TB` WSD trace to `906.86 GB` (`1.498×`) vs `1,091.04 GB` (`1.245×`) for ZipNN (**B4**).
+### How does ChronosDB achieve smaller sizes and faster speeds than ZipNN and Zarr v3?
+ZipNN and Zarr compress each checkpoint independently. ChronosDB combines **`ROTL1_BYTEPLANES`** (exponent-aligned byte planes) + **4-stream SIMD/BMI2 `PlaneCodec::Huffman` (`Huff0`, inspired by ZipNN `arXiv:2411.05239`)** on skewed exponent/delta planes with **cross-step temporal deltas** (`SUB_PREV` / `SUB_KEYFRAME`), **`DERIVED_RNE`** (`fp32 -> bf16/fp16` deduplication with sparse exceptions), **`ConstByte` / `RleZero`** zero-payload plane codecs, and post-training **variable-length Skip-Tree DP (`optimize_chains`)**.
 
 ### Does ChronosDB change floating-point values (e.g., `-0.0`, subnormals, or `NaN` payloads)?
 **No.** Exact reads (`read_step`, `read_weights`, `read_tensors`, `read_tensor_slice`, `read_tensor_nd_slice`, `read_tensor_trajectory`) are **100% bit-exact (`memcmp == 0` / `SHA-256`)** across all 13 dtypes, including `torch.bfloat16`, subnormals, `-0.0`, infinities, and custom `NaN` bit payloads. Only explicit `read_view()` (`CKVW`) returns controlled-lossy `f32` approximations.

@@ -100,9 +100,24 @@ Temporal delta encoding (`SUB_PREV`) is fastest when the previous step's tensors
 | `max_keyframe_span` | `8` | Step interval before refreshing an on-disk `SUB_KEYFRAME` anchor. |
 | `min_delta_savings_pct` | `10` | Minimum percentage savings required to choose `SUB_PREV`/`SUB_KEYFRAME` over `NONE`. |
 | `segment_steps` | `16` | Number of WAL steps accumulated before auto-flushing into `sNNNNNN.seg`. |
+| `delta_batch_steps` | `16` | Synchronized delta-batch package length (`100%` Keyframe barrier at step `0` of each batch; bounds recovery and enables O(1) `auto_prune_keep_steps`). |
+| `early_batch_reset` | `True` | Uses in-RAM `CKSU` summaries to open a fresh batch early on `nonfinite` or `>= 4×` `upd_ratio` / `v_hist` regime breaks (`False` enforces strict multi-rank lockstep). |
+| `auto_prune_keep_steps` | `None` | Optional O(1) online retention window (`None` = disabled). Consolidates closed older batches into `AnalyticsOnly` segments with zero delta rebasing. |
+| `auto_prune_keep_views` | `False` | When `auto_prune_keep_steps` is set, `False` retains only `CKSU` summaries (`~KB`), whereas `True` retains both `CKSU` summaries and `CKVW` views. |
 | `segment_max_bytes` | `4 GiB` | Max WAL byte threshold before auto-flush. |
-| `direct_segment_threshold_bytes` | `256 MiB` | Steps larger than this stream straight to `sNNNNNN.seg.tmp`, avoiding double writes through `wal.log`. |
+| `direct_segment_threshold_bytes` | `256 MiB` | Steps larger than this stream straight to `sNNNNNN.seg.tmp` in single-pass `C3` section order, avoiding double writes through `wal.log`. |
 | `max_view_cache_bytes` | `512 MiB` | LRU budget for quantized `ViewUnit` (`CKVW`) reference frames (or pass `view=ViewConfig(enabled=False)` if views are unused). |
+
+> [!WARNING]
+> **Never set `delta_batch_steps < 4` in performance-sensitive training.** Values `< 4` emit `ChronosConfigWarning` (`delta_batch_steps_too_small`) because every batch boundary flushes `wal.log` to a new `.seg` file (`fsync`) and forces **100% of tensors and views to emit Keyframes** (`33%–100%` keyframe rate), multiplying NVMe write volume and degrading training throughput. Recommended range: `8`–`32` (default `16`).
+
+---
+
+## 5.5 Read-Path Syscall (`pread64`) & Rayon `futex` Optimizations
+
+ChronosDB's Rust read engine minimizes kernel crossings and thread-pool synchronization on multi-core hosts:
+- **Single-`pread64` Header Probes (`64 KiB`):** `SegmentReader::open` fetches `SegmentFooter` + compressed `SegmentIndexTable` in 1 tail `pread64`, and `ParsedDiskBlock::open_any` fetches `BlockHeader` + `[ChunkDir + ChunkHashes + PlaneDescs]` (up to ~500 chunks) in 1 initial `pread64`.
+- **Contiguous Per-Node Batch `pread64` Outside Rayon Workers:** Trajectory reads (`read_tensor_trajectory`), full-step restores, and streaming checkpoint averaging (`average_steps`) coalesce contiguous chunk spans per delta-forest node into a single `pread64` (`prefetch_batch_spans`, issuing concurrent I/O at `QD = nodes.len()` for multi-MB chains) *before* entering Rayon parallel chunk decode—eliminating per-chunk `pread64` storms (~30× fewer `pread64` syscalls) and adaptive `128 MiB`-capped chunk batches cut Rayon `futex` wake/sleep barriers by an order of magnitude.
 
 ---
 

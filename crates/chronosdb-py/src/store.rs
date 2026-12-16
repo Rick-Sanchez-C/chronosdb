@@ -8,13 +8,16 @@ use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
 
 use chronosdb_core::{
     BatchTensorProvider, CacheBudget, ChronosError, ConfigWarning, DType, FileRangeSpec,
-    MultiFileRangeSpec, PredMode, SeriesConfig, SeriesStore, SharedTensorInput, StepData,
-    TensorBatchMeta, TensorBytes, TensorClass, TensorInput, TensorSummary, ViewConfig,
+    MultiFileRangeSpec, OfflineStepInput, OfflineTensorEntry, OfflineTensorSource, OptimizeConfig,
+    OptimizePreset, OptimizeReport, PredMode, SeriesConfig, SeriesStore, SharedTensorInput,
+    StepData, TensorBatchMeta, TensorBytes, TensorClass, TensorInput, TensorSummary, ViewConfig,
     WarningSeverity, DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES, DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT,
     DEFAULT_ASYNC_STAGING_POOL_BYTES, DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF,
-    DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES, DEFAULT_MAX_CHAIN_DEPTH,
+    DEFAULT_DELTA_BATCH_STEPS, DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES, DEFAULT_MAX_CHAIN_DEPTH,
     DEFAULT_MAX_EXACT_PREV_CACHE_BYTES, DEFAULT_MAX_KEYFRAME_SPAN, DEFAULT_MAX_VIEW_CACHE_BYTES,
-    DEFAULT_MIN_DELTA_SAVINGS_PCT, DEFAULT_SEGMENT_MAX_BYTES, SUMMARY_FLAG_HAS_M,
+    DEFAULT_MIN_DELTA_SAVINGS_PCT, DEFAULT_OPTIMIZE_MAX_DEPTH, DEFAULT_OPTIMIZE_MAX_EPOCH_STEPS,
+    DEFAULT_OPTIMIZE_MAX_OPEN_FDS, DEFAULT_OPTIMIZE_MAX_READ_AMP, DEFAULT_OPTIMIZE_STRIPE_BYTES,
+    DEFAULT_OPTIMIZE_STRIPE_THRESHOLD_BYTES, DEFAULT_SEGMENT_MAX_BYTES, SUMMARY_FLAG_HAS_M,
     SUMMARY_FLAG_HAS_NEG_V, SUMMARY_FLAG_HAS_UPD_REF, SUMMARY_FLAG_HAS_V, VIEW_DTYPE_MASK_F32,
 };
 
@@ -35,6 +38,13 @@ type TrajectoryRow = (u64, Py<PyString>, Vec<u64>, Py<PyAny>);
 type SchemaTuple = (String, String, String, Vec<u64>);
 type ViewOutputTuple = (String, u32, Vec<u64>, Py<PyAny>);
 type MultiFileRangeEntryArg = (String, String, String, Vec<u64>, usize, u64, usize);
+type SmallRecordsArg<'py> = Option<Vec<(String, Bound<'py, PyAny>)>>;
+type OfflineStepArg<'py> = (
+    u64,
+    Vec<RawTensorArg<'py>>,
+    Vec<MultiFileRangeEntryArg>,
+    SmallRecordsArg<'py>,
+);
 
 fn intern_tensor_class(py: Python<'_>, class: TensorClass) -> Py<PyString> {
     match class {
@@ -370,6 +380,48 @@ impl PySeriesStore {
         }
         Ok(())
     }
+
+    fn parse_optimize_preset(preset: &str) -> PyResult<OptimizePreset> {
+        if preset.eq_ignore_ascii_case("auto_knee") {
+            Ok(OptimizePreset::AutoKnee)
+        } else if preset.eq_ignore_ascii_case("min_storage") {
+            Ok(OptimizePreset::MinStorage)
+        } else if preset.eq_ignore_ascii_case("fast_restore") {
+            Ok(OptimizePreset::FastRestore)
+        } else {
+            Err(PyValueError::new_err(format!(
+                "invalid optimize preset {preset:?}; expected 'auto_knee', 'min_storage', or 'fast_restore'"
+            )))
+        }
+    }
+
+    fn optimize_report_to_py(py: Python<'_>, rep: &OptimizeReport) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item(pyo3::intern!(py, "optimized_steps"), rep.optimized_steps)?;
+        d.set_item(
+            pyo3::intern!(py, "preserved_analytics_steps"),
+            rep.preserved_analytics_steps,
+        )?;
+        d.set_item(pyo3::intern!(py, "optimized_tensors"), rep.optimized_tensors)?;
+        d.set_item(pyo3::intern!(py, "reused_raw_blocks"), rep.reused_raw_blocks)?;
+        d.set_item(
+            pyo3::intern!(py, "patched_header_blocks"),
+            rep.patched_header_blocks,
+        )?;
+        d.set_item(pyo3::intern!(py, "reencoded_blocks"), rep.reencoded_blocks)?;
+        d.set_item(pyo3::intern!(py, "striped_tensors"), rep.striped_tensors)?;
+        d.set_item(
+            pyo3::intern!(py, "peak_open_bucket_fds"),
+            rep.peak_open_bucket_fds,
+        )?;
+        d.set_item(
+            pyo3::intern!(py, "selected_max_depth"),
+            rep.selected_max_depth,
+        )?;
+        d.set_item(pyo3::intern!(py, "bytes_before"), rep.bytes_before)?;
+        d.set_item(pyo3::intern!(py, "bytes_after"), rep.bytes_after)?;
+        Ok(d.unbind())
+    }
 }
 
 #[pymethods]
@@ -401,6 +453,10 @@ impl PySeriesStore {
         async_staging_pressure_relief=DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF,
         async_staging_min_avail_bytes=DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES,
         async_staging_min_avail_pct=DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT,
+        delta_batch_steps=DEFAULT_DELTA_BATCH_STEPS,
+        early_batch_reset=true,
+        auto_prune_keep_steps=None,
+        auto_prune_keep_views=false,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn create(
@@ -430,6 +486,10 @@ impl PySeriesStore {
         async_staging_pressure_relief: bool,
         async_staging_min_avail_bytes: u64,
         async_staging_min_avail_pct: u8,
+        delta_batch_steps: u32,
+        early_batch_reset: bool,
+        auto_prune_keep_steps: Option<u32>,
+        auto_prune_keep_views: bool,
     ) -> PyResult<Self> {
         let mut parsed_schemas: Vec<(String, TensorClass, DType, Vec<u64>)> = Vec::new();
         if let Some(items) = schema {
@@ -465,6 +525,10 @@ impl PySeriesStore {
         };
         let cfg = SeriesConfig {
             segment_steps,
+            delta_batch_steps,
+            early_batch_reset,
+            auto_prune_keep_steps,
+            auto_prune_keep_views,
             segment_max_bytes,
             direct_segment_threshold_bytes,
             max_chain_depth,
@@ -482,7 +546,6 @@ impl PySeriesStore {
             async_staging_pressure_relief,
             async_staging_min_avail_bytes,
             async_staging_min_avail_pct,
-            ..SeriesConfig::default()
         };
 
         let dir = path;
@@ -529,6 +592,10 @@ impl PySeriesStore {
         async_staging_pressure_relief=None,
         async_staging_min_avail_bytes=None,
         async_staging_min_avail_pct=None,
+        early_batch_reset=None,
+        auto_prune_keep_steps=None,
+        disable_auto_prune=false,
+        auto_prune_keep_views=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn open(
@@ -546,7 +613,21 @@ impl PySeriesStore {
         async_staging_pressure_relief: Option<bool>,
         async_staging_min_avail_bytes: Option<u64>,
         async_staging_min_avail_pct: Option<u8>,
+        early_batch_reset: Option<bool>,
+        auto_prune_keep_steps: Option<u32>,
+        disable_auto_prune: bool,
+        auto_prune_keep_views: Option<bool>,
     ) -> PyResult<Self> {
+        if disable_auto_prune && auto_prune_keep_steps.is_some() {
+            return Err(PyValueError::new_err(
+                "cannot specify both auto_prune_keep_steps and disable_auto_prune=True",
+            ));
+        }
+        let ap_override: Option<Option<u32>> = if disable_auto_prune {
+            Some(None)
+        } else {
+            auto_prune_keep_steps.map(Some)
+        };
         let parsed_budget = match max_exact_prev_cache_bytes {
             Some(ref obj) => Some(Self::parse_cache_budget(obj)?),
             None => None,
@@ -584,6 +665,16 @@ impl PySeriesStore {
                         async_staging_pressure_relief,
                         async_staging_min_avail_bytes,
                         async_staging_min_avail_pct,
+                    )?;
+                }
+                if early_batch_reset.is_some()
+                    || ap_override.is_some()
+                    || auto_prune_keep_views.is_some()
+                {
+                    s.configure_batch_policy(
+                        early_batch_reset,
+                        ap_override,
+                        auto_prune_keep_views,
                     )?;
                 }
                 let pending = s.drain_pending_warnings();
@@ -628,6 +719,10 @@ impl PySeriesStore {
         async_staging_pressure_relief=None,
         async_staging_min_avail_bytes=None,
         async_staging_min_avail_pct=None,
+        early_batch_reset=None,
+        auto_prune_keep_steps=None,
+        disable_auto_prune=false,
+        auto_prune_keep_views=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn open_recover(
@@ -645,7 +740,21 @@ impl PySeriesStore {
         async_staging_pressure_relief: Option<bool>,
         async_staging_min_avail_bytes: Option<u64>,
         async_staging_min_avail_pct: Option<u8>,
+        early_batch_reset: Option<bool>,
+        auto_prune_keep_steps: Option<u32>,
+        disable_auto_prune: bool,
+        auto_prune_keep_views: Option<bool>,
     ) -> PyResult<(Self, Py<PyDict>)> {
+        if disable_auto_prune && auto_prune_keep_steps.is_some() {
+            return Err(PyValueError::new_err(
+                "cannot specify both auto_prune_keep_steps and disable_auto_prune=True",
+            ));
+        }
+        let ap_override: Option<Option<u32>> = if disable_auto_prune {
+            Some(None)
+        } else {
+            auto_prune_keep_steps.map(Some)
+        };
         let parsed_budget = match max_exact_prev_cache_bytes {
             Some(ref obj) => Some(Self::parse_cache_budget(obj)?),
             None => None,
@@ -683,6 +792,16 @@ impl PySeriesStore {
                         async_staging_pressure_relief,
                         async_staging_min_avail_bytes,
                         async_staging_min_avail_pct,
+                    )?;
+                }
+                if early_batch_reset.is_some()
+                    || ap_override.is_some()
+                    || auto_prune_keep_views.is_some()
+                {
+                    s.configure_batch_policy(
+                        early_batch_reset,
+                        ap_override,
+                        auto_prune_keep_views,
                     )?;
                 }
                 let pending = s.drain_pending_warnings();
@@ -801,6 +920,78 @@ impl PySeriesStore {
     pub fn step_ids(&self, py: Python<'_>) -> PyResult<Vec<u64>> {
         let store = self.get_inner()?;
         Ok(py.detach(|| store.step_ids()))
+    }
+
+    pub fn analytics_step_ids(&self, py: Python<'_>) -> PyResult<Vec<u64>> {
+        let store = self.get_inner()?;
+        Ok(py.detach(|| store.analytics_step_ids()))
+    }
+
+    pub fn batch_policy(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let store = self.get_inner()?;
+        let snap = py.detach(|| store.batch_policy_snapshot());
+        let d = PyDict::new(py);
+        d.set_item(pyo3::intern!(py, "delta_batch_steps"), snap.delta_batch_steps)?;
+        d.set_item(pyo3::intern!(py, "early_batch_reset"), snap.early_batch_reset)?;
+        d.set_item(
+            pyo3::intern!(py, "auto_prune_keep_steps"),
+            snap.auto_prune_keep_steps,
+        )?;
+        d.set_item(
+            pyo3::intern!(py, "auto_prune_keep_views"),
+            snap.auto_prune_keep_views,
+        )?;
+        d.set_item(pyo3::intern!(py, "current_batch_id"), snap.current_batch_id)?;
+        d.set_item(pyo3::intern!(py, "steps_in_batch"), snap.steps_in_batch)?;
+        d.set_item(
+            pyo3::intern!(py, "batch_anchor_step_id"),
+            snap.batch_anchor_step_id,
+        )?;
+        d.set_item(
+            pyo3::intern!(py, "force_next_batch_reset"),
+            snap.force_next_batch_reset,
+        )?;
+        d.set_item(pyo3::intern!(py, "max_chain_depth"), snap.max_chain_depth)?;
+        Ok(d.unbind())
+    }
+
+    #[pyo3(signature = (
+        early_batch_reset=None,
+        auto_prune_keep_steps=None,
+        disable_auto_prune=false,
+        auto_prune_keep_views=None,
+    ))]
+    pub fn configure_batch_policy(
+        &self,
+        py: Python<'_>,
+        early_batch_reset: Option<bool>,
+        auto_prune_keep_steps: Option<u32>,
+        disable_auto_prune: bool,
+        auto_prune_keep_views: Option<bool>,
+    ) -> PyResult<()> {
+        if disable_auto_prune && auto_prune_keep_steps.is_some() {
+            return Err(PyValueError::new_err(
+                "cannot specify both auto_prune_keep_steps and disable_auto_prune=True",
+            ));
+        }
+        let ap_override: Option<Option<u32>> = if disable_auto_prune {
+            Some(None)
+        } else {
+            auto_prune_keep_steps.map(Some)
+        };
+        let store = self.get_inner()?;
+        let pending = py
+            .detach(|| -> chronosdb_core::Result<Vec<ConfigWarning>> {
+                store.configure_batch_policy(
+                    early_batch_reset,
+                    ap_override,
+                    auto_prune_keep_views,
+                )?;
+                Ok(store.drain_pending_warnings())
+            })
+            .map_err(map_chronos_err)?;
+        Self::emit_warnings_vec(py, pending)?;
+        Ok(())
     }
 
     pub fn segment_ids(&self, py: Python<'_>) -> PyResult<Vec<u32>> {
@@ -1714,5 +1905,305 @@ impl PySeriesStore {
             out.push(d.unbind());
         }
         Ok(out)
+    }
+
+    #[pyo3(signature = (
+        preset="auto_knee",
+        max_epoch_steps=DEFAULT_OPTIMIZE_MAX_EPOCH_STEPS,
+        max_depth=DEFAULT_OPTIMIZE_MAX_DEPTH,
+        max_read_amplification=DEFAULT_OPTIMIZE_MAX_READ_AMP,
+        stripe_threshold_bytes=DEFAULT_OPTIMIZE_STRIPE_THRESHOLD_BYTES,
+        stripe_chunk_bytes=DEFAULT_OPTIMIZE_STRIPE_BYTES,
+        max_open_bucket_fds=DEFAULT_OPTIMIZE_MAX_OPEN_FDS,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn optimize_chains(
+        &self,
+        py: Python<'_>,
+        preset: &str,
+        max_epoch_steps: usize,
+        max_depth: u8,
+        max_read_amplification: f64,
+        stripe_threshold_bytes: usize,
+        stripe_chunk_bytes: usize,
+        max_open_bucket_fds: usize,
+    ) -> PyResult<Py<PyDict>> {
+        let store = self.get_inner()?;
+        let opt_cfg = OptimizeConfig {
+            preset: Self::parse_optimize_preset(preset)?,
+            max_epoch_steps,
+            max_depth,
+            max_read_amplification,
+            stripe_threshold_bytes,
+            stripe_chunk_bytes,
+            max_open_bucket_fds,
+        };
+        let (rep, pending) = py
+            .detach(|| -> chronosdb_core::Result<(OptimizeReport, Vec<ConfigWarning>)> {
+                let rep = store.optimize_chains(opt_cfg)?;
+                let pending = store.drain_pending_warnings();
+                Ok((rep, pending))
+            })
+            .map_err(map_chronos_err)?;
+        Self::emit_warnings_vec(py, pending)?;
+        Self::optimize_report_to_py(py, &rep)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        path,
+        steps,
+        file_paths=None,
+        preset="auto_knee",
+        max_epoch_steps=DEFAULT_OPTIMIZE_MAX_EPOCH_STEPS,
+        max_depth=DEFAULT_OPTIMIZE_MAX_DEPTH,
+        max_read_amplification=DEFAULT_OPTIMIZE_MAX_READ_AMP,
+        stripe_threshold_bytes=DEFAULT_OPTIMIZE_STRIPE_THRESHOLD_BYTES,
+        stripe_chunk_bytes=DEFAULT_OPTIMIZE_STRIPE_BYTES,
+        max_open_bucket_fds=DEFAULT_OPTIMIZE_MAX_OPEN_FDS,
+        segment_steps=16,
+        max_chain_depth=DEFAULT_MAX_CHAIN_DEPTH,
+        exact_zstd_level=3,
+        fast_ingest=false,
+        view_enabled=true,
+        view_block_elems=65536,
+        view_keyframe=16,
+        view_zstd_level=1,
+        tau_f32=1e-3,
+        tau_bf16=5e-3,
+        tau_f16=1e-3,
+        view_dtype_mask=VIEW_DTYPE_MASK_F32,
+        max_view_cache_bytes=DEFAULT_MAX_VIEW_CACHE_BYTES,
+        max_exact_prev_cache_bytes=None,
+        segment_max_bytes=DEFAULT_SEGMENT_MAX_BYTES,
+        direct_segment_threshold_bytes=DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES,
+        min_delta_savings_pct=DEFAULT_MIN_DELTA_SAVINGS_PCT,
+        m_max_chain_depth=0,
+        max_keyframe_span=DEFAULT_MAX_KEYFRAME_SPAN,
+        async_staging_pool_bytes=DEFAULT_ASYNC_STAGING_POOL_BYTES,
+        async_staging_pressure_relief=DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF,
+        async_staging_min_avail_bytes=DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES,
+        async_staging_min_avail_pct=DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT,
+        delta_batch_steps=DEFAULT_DELTA_BATCH_STEPS,
+        early_batch_reset=true,
+        auto_prune_keep_steps=None,
+        auto_prune_keep_views=false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_offline_series(
+        py: Python<'_>,
+        path: PathBuf,
+        steps: Vec<OfflineStepArg<'_>>,
+        file_paths: Option<Vec<PathBuf>>,
+        preset: &str,
+        max_epoch_steps: usize,
+        max_depth: u8,
+        max_read_amplification: f64,
+        stripe_threshold_bytes: usize,
+        stripe_chunk_bytes: usize,
+        max_open_bucket_fds: usize,
+        segment_steps: u32,
+        max_chain_depth: u8,
+        exact_zstd_level: u8,
+        fast_ingest: bool,
+        view_enabled: bool,
+        view_block_elems: u32,
+        view_keyframe: u32,
+        view_zstd_level: u8,
+        tau_f32: f32,
+        tau_bf16: f32,
+        tau_f16: f32,
+        view_dtype_mask: u8,
+        max_view_cache_bytes: usize,
+        max_exact_prev_cache_bytes: Option<Bound<'_, PyAny>>,
+        segment_max_bytes: u64,
+        direct_segment_threshold_bytes: u64,
+        min_delta_savings_pct: u8,
+        m_max_chain_depth: u8,
+        max_keyframe_span: u32,
+        async_staging_pool_bytes: usize,
+        async_staging_pressure_relief: bool,
+        async_staging_min_avail_bytes: u64,
+        async_staging_min_avail_pct: u8,
+        delta_batch_steps: u32,
+        early_batch_reset: bool,
+        auto_prune_keep_steps: Option<u32>,
+        auto_prune_keep_views: bool,
+    ) -> PyResult<(Self, Py<PyDict>)> {
+        let opt_cfg = OptimizeConfig {
+            preset: Self::parse_optimize_preset(preset)?,
+            max_epoch_steps,
+            max_depth,
+            max_read_amplification,
+            stripe_threshold_bytes,
+            stripe_chunk_bytes,
+            max_open_bucket_fds,
+        };
+        let exact_budget = match max_exact_prev_cache_bytes {
+            Some(ref obj) => Self::parse_cache_budget(obj)?,
+            None => CacheBudget::Auto,
+        };
+        let legacy_exact_bytes = match exact_budget {
+            CacheBudget::Bytes(b) => b,
+            CacheBudget::Auto => DEFAULT_MAX_EXACT_PREV_CACHE_BYTES,
+        };
+        let view_cfg = ViewConfig {
+            enabled: view_enabled,
+            block_elems: view_block_elems,
+            view_keyframe,
+            zstd_level: view_zstd_level,
+            tau_f32,
+            tau_bf16,
+            tau_f16,
+            dtype_mask: view_dtype_mask,
+        };
+        let cfg = SeriesConfig {
+            segment_steps,
+            delta_batch_steps,
+            early_batch_reset,
+            auto_prune_keep_steps,
+            auto_prune_keep_views,
+            segment_max_bytes,
+            direct_segment_threshold_bytes,
+            max_chain_depth,
+            m_max_chain_depth,
+            min_delta_savings_pct,
+            max_keyframe_span,
+            exact_zstd_level,
+            fast_ingest,
+            predictor_policy: chronosdb_core::PredictorPolicy::Sampled,
+            view: view_cfg,
+            max_view_cache_bytes,
+            exact_cache_budget: exact_budget,
+            max_exact_prev_cache_bytes: legacy_exact_bytes,
+            async_staging_pool_bytes,
+            async_staging_pressure_relief,
+            async_staging_min_avail_bytes,
+            async_staging_min_avail_pct,
+        };
+
+        let resolved_paths = file_paths.unwrap_or_default();
+        let mut offline_steps = Vec::with_capacity(steps.len());
+        for (step_id, mem_tensors, file_tensors, small_records) in steps {
+            let mut entries = Vec::with_capacity(mem_tensors.len() + file_tensors.len());
+            for (name, tc_s, dt_s, shape, data_obj) in mem_tensors {
+                if name.is_empty() {
+                    return Err(PyValueError::new_err("tensor name cannot be empty"));
+                }
+                let tc = parse_tensor_class(&tc_s)?;
+                let dt = parse_dtype(&dt_s)?;
+                let expected_bytes = checked_expected_bytes(&name, dt, &shape)?;
+                let tb = if let Ok(b) = data_obj.cast::<PyBytes>() {
+                    let len = b.as_bytes().len();
+                    if len != expected_bytes {
+                        return Err(PyValueError::new_err(format!(
+                            "tensor '{name}' ({tc_s}, {dt_s}, shape={shape:?}) expected {expected_bytes} bytes, got {len}"
+                        )));
+                    }
+                    TensorBytes::from_shared(PyBytesOwner::from_bound(b))
+                } else if let Ok(sealed) = data_obj.cast::<PySealedPinnedBuffer>() {
+                    let pinned_owner = sealed.get().take_owner(expected_bytes)?;
+                    TensorBytes::from_pinned_external(pinned_owner)
+                } else {
+                    let raw = extract_raw_bytes(&data_obj)?;
+                    if raw.len() != expected_bytes {
+                        return Err(PyValueError::new_err(format!(
+                            "tensor '{name}' ({tc_s}, {dt_s}, shape={shape:?}) expected {expected_bytes} bytes, got {}",
+                            raw.len()
+                        )));
+                    }
+                    TensorBytes::from_vec(raw)
+                };
+                entries.push(OfflineTensorEntry {
+                    name,
+                    tensor_class: tc,
+                    dtype: dt,
+                    shape,
+                    source: OfflineTensorSource::Memory(tb),
+                });
+            }
+            for (name, tc_s, dt_s, shape, file_idx, file_offset, expected_len) in file_tensors {
+                if name.is_empty() {
+                    return Err(PyValueError::new_err("tensor name cannot be empty"));
+                }
+                if file_idx >= resolved_paths.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "tensor '{name}' file_idx {file_idx} out of range ({} file_paths)",
+                        resolved_paths.len()
+                    )));
+                }
+                let tc = parse_tensor_class(&tc_s)?;
+                let dt = parse_dtype(&dt_s)?;
+                let expected_bytes = checked_expected_bytes(&name, dt, &shape)?;
+                if expected_len != expected_bytes {
+                    return Err(PyValueError::new_err(format!(
+                        "tensor '{name}' ({tc_s}, {dt_s}, shape={shape:?}) expected {expected_bytes} bytes, got {expected_len}"
+                    )));
+                }
+                entries.push(OfflineTensorEntry {
+                    name,
+                    tensor_class: tc,
+                    dtype: dt,
+                    shape,
+                    source: OfflineTensorSource::FileRange {
+                        path: resolved_paths[file_idx].clone(),
+                        offset: file_offset,
+                        byte_len: expected_bytes,
+                    },
+                });
+            }
+
+            let mut parsed_smalls = Vec::new();
+            if let Some(items) = small_records {
+                parsed_smalls.reserve(items.len());
+                for (name, data_obj) in items {
+                    if name.is_empty() {
+                        return Err(PyValueError::new_err("small_record name cannot be empty"));
+                    }
+                    let data = extract_raw_bytes(&data_obj)?;
+                    parsed_smalls.push(chronosdb_core::SmallRecord {
+                        step_id,
+                        name,
+                        data,
+                    });
+                }
+            }
+            offline_steps.push(OfflineStepInput {
+                step_id,
+                tensors: entries,
+                small_records: parsed_smalls,
+            });
+        }
+
+        let dir = path;
+        let (store, rep, pending) = py
+            .detach(|| -> chronosdb_core::Result<(SeriesStore, OptimizeReport, Vec<ConfigWarning>)> {
+                let (s, rep) = SeriesStore::ingest_offline_series(&dir, cfg, opt_cfg, offline_steps)?;
+                let pending = s.drain_pending_warnings();
+                Ok((s, rep, pending))
+            })
+            .map_err(map_chronos_err)?;
+        Self::emit_warnings_vec(py, pending)?;
+
+        let staging_pool = if async_staging_pool_bytes > 0 {
+            Some(Arc::new(StagingPool::new(StagingPoolConfig {
+                max_bytes: async_staging_pool_bytes,
+                pressure_relief: async_staging_pressure_relief,
+                min_avail_bytes: async_staging_min_avail_bytes,
+                min_avail_pct: async_staging_min_avail_pct,
+            })))
+        } else {
+            None
+        };
+        let rep_dict = Self::optimize_report_to_py(py, &rep)?;
+        Ok((
+            Self {
+                root_path: dir,
+                inner: RwLock::new(Some(Arc::new(store))),
+                async_submit_gate: Arc::new((Mutex::new(false), Condvar::new())),
+                staging_pool: RwLock::new(staging_pool),
+            },
+            rep_dict,
+        ))
     }
 }

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Wire Format v3 (`WIRE_VERSION_V3 = 3`) & `PlaneCodec::Huffman = 4` (`arXiv:2411.05239`):**
+  - Added 4-stream SIMD/BMI2 canonical `Huff0` (`HUF_*`) plane compression (`PlaneCodec::Huffman = 4`) for skewed floating-point `Rotl1BytePlanes` and `< 50%`-zero delta `BytePlanes` with O(1) histogram entropy bail-out.
+  - Upgraded `CKMF` (`112 B` header, `56 B` `SegmentMeta` with `SegmentTierState` and `batch_id`, monotonic `next_tensor_id`, `empty_analytics_steps`), `CKCM` (`68 B` header persisting live batch state in WAL commits), and `CKSG` (`C3` single-pass section order `[SEC_SUMMARY, SEC_WEIGHTS, SEC_OPTIMIZER, SEC_VIEW, SEC_SMALL]`), cleanly rejecting `version != 3` with `ChronosError::UnsupportedVersion` (`ChronosFormatError`).
+- **Synchronized Online Delta Batches (`delta_batch_steps`) & O(1) Zero-Rebase Auto-Prune (`auto_prune_keep_steps`):**
+  - Added structural `delta_batch_steps` isolation (100% Keyframe barrier at batch start, `1` `.seg` per `batch_id`, `delta_batch_steps_too_small` warning when `< 4`), `CKSU`-guided early batch reset (`early_batch_reset`), and O(1) zero-rebase `AnalyticsOnly` auto-pruning (`auto_prune_keep_steps`, `auto_prune_keep_views`, `analytics_step_ids`, `batch_policy()`, `configure_batch_policy()`).
+  - Added global restorable `step_ids` rank intersection across distributed `DCP`, `FSDP2`, and `Megatron-Core` integrations (`include_analytics_only` option for historical analytics discovery).
+- **Post-Training Variable-Length Skip-Tree Optimizer (`optimize_chains` & `ingest_offline_series`):**
+  - Added dyadic Skip-Tree candidate pruning via `SEC_SUMMARY`, adaptive `8 -> 16` stratified chunk sampling with `beta_KF` / `beta_Delta` calibration, exact 3D-Pareto interval DP + convex-hull Kneedle selection (`auto_knee | min_storage | fast_restore`), and bounded-RAM Tensor-Major Bélády materialization with horizontal `64 MiB` chunk-striping (`> 256 MiB`), raw block reuse, and LRU-bounded (`<= 32` FDs) bucket writers (`OptimizeReport`).
+
+### Changed
+- **Read-Path `pread64` & Rayon `futex` Reductions:**
+  - Coalesced segment footer+index and block header+directory opens into single `64 KiB` `pread64` probes, moved contiguous per-node batch `pread64` reads (`prefetch_batch_spans`) outside Rayon chunk loops, added adaptive `128 MiB`-capped chunk batching, and eliminated intermediate trajectory read allocations.
+
 ## [0.1.1] - 2026-12-10
 
 ### Added
