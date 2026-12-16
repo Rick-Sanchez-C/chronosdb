@@ -126,6 +126,20 @@ pub struct ConfigWarning {
     pub schema_epoch: u64,
 }
 
+/// Snapshot of online delta-batch isolation, early-reset, and O(1) auto-prune state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchPolicySnapshot {
+    pub delta_batch_steps: u32,
+    pub early_batch_reset: bool,
+    pub auto_prune_keep_steps: Option<u32>,
+    pub auto_prune_keep_views: bool,
+    pub current_batch_id: u64,
+    pub steps_in_batch: u32,
+    pub batch_anchor_step_id: Option<u64>,
+    pub force_next_batch_reset: bool,
+    pub max_chain_depth: u8,
+}
+
 /// Configuration for creating or opening a v3 [`SeriesStore`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeriesConfig {
@@ -1735,6 +1749,36 @@ impl SeriesStore {
             .unwrap_or_else(|e| e.into_inner())
             .manifest
             .clone()
+    }
+
+    /// Returns a consistent snapshot of the active batch policy and live batch counters.
+    #[must_use]
+    pub fn batch_policy_snapshot(&self) -> BatchPolicySnapshot {
+        let _ = self.wait_until_idle();
+        let ws = self
+            .write_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let max_chain_depth = self
+            .state
+            .read()
+            .map(|st| st.manifest.max_chain_depth)
+            .unwrap_or(ws.config.max_chain_depth);
+        BatchPolicySnapshot {
+            delta_batch_steps: ws.config.delta_batch_steps,
+            early_batch_reset: ws.config.early_batch_reset,
+            auto_prune_keep_steps: ws.config.auto_prune_keep_steps,
+            auto_prune_keep_views: ws.config.auto_prune_keep_views,
+            current_batch_id: ws.current_batch_id,
+            steps_in_batch: ws.steps_in_batch,
+            batch_anchor_step_id: if ws.steps_in_batch == 0 || ws.batch_anchor_step_id == u64::MAX {
+                None
+            } else {
+                Some(ws.batch_anchor_step_id)
+            },
+            force_next_batch_reset: ws.force_next_batch_reset,
+            max_chain_depth,
+        }
     }
 
     #[must_use]

@@ -51,7 +51,16 @@ Consecutive training steps change slowly relative to the raw magnitude of weight
 
 - **`PredMode::None` (`chain_depth = 0`):** Standalone keyframe.
 - **`PredMode::SubPrev` (`chain_depth = 1..=max_chain_depth`):** Encodes residual relative to the previous step's tensor (`exact_prev_cache` hit avoids disk reads during training).
-- **`PredMode::SubKeyframe` (`chain_depth = 1..=max_chain_depth`):** Encodes residual directly against an anchor keyframe, keeping chains shallow (`chain_depth = 1`) across up to `max_keyframe_span` (default `8`) steps.
+- **`PredMode::SubKeyframe` (`chain_depth = 1..=min(max_chain_depth, 16)`):** Encodes residual against an earlier anchor step (single-hop during online cache spills, or multi-hop dyadic Skip-Tree jumps `{j-2, j-4, j-8, j-16}` after `optimize_chains` / `ingest_offline_series`).
+
+### Synchronized Online Batch Isolation (`delta_batch_steps`)
+During live training, ChronosDB groups checkpoints into synchronized packages of `delta_batch_steps = B` steps (default `16`):
+- At `steps_in_batch == 0`, **100% of tensors (`Master`, `V`, `M`, `Buffer`) and `CKVW` views emit a Keyframe (`PredMode::None`, `chain_depth = 0`)**, and any buffered WAL steps from the previous batch are flushed so every `.seg` file belongs to a single `batch_id`.
+- Inside a batch (`steps_in_batch > 0`), no delta or view may reference a step prior to `batch_anchor_step_id`, bounding crash recovery and enabling O(1) zero-rebase auto-pruning of closed batches.
+- When `early_batch_reset=True` (default), `SEC_SUMMARY` (`CKSU`) statistics already computed in RAM detect abrupt regime breaks (`nonfinite` transitions, `>= 4×` ordinal-normalized `upd_ratio` spikes, or `v_hist[64]` L1 shifts `> 0.35`) and open a fresh keyframe batch on the next step without poisoning the running EMA.
+
+> [!WARNING]
+> **Do not set `delta_batch_steps` too small (`< 4`).** Setting `delta_batch_steps` to `1`, `2`, or `3` emits `ChronosConfigWarning` (`code = "delta_batch_steps_too_small"`) because it forces a hard keyframe floor of `1 / B` (`33%–100%` keyframes across every tensor and view) and triggers a WAL-to-segment flush + `fsync` at every batch boundary—severely degrading compression ratio and checkpoint throughput. Keep `delta_batch_steps >= 8` (recommended `16`–`32`) in production training.
 
 ### Adaptive Savings Gate & `PredictorPolicy`
 Delta encoding is never forced blindly when gradients or moments are noisy:
@@ -70,9 +79,11 @@ Every standard `CKBK` block splits tensors into fixed-size chunks (`DEFAULT_CHUN
    - **`BytePlanes`:** Separates MSB-to-LSB byte planes without bit rotation (used for delta residuals and multi-byte integers).
    - **`Identity`:** Keeps raw bytes contiguous (used for 1-byte dtypes `i8`, `u8`, `bool`).
 2. **Per-Plane Codec Selection (`PlaneCodec`):**
-   - **`ConstByte(b)`:** If all elements in a plane share the identical byte `b` (e.g., all-zero residual MSBs), ChronosDB stores **0 payload bytes**—only the 1-byte constant in `PlaneDesc`!
-   - **`Raw`:** Stored uncompressed if `zstd` does not shrink the plane.
-   - **`Zstd`:** Compressed with thread-local pooled `zstd::bulk::Compressor` at `exact_zstd_level` (default `3`), avoiding per-chunk `ZSTD_CCtx` allocations.
+   - **`ConstByte(b)` (`2`):** If all elements in a plane share the identical byte `b` (e.g., all-zero residual MSBs), ChronosDB stores **0 payload bytes**—only the 1-byte constant in `PlaneDesc`!
+   - **`RleZero` (`3`):** Fast zero-run-length encoding for ultra-sparse delta byte planes (`98% <= zero bytes < 100%`) that avoids dictionary LZ77 overhead (planes with `50% <= zero bytes < 98%` route directly to `Zstd`).
+   - **`Huffman` (`4`, inspired by ZipNN, `arXiv:2411.05239`):** 4-stream SIMD/BMI2 canonical `Huff0` (`HUF_compress4X` / `HUF_decompress4X`) applied to skewed floating-point `Rotl1BytePlanes` (especially IEEE-754 exponent planes, where dictionary LZ matching adds latency without extra compression) and `< 50%`-zero delta `BytePlanes`, with an O(1) 256-bin histogram entropy bail-out (`409 B` ceiling per `64 KiB` plane) that skips incompressible uniform mantissa planes in nanoseconds.
+   - **`Zstd` (`1`):** Compressed with thread-local pooled `zstd::bulk::Compressor` at `exact_zstd_level` (default `3`), avoiding per-chunk `ZSTD_CCtx` allocations.
+   - **`Raw` (`0`):** Stored uncompressed whenever entropy/LZ codecs do not shrink the plane (e.g., high-entropy LSB mantissas).
 
 ---
 

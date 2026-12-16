@@ -421,8 +421,10 @@ class ChronosFSDP2Checkpointer:
     ) -> None:
         self.close()
 
-    def steps(self) -> list[int]:
-        return list_dcp_steps(self.root_path)
+    def steps(self, *, include_analytics_only: bool = False) -> list[int]:
+        return list_dcp_steps(
+            self.root_path, include_analytics_only=include_analytics_only
+        )
 
     def save(
         self,
@@ -591,11 +593,20 @@ def _discover_ranks_for_steps(root: Path, target_steps: Sequence[int]) -> list[i
     return sorted(ranks)
 
 
-def _borrow_store(root: Path, rank: int) -> tuple[SeriesStore, bool]:
+def _borrow_store(
+    root: Path,
+    rank: int,
+    *,
+    open_recover: bool = False,
+) -> tuple[SeriesStore, bool]:
     cached = GLOBAL_RANK_STORE_CACHE.get_if_open(root, rank)
     if cached is not None:
         return cached, False
-    return open_rank_store_readonly(rank_store_dir(root, rank)), True
+    r_dir = rank_store_dir(root, rank)
+    if open_recover:
+        store, _rep = SeriesStore.open_recover(r_dir)
+        return store, True
+    return open_rank_store_readonly(r_dir), True
 
 
 def _nan_hypot(values: Iterable[float]) -> float:
@@ -630,10 +641,19 @@ def read_distributed_summary(
     *,
     step_ids: Sequence[int] | None = None,
     tensors: Sequence[str] | None = None,
+    open_recover: bool = False,
 ) -> dict[int, dict[str, DistributedTensorSummary]]:
     """O(1) cross-rank aggregation of exact `CKSU` Section 0 telemetry without reading weights."""
     root = Path(root_path)
-    target_steps = list_dcp_steps(root) if step_ids is None else [int(s) for s in step_ids]
+    target_steps = (
+        list_dcp_steps(
+            root,
+            include_analytics_only=True,
+            open_recover=open_recover,
+        )
+        if step_ids is None
+        else [int(s) for s in step_ids]
+    )
     if not target_steps:
         return {}
     tensor_filter = set(tensors) if tensors is not None else None
@@ -642,11 +662,14 @@ def read_distributed_summary(
 
     for rank in ranks:
         r_dir = rank_store_dir(root, rank)
-        if not (r_dir / "manifest.bin").exists():
+        has_manifest = (r_dir / "manifest.bin").exists() or (
+            open_recover and (r_dir / "manifest.bin.prev").exists()
+        )
+        if not has_manifest:
             continue
-        store, should_close = _borrow_store(root, rank)
+        store, should_close = _borrow_store(root, rank, open_recover=open_recover)
         try:
-            avail = set(store.step_ids)
+            avail = set(store.analytics_step_ids)
             query_steps = [s for s in target_steps if s in avail]
             if not query_steps:
                 continue

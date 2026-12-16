@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import json
+from collections.abc import Callable, Mapping, Sequence
 from os import PathLike
 from pathlib import Path
 from types import TracebackType
@@ -13,6 +14,7 @@ import numpy as np
 from ._core import PySeriesStore
 from .types import (
     AverageReport,
+    OptimizeReport,
     PruneReport,
     RecoveryReport,
     StepData,
@@ -25,6 +27,18 @@ from .types import (
     ViewConfig,
     _keyed_tensor_dict,
     normalize_tensor_class,
+)
+
+type OptimizePresetName = Literal["auto_knee", "min_storage", "fast_restore"]
+type _SmallRecordsInput = (
+    Mapping[str, bytes | bytearray | memoryview]
+    | Sequence[tuple[str, bytes | bytearray | memoryview]]
+    | None
+)
+type _OfflineStepSource = str | PathLike[str] | _TensorSequence | _TensorMapping
+type _OfflineStepSpec = (
+    tuple[int, _OfflineStepSource]
+    | tuple[int, _OfflineStepSource, _SmallRecordsInput]
 )
 
 type _TensorSequence = Sequence[
@@ -102,6 +116,96 @@ def _tuple_to_output(raw: tuple[str, str, str, list[int], np.ndarray]) -> Tensor
     )
 
 
+def _prepare_offline_safetensors_step(
+    source_path: Path,
+    file_paths: list[Path],
+    file_index_by_path: dict[Path, int],
+    *,
+    class_resolver: Callable[[str], str] | None = None,
+    extra_small_records: _SmallRecordsInput = None,
+) -> tuple[list[tuple[str, str, str, list[int], int, int, int]], list[tuple[str, Any]] | None]:
+    from .io_safetensors import (
+        _merge_ext_dtypes_record,
+        _parse_safetensors_header_from_file,
+    )
+
+    is_hf_dir = source_path.is_dir()
+    if is_hf_dir:
+        from .integrations.hf.safetensors_sharded import (
+            HF_INDEX_METADATA_KEY,
+            HF_METADATA_RECORD_KEY,
+            _collect_aux_hf_files,
+            _discover_hf_shards,
+        )
+
+        shard_paths, index_meta = _discover_hf_shards(
+            source_path, index_filename="model.safetensors.index.json"
+        )
+        merged_smalls = _collect_aux_hf_files(
+            source_path,
+            index_filename="model.safetensors.index.json",
+            max_aux_file_bytes=16 * 1024 * 1024,
+        )
+        if index_meta:
+            merged_smalls[HF_INDEX_METADATA_KEY] = json.dumps(
+                index_meta, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+    elif source_path.is_file():
+        HF_METADATA_RECORD_KEY = ""
+        shard_paths = [source_path]
+        merged_smalls = {}
+    else:
+        raise FileNotFoundError(f"offline checkpoint path does not exist: {source_path}")
+
+    if extra_small_records is not None:
+        for k, v in (_coerce_small_records(extra_small_records) or []):
+            merged_smalls[k] = bytes(v)
+
+    fp8_ext: dict[tuple[str, str], str] = {}
+    merged_st_meta: dict[str, str] = {}
+    seen_keys: set[tuple[str, str]] = set()
+    file_entries: list[tuple[str, str, str, list[int], int, int, int]] = []
+    for spath in shard_paths:
+        resolved_spath = spath.resolve()
+        file_idx = file_index_by_path.get(resolved_spath)
+        if file_idx is None:
+            file_idx = len(file_paths)
+            file_paths.append(resolved_spath)
+            file_index_by_path[resolved_spath] = file_idx
+        fsize = resolved_spath.stat().st_size
+        with resolved_spath.open("rb") as f:
+            resolved_entries, st_meta = _parse_safetensors_header_from_file(
+                f,
+                resolved_spath,
+                fsize,
+                class_resolver=class_resolver,
+                ext_dtypes_out=fp8_ext,
+            )
+        merged_st_meta.update(st_meta)
+        for file_offset, byte_len, canonical_name, tc, chronos_dt, shape in resolved_entries:
+            key = (canonical_name, tc)
+            if key in seen_keys:
+                raise ValueError(
+                    f"duplicate tensor {key!r} across safetensors shards in {source_path}"
+                )
+            seen_keys.add(key)
+            file_entries.append(
+                (canonical_name, tc, chronos_dt, shape, file_idx, file_offset, byte_len)
+            )
+
+    if merged_st_meta:
+        encoded_meta = json.dumps(merged_st_meta, sort_keys=True).encode("utf-8")
+        if "__safetensors_metadata__" not in merged_smalls:
+            merged_smalls["__safetensors_metadata__"] = encoded_meta
+        if is_hf_dir and HF_METADATA_RECORD_KEY not in merged_smalls:
+            merged_smalls[HF_METADATA_RECORD_KEY] = encoded_meta
+    _merge_ext_dtypes_record(merged_smalls, fp8_ext)
+    small_items: list[tuple[str, Any]] | None = (
+        list(merged_smalls.items()) if merged_smalls else None
+    )
+    return file_entries, small_items
+
+
 class SeriesStore:
     """Unified ChronosDB v2 storage handle (`manifest.bin` + `wal.log` + `sNNNNNN.seg`)."""
 
@@ -132,6 +236,10 @@ class SeriesStore:
         async_staging_pressure_relief: bool = True,
         async_staging_min_avail_bytes: int = 2 * 1024 * 1024 * 1024,
         async_staging_min_avail_pct: int = 15,
+        delta_batch_steps: int = 16,
+        early_batch_reset: bool = True,
+        auto_prune_keep_steps: int | None = None,
+        auto_prune_keep_views: bool = False,
     ) -> SeriesStore:
         raw_schema = None
         if schema is not None:
@@ -171,6 +279,10 @@ class SeriesStore:
             async_staging_pressure_relief=async_staging_pressure_relief,
             async_staging_min_avail_bytes=async_staging_min_avail_bytes,
             async_staging_min_avail_pct=async_staging_min_avail_pct,
+            delta_batch_steps=delta_batch_steps,
+            early_batch_reset=early_batch_reset,
+            auto_prune_keep_steps=auto_prune_keep_steps,
+            auto_prune_keep_views=auto_prune_keep_views,
         )
         return cls(core)
 
@@ -191,6 +303,10 @@ class SeriesStore:
         async_staging_pressure_relief: bool | None = None,
         async_staging_min_avail_bytes: int | None = None,
         async_staging_min_avail_pct: int | None = None,
+        early_batch_reset: bool | None = None,
+        auto_prune_keep_steps: int | None = None,
+        disable_auto_prune: bool = False,
+        auto_prune_keep_views: bool | None = None,
     ) -> SeriesStore:
         return cls(
             PySeriesStore.open(
@@ -207,6 +323,10 @@ class SeriesStore:
                 async_staging_pressure_relief=async_staging_pressure_relief,
                 async_staging_min_avail_bytes=async_staging_min_avail_bytes,
                 async_staging_min_avail_pct=async_staging_min_avail_pct,
+                early_batch_reset=early_batch_reset,
+                auto_prune_keep_steps=auto_prune_keep_steps,
+                disable_auto_prune=disable_auto_prune,
+                auto_prune_keep_views=auto_prune_keep_views,
             )
         )
 
@@ -227,6 +347,10 @@ class SeriesStore:
         async_staging_pressure_relief: bool | None = None,
         async_staging_min_avail_bytes: int | None = None,
         async_staging_min_avail_pct: int | None = None,
+        early_batch_reset: bool | None = None,
+        auto_prune_keep_steps: int | None = None,
+        disable_auto_prune: bool = False,
+        auto_prune_keep_views: bool | None = None,
     ) -> tuple[SeriesStore, RecoveryReport]:
         core, rep = PySeriesStore.open_recover(
             path,
@@ -242,6 +366,10 @@ class SeriesStore:
             async_staging_pressure_relief=async_staging_pressure_relief,
             async_staging_min_avail_bytes=async_staging_min_avail_bytes,
             async_staging_min_avail_pct=async_staging_min_avail_pct,
+            early_batch_reset=early_batch_reset,
+            auto_prune_keep_steps=auto_prune_keep_steps,
+            disable_auto_prune=disable_auto_prune,
+            auto_prune_keep_views=auto_prune_keep_views,
         )
         return cls(core), RecoveryReport(
             used_prev_manifest=bool(rep["used_prev_manifest"]),
@@ -276,6 +404,31 @@ class SeriesStore:
     @property
     def step_ids(self) -> list[int]:
         return self._core.step_ids()
+
+    @property
+    def analytics_step_ids(self) -> list[int]:
+        """Returns sorted `step_id`s across both tiered `AnalyticsOnly` batches and restorable `Full` steps."""
+        return self._core.analytics_step_ids()
+
+    def batch_policy(self) -> dict[str, Any]:
+        """Returns a snapshot of synchronized delta-batch isolation and O(1) auto-prune settings."""
+        return self._core.batch_policy()
+
+    def configure_batch_policy(
+        self,
+        *,
+        early_batch_reset: bool | None = None,
+        auto_prune_keep_steps: int | None = None,
+        disable_auto_prune: bool = False,
+        auto_prune_keep_views: bool | None = None,
+    ) -> None:
+        """Updates `early_batch_reset` and O(1) `auto_prune_keep_steps` policies on an open store."""
+        self._core.configure_batch_policy(
+            early_batch_reset=early_batch_reset,
+            auto_prune_keep_steps=auto_prune_keep_steps,
+            disable_auto_prune=disable_auto_prune,
+            auto_prune_keep_views=auto_prune_keep_views,
+        )
 
     @property
     def segment_ids(self) -> list[int]:
@@ -590,3 +743,183 @@ class SeriesStore:
 
     def metrics(self) -> StoreMetrics:
         return StoreMetrics.from_raw_dict(self._core.metrics())
+
+    def optimize_chains(
+        self,
+        *,
+        preset: OptimizePresetName = "auto_knee",
+        max_epoch_steps: int = 32,
+        max_depth: int = 16,
+        max_read_amplification: float = 3.0,
+        stripe_threshold_bytes: int = 256 * 1024 * 1024,
+        stripe_chunk_bytes: int = 64 * 1024 * 1024,
+        max_open_bucket_fds: int = 32,
+    ) -> OptimizeReport:
+        """Post-training variable-length Skip-Tree delta reorganization on an existing `SeriesStore`."""
+        rep = self._core.optimize_chains(
+            preset=preset,
+            max_epoch_steps=int(max_epoch_steps),
+            max_depth=int(max_depth),
+            max_read_amplification=float(max_read_amplification),
+            stripe_threshold_bytes=int(stripe_threshold_bytes),
+            stripe_chunk_bytes=int(stripe_chunk_bytes),
+            max_open_bucket_fds=int(max_open_bucket_fds),
+        )
+        return OptimizeReport.from_raw_dict(rep)
+
+    @classmethod
+    def ingest_offline_series(
+        cls,
+        path: str | PathLike[str],
+        steps: str | PathLike[str] | Sequence[_OfflineStepSpec],
+        *,
+        preset: OptimizePresetName = "auto_knee",
+        max_epoch_steps: int = 32,
+        max_depth: int = 16,
+        max_read_amplification: float = 3.0,
+        stripe_threshold_bytes: int = 256 * 1024 * 1024,
+        stripe_chunk_bytes: int = 64 * 1024 * 1024,
+        max_open_bucket_fds: int = 32,
+        class_resolver: Callable[[str], str] | None = None,
+        pattern: str = "*.safetensors",
+        segment_steps: int = 16,
+        max_chain_depth: int = 8,
+        exact_zstd_level: int = 3,
+        fast_ingest: bool = False,
+        view: ViewConfig | None = None,
+        max_view_cache_bytes: int = 512 * 1024 * 1024,
+        max_exact_prev_cache_bytes: int | Literal["auto"] = "auto",
+        segment_max_bytes: int = 4 * 1024 * 1024 * 1024,
+        direct_segment_threshold_bytes: int = 256 * 1024 * 1024,
+        min_delta_savings_pct: int = 10,
+        m_max_chain_depth: int = 0,
+        max_keyframe_span: int = 8,
+        async_staging_pool_bytes: int = 0,
+        async_staging_pressure_relief: bool = True,
+        async_staging_min_avail_bytes: int = 2 * 1024 * 1024 * 1024,
+        async_staging_min_avail_pct: int = 15,
+        delta_batch_steps: int = 16,
+        early_batch_reset: bool = True,
+        auto_prune_keep_steps: int | None = None,
+        auto_prune_keep_views: bool = False,
+    ) -> tuple[SeriesStore, OptimizeReport]:
+        """Batch-ingests an offline checkpoint series into a new `SeriesStore` using Skip-Tree DP.
+
+        `steps` may be either:
+        - A directory path containing `.safetensors` checkpoint files (matched via `pattern`) or
+          per-step subdirectories (`checkpoint-*`, `step_*`), streamed directly from disk via Rust
+          `pread` without loading all checkpoints into Python RAM; or
+        - A sequence of `(step_id, source)` or `(step_id, source, small_records)` tuples where each
+          `source` is a `.safetensors` file path, a sharded HF checkpoint directory, or an in-memory
+          tensor collection (`Mapping` or `Sequence[TensorInput]`).
+        """
+        from .io_safetensors import _extract_step_id_from_name
+
+        resolved_specs: list[_OfflineStepSpec]
+        if isinstance(steps, (str, PathLike)):
+            src_dir = Path(steps)
+            if not src_dir.is_dir():
+                raise FileNotFoundError(f"offline checkpoint directory not found: {src_dir}")
+            st_files = sorted(p for p in src_dir.glob(pattern) if p.is_file())
+            if st_files:
+                resolved_specs = [
+                    (_extract_step_id_from_name(fp, idx), fp)
+                    for idx, fp in enumerate(st_files)
+                ]
+            else:
+                sub_dirs = sorted(
+                    d
+                    for d in src_dir.iterdir()
+                    if d.is_dir()
+                    and not d.name.startswith(".")
+                    and (
+                        (d / "model.safetensors.index.json").is_file()
+                        or any(p.is_file() for p in d.glob("*.safetensors"))
+                    )
+                )
+                if not sub_dirs:
+                    raise FileNotFoundError(
+                        f"no {pattern!r} files or sharded safetensors subdirectories found in {src_dir}"
+                    )
+                resolved_specs = [
+                    (_extract_step_id_from_name(sd, idx), sd)
+                    for idx, sd in enumerate(sub_dirs)
+                ]
+        else:
+            resolved_specs = list(steps)
+
+        file_paths: list[Path] = []
+        file_index_by_path: dict[Path, int] = {}
+        core_steps: list[
+            tuple[
+                int,
+                list[tuple[str, str, str, list[int], Any]],
+                list[tuple[str, str, str, list[int], int, int, int]],
+                list[tuple[str, Any]] | None,
+            ]
+        ] = []
+        for item in resolved_specs:
+            if len(item) == 2:
+                sid, source = item
+                extra_smalls: _SmallRecordsInput = None
+            elif len(item) == 3:
+                sid, source, extra_smalls = item
+            else:
+                raise ValueError(
+                    f"expected (step_id, source[, small_records]) tuple in ingest_offline_series, got len={len(item)}"
+                )
+            if isinstance(source, (str, PathLike)):
+                file_entries, small_items = _prepare_offline_safetensors_step(
+                    Path(source),
+                    file_paths,
+                    file_index_by_path,
+                    class_resolver=class_resolver,
+                    extra_small_records=extra_smalls,
+                )
+                core_steps.append((int(sid), [], file_entries, small_items))
+            else:
+                mem_entries = _coerce_tensors(source)
+                small_items = _coerce_small_records(extra_smalls)
+                core_steps.append((int(sid), mem_entries, [], small_items))
+
+        vcfg = view if view is not None else ViewConfig()
+        core, rep = PySeriesStore.ingest_offline_series(
+            path,
+            core_steps,
+            file_paths=file_paths or None,
+            preset=preset,
+            max_epoch_steps=int(max_epoch_steps),
+            max_depth=int(max_depth),
+            max_read_amplification=float(max_read_amplification),
+            stripe_threshold_bytes=int(stripe_threshold_bytes),
+            stripe_chunk_bytes=int(stripe_chunk_bytes),
+            max_open_bucket_fds=int(max_open_bucket_fds),
+            segment_steps=segment_steps,
+            max_chain_depth=max_chain_depth,
+            exact_zstd_level=exact_zstd_level,
+            fast_ingest=fast_ingest,
+            view_enabled=vcfg.enabled,
+            view_block_elems=vcfg.block_elems,
+            view_keyframe=vcfg.view_keyframe,
+            view_zstd_level=vcfg.zstd_level,
+            tau_f32=vcfg.tau_f32,
+            tau_bf16=vcfg.tau_bf16,
+            tau_f16=vcfg.tau_f16,
+            view_dtype_mask=vcfg.dtype_mask(),
+            max_view_cache_bytes=max_view_cache_bytes,
+            max_exact_prev_cache_bytes=max_exact_prev_cache_bytes,
+            segment_max_bytes=segment_max_bytes,
+            direct_segment_threshold_bytes=direct_segment_threshold_bytes,
+            min_delta_savings_pct=min_delta_savings_pct,
+            m_max_chain_depth=m_max_chain_depth,
+            max_keyframe_span=max_keyframe_span,
+            async_staging_pool_bytes=async_staging_pool_bytes,
+            async_staging_pressure_relief=async_staging_pressure_relief,
+            async_staging_min_avail_bytes=async_staging_min_avail_bytes,
+            async_staging_min_avail_pct=async_staging_min_avail_pct,
+            delta_batch_steps=delta_batch_steps,
+            early_batch_reset=early_batch_reset,
+            auto_prune_keep_steps=auto_prune_keep_steps,
+            auto_prune_keep_views=auto_prune_keep_views,
+        )
+        return cls(core), OptimizeReport.from_raw_dict(rep)
