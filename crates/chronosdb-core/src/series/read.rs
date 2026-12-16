@@ -13,7 +13,7 @@ use crate::segment::{
     SegmentReader, SEC_OPTIMIZER, SEC_SMALL, SEC_SUMMARY, SEC_VIEW, SEC_WEIGHTS,
 };
 use crate::summary::TensorSummary;
-use crate::types::{DType, DerivedRule, PredMode, TensorClass};
+use crate::types::{DType, DerivedRule, PredMode, SegmentTierState, TensorClass};
 use crate::view::decode_view_unit;
 use crate::wal::{scan_wal, WAL_FILENAME};
 use crate::wire::SmallRecord;
@@ -37,15 +37,26 @@ impl SeriesState {
         crate::segment::read_exact_at(file, offset, len_usize)
     }
 
+    pub(super) fn missing_restorable_step_err(&self, step_id: u64) -> ChronosError {
+        if self.analytics_only_locs.contains_key(&step_id) {
+            ChronosError::InvalidState(format!(
+                "step {step_id} has been auto-pruned to analytics-only tier (exact weights and optimizer blocks removed)"
+            ))
+        } else {
+            ChronosError::InvalidState(format!("step {step_id} not found in series"))
+        }
+    }
+
     pub(super) fn get_block_entry(
         &self,
         step_id: u64,
         tensor_id: u32,
         tensor_class: TensorClass,
     ) -> Result<(&SegBlockEntry, StepLoc)> {
-        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
-            ChronosError::InvalidState(format!("step {step_id} not found in series"))
-        })?;
+        let loc = *self
+            .step_to_loc
+            .get(&step_id)
+            .ok_or_else(|| self.missing_restorable_step_err(step_id))?;
         match loc {
             StepLoc::Segment(seg_id) => {
                 let seg = self.segments.get(&seg_id).ok_or_else(|| {
@@ -95,9 +106,10 @@ impl SeriesState {
     }
 
     pub(super) fn step_blocks(&self, step_id: u64) -> Result<(Vec<SegBlockEntry>, StepLoc)> {
-        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
-            ChronosError::InvalidState(format!("step {step_id} not found in series"))
-        })?;
+        let loc = *self
+            .step_to_loc
+            .get(&step_id)
+            .ok_or_else(|| self.missing_restorable_step_err(step_id))?;
         match loc {
             StepLoc::Segment(seg_id) => {
                 let seg = self.segments.get(&seg_id).ok_or_else(|| {
@@ -115,9 +127,10 @@ impl SeriesState {
     }
 
     pub(super) fn step_smalls(&self, step_id: u64) -> Result<(Vec<SegSmallEntry>, StepLoc)> {
-        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
-            ChronosError::InvalidState(format!("step {step_id} not found in series"))
-        })?;
+        let loc = *self
+            .step_to_loc
+            .get(&step_id)
+            .ok_or_else(|| self.missing_restorable_step_err(step_id))?;
         match loc {
             StepLoc::Segment(seg_id) => {
                 let seg = self.segments.get(&seg_id).ok_or_else(|| {
@@ -134,78 +147,132 @@ impl SeriesState {
         }
     }
 
-    pub(super) fn step_summaries(&self, step_id: u64) -> Result<(Vec<SegSummaryEntry>, StepLoc)> {
-        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
-            ChronosError::InvalidState(format!("step {step_id} not found in series"))
-        })?;
-        match loc {
-            StepLoc::Segment(seg_id) => {
-                let seg = self.segments.get(&seg_id).ok_or_else(|| {
-                    ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
-                })?;
-                Ok((seg.step_summaries(step_id).into_iter().cloned().collect(), loc))
-            }
-            StepLoc::Wal => {
-                let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
-                    ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
-                })?;
-                Ok((wstep.summaries.clone(), loc))
-            }
+    /// Resolves `CKSU` summary entries across both restorable `Full`/WAL steps and tiered `AnalyticsOnly` batches.
+    pub(super) fn step_summaries_any(
+        &self,
+        step_id: u64,
+    ) -> Result<(Vec<SegSummaryEntry>, StepLoc)> {
+        if let Some(&loc) = self.step_to_loc.get(&step_id) {
+            return match loc {
+                StepLoc::Segment(seg_id) => {
+                    let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                    })?;
+                    Ok((seg.step_summaries(step_id).into_iter().cloned().collect(), loc))
+                }
+                StepLoc::Wal => {
+                    let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
+                    })?;
+                    Ok((wstep.summaries.clone(), loc))
+                }
+            };
         }
+        if let Some(&seg_opt) = self.analytics_only_locs.get(&step_id) {
+            return match seg_opt {
+                Some(seg_id) => {
+                    let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                    })?;
+                    Ok((
+                        seg.step_summaries(step_id).into_iter().cloned().collect(),
+                        StepLoc::Segment(seg_id),
+                    ))
+                }
+                None => Ok((Vec::new(), StepLoc::Wal)),
+            };
+        }
+        Err(ChronosError::InvalidState(format!(
+            "step {step_id} not found in series"
+        )))
     }
 
-    pub(super) fn step_views(&self, step_id: u64) -> Result<(Vec<SegViewEntry>, StepLoc)> {
-        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
-            ChronosError::InvalidState(format!("step {step_id} not found in series"))
-        })?;
-        match loc {
-            StepLoc::Segment(seg_id) => {
-                let seg = self.segments.get(&seg_id).ok_or_else(|| {
-                    ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
-                })?;
-                Ok((seg.step_views(step_id).into_iter().cloned().collect(), loc))
-            }
-            StepLoc::Wal => {
-                let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
-                    ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
-                })?;
-                Ok((wstep.views.clone(), loc))
-            }
+    /// Resolves `CKVW` view entries across both restorable `Full`/WAL steps and tiered `AnalyticsOnly` batches.
+    pub(super) fn step_views_any(&self, step_id: u64) -> Result<(Vec<SegViewEntry>, StepLoc)> {
+        if let Some(&loc) = self.step_to_loc.get(&step_id) {
+            return match loc {
+                StepLoc::Segment(seg_id) => {
+                    let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                    })?;
+                    Ok((seg.step_views(step_id).into_iter().cloned().collect(), loc))
+                }
+                StepLoc::Wal => {
+                    let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
+                    })?;
+                    Ok((wstep.views.clone(), loc))
+                }
+            };
         }
+        if let Some(&seg_opt) = self.analytics_only_locs.get(&step_id) {
+            if self.analytics_step_had_stripped_views(step_id) {
+                return Err(ChronosError::InvalidState(format!(
+                    "step {step_id} views were removed during auto-prune (auto_prune_keep_views=false)"
+                )));
+            }
+            return match seg_opt {
+                Some(seg_id) => {
+                    let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                    })?;
+                    let entries: Vec<SegViewEntry> =
+                        seg.step_views(step_id).into_iter().cloned().collect();
+                    Ok((entries, StepLoc::Segment(seg_id)))
+                }
+                None => Ok((Vec::new(), StepLoc::Wal)),
+            };
+        }
+        Err(ChronosError::InvalidState(format!(
+            "step {step_id} not found in series"
+        )))
     }
 
     pub(super) fn get_view_entry(&self, step_id: u64, tensor_id: u32) -> Result<(&SegViewEntry, StepLoc)> {
-        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
-            ChronosError::InvalidState(format!("step {step_id} not found in series"))
-        })?;
-        match loc {
-            StepLoc::Segment(seg_id) => {
-                let seg = self.segments.get(&seg_id).ok_or_else(|| {
-                    ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
-                })?;
-                let entry = seg.find_view(step_id, tensor_id).ok_or_else(|| {
-                    ChronosError::CorruptBlock(format!(
-                        "ViewUnit (step={step_id}, tensor_id={tensor_id}) missing in segment {seg_id}"
-                    ))
-                })?;
-                Ok((entry, loc))
-            }
-            StepLoc::Wal => {
-                let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
-                    ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
-                })?;
-                let entry = wstep
-                    .views
-                    .iter()
-                    .find(|v| v.step_id == step_id && v.tensor_id == tensor_id)
-                    .ok_or_else(|| {
+        if let Some(&loc) = self.step_to_loc.get(&step_id) {
+            return match loc {
+                StepLoc::Segment(seg_id) => {
+                    let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                    })?;
+                    let entry = seg.find_view(step_id, tensor_id).ok_or_else(|| {
                         ChronosError::CorruptBlock(format!(
-                            "ViewUnit (step={step_id}, tensor_id={tensor_id}) missing in WAL"
+                            "ViewUnit (step={step_id}, tensor_id={tensor_id}) missing in segment {seg_id}"
                         ))
                     })?;
-                Ok((entry, loc))
-            }
+                    Ok((entry, loc))
+                }
+                StepLoc::Wal => {
+                    let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
+                    })?;
+                    let entry = wstep
+                        .views
+                        .iter()
+                        .find(|v| v.step_id == step_id && v.tensor_id == tensor_id)
+                        .ok_or_else(|| {
+                            ChronosError::CorruptBlock(format!(
+                                "ViewUnit (step={step_id}, tensor_id={tensor_id}) missing in WAL"
+                            ))
+                        })?;
+                    Ok((entry, loc))
+                }
+            };
         }
+        if let Some(&Some(seg_id)) = self.analytics_only_locs.get(&step_id) {
+            let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+            })?;
+            let entry = seg.find_view(step_id, tensor_id).ok_or_else(|| {
+                ChronosError::CorruptBlock(format!(
+                    "ViewUnit (step={step_id}, tensor_id={tensor_id}) missing in AnalyticsOnly segment {seg_id}"
+                ))
+            })?;
+            return Ok((entry, StepLoc::Segment(seg_id)));
+        }
+        Err(ChronosError::InvalidState(format!(
+            "step {step_id} not found in series"
+        )))
     }
 
     pub(super) fn read_and_validate_block(
@@ -1259,9 +1326,7 @@ impl SeriesStore {
                 let mut out = Vec::with_capacity(step_ids.len());
                 for &sid in step_ids {
                     if !st.step_to_loc.contains_key(&sid) {
-                        return Err(ChronosError::InvalidState(format!(
-                            "step {sid} not found in series"
-                        )));
+                        return Err(st.missing_restorable_step_err(sid));
                     }
                     out.push((sid, Vec::new()));
                 }
@@ -1397,7 +1462,7 @@ impl SeriesStore {
         })?;
         let target_steps: Vec<u64> = match step_ids {
             Some(s) => s.to_vec(),
-            None => st.step_ids(),
+            None => st.view_step_ids(),
         };
         let filter_set: Option<HashSet<&str>> =
             tensor_names.map(|names| names.iter().map(String::as_str).collect());
@@ -1406,7 +1471,7 @@ impl SeriesStore {
         let mut out = Vec::with_capacity(target_steps.len());
 
         for sid in target_steps {
-            let (views, _) = st.step_views(sid)?;
+            let (views, _) = st.step_views_any(sid)?;
             let mut step_out = Vec::new();
             for v in views {
                 let schema = st.manifest.tensor_by_id(v.tensor_id).ok_or_else(|| {
@@ -1443,7 +1508,7 @@ impl SeriesStore {
         })?;
         let target_steps: Vec<u64> = match step_ids {
             Some(s) => s.to_vec(),
-            None => st.step_ids(),
+            None => st.analytics_step_ids(),
         };
         let filter_set: Option<HashSet<&str>> =
             tensor_names.map(|names| names.iter().map(String::as_str).collect());
@@ -1451,7 +1516,7 @@ impl SeriesStore {
         let mut seg_summary_cache: HashMap<u32, (u64, Vec<u8>)> = HashMap::new();
         let mut out = Vec::with_capacity(target_steps.len());
         for sid in target_steps {
-            let (entries, loc) = st.step_summaries(sid)?;
+            let (entries, loc) = st.step_summaries_any(sid)?;
             let mut step_out = Vec::new();
             for se in entries {
                 let schema = st.manifest.tensor_by_id(se.tensor_id).ok_or_else(|| {
@@ -1576,9 +1641,7 @@ impl SeriesStore {
                 ChronosError::InvalidState("state lock poisoned".to_string())
             })?;
             if !st.step_to_loc.contains_key(&step_id) {
-                return Err(ChronosError::InvalidState(format!(
-                    "step {step_id} not found in series"
-                )));
+                return Err(st.missing_restorable_step_err(step_id));
             }
             return Ok(Vec::new());
         }
@@ -1854,14 +1917,27 @@ impl SeriesStore {
         let mut block_memo = HashMap::new();
         let mut view_memo = HashMap::new();
 
-        // Re-validate segment footers/indices and decode every record across all steps
+        // Re-validate segment footers/indices and tier invariants across all segments
+        let tier_by_seg: HashMap<u32, SegmentTierState> = st
+            .manifest
+            .segments
+            .iter()
+            .map(|m| (m.segment_id, m.tier_state))
+            .collect();
         for (&seg_id, seg) in &st.segments {
-            let _reopened = SegmentReader::open(seg.path(), seg_id)?;
+            let reopened = SegmentReader::open(seg.path(), seg_id)?;
+            if tier_by_seg.get(&seg_id) == Some(&SegmentTierState::AnalyticsOnly)
+                && (!reopened.index().blocks.is_empty() || !reopened.index().smalls.is_empty())
+            {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "AnalyticsOnly segment {seg_id} contains exact blocks or small records"
+                )));
+            }
         }
 
-        let all_steps = st.step_ids();
-        for &sid in &all_steps {
-            let (sums, sum_loc) = st.step_summaries(sid)?;
+        let all_analytics_steps = st.analytics_step_ids();
+        for &sid in &all_analytics_steps {
+            let (sums, sum_loc) = st.step_summaries_any(sid)?;
             for su in sums {
                 let raw = st.read_entry_bytes(sum_loc, su.file_offset, su.total_len)?;
                 let decoded = TensorSummary::decode(&raw)?;
@@ -1873,37 +1949,41 @@ impl SeriesStore {
                 verified_summaries += 1;
             }
 
-            let (views, _) = st.step_views(sid)?;
-            for v in views {
-                let _ = st.decode_view_cached(sid, v.tensor_id, &mut view_memo)?;
-                verified_views += 1;
-            }
-
-            let (blocks, _) = st.step_blocks(sid)?;
-            block_memo.clear();
-            for b in blocks {
-                let _ = st.decode_block_cached(sid, b.tensor_id, b.tensor_class, &mut block_memo)?;
-                verified_blocks += 1;
-            }
-            block_memo.clear();
-
-            let (smalls, small_loc) = st.step_smalls(sid)?;
-            for sm in smalls {
-                let raw = st.read_entry_bytes(small_loc, sm.file_offset, sm.total_len)?;
-                let (rec, _) = SmallRecord::decode(&raw)?;
-                if rec.step_id != sid || rec.name != sm.name {
-                    return Err(ChronosError::CorruptBlock(
-                        "SmallRecord verification mismatch".to_string(),
-                    ));
+            if let Ok((views, _)) = st.step_views_any(sid) {
+                for v in views {
+                    let _ = st.decode_view_cached(sid, v.tensor_id, &mut view_memo)?;
+                    verified_views += 1;
                 }
-                verified_smalls += 1;
+            }
+
+            if st.step_to_loc.contains_key(&sid) {
+                let (blocks, _) = st.step_blocks(sid)?;
+                block_memo.clear();
+                for b in blocks {
+                    let _ =
+                        st.decode_block_cached(sid, b.tensor_id, b.tensor_class, &mut block_memo)?;
+                    verified_blocks += 1;
+                }
+                block_memo.clear();
+
+                let (smalls, small_loc) = st.step_smalls(sid)?;
+                for sm in smalls {
+                    let raw = st.read_entry_bytes(small_loc, sm.file_offset, sm.total_len)?;
+                    let (rec, _) = SmallRecord::decode(&raw)?;
+                    if rec.step_id != sid || rec.name != sm.name {
+                        return Err(ChronosError::CorruptBlock(
+                            "SmallRecord verification mismatch".to_string(),
+                        ));
+                    }
+                    verified_smalls += 1;
+                }
             }
         }
 
         Ok(VerifyReport {
             n_segments: st.segments.len(),
             n_wal_steps: st.wal_steps.len(),
-            n_steps: all_steps.len(),
+            n_steps: all_analytics_steps.len(),
             verified_summaries,
             verified_views,
             verified_blocks,
@@ -1989,8 +2069,8 @@ impl SeriesStore {
         let _ = self.wait_until_idle();
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
-        for &sid in &st.step_ids() {
-            if let Ok((views, _)) = st.step_views(sid) {
+        for &sid in &st.view_step_ids() {
+            if let Ok((views, _)) = st.step_views_any(sid) {
                 for v in views {
                     out.push((v.step_id, v.tensor_id, v.ref_step_id));
                 }

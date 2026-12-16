@@ -19,9 +19,13 @@ use crate::segment::{
     is_weights_section_class, sync_dir, SegBlockEntry, SegSmallEntry, SegSummaryEntry, SegViewEntry,
     SegmentWriter, StreamingSegmentWriter,
 };
-use crate::summary::{is_summary_eligible_dtype, MStats, SummaryAccumulator, VStats};
+use crate::summary::{
+    is_summary_eligible_dtype, MStats, SummaryAccumulator, TensorSummary, VStats,
+    SUMMARY_FLAG_HAS_UPD_REF, SUMMARY_FLAG_HAS_V,
+};
 use crate::types::{
-    Codec, DType, DerivedRule, PredMode, TensorClass, TransformMode, DEFAULT_CHUNK_ELEMS,
+    Codec, DType, DerivedRule, PredMode, SegmentTierState, TensorClass, TransformMode,
+    BATCH_ID_UNPARTITIONED, DEFAULT_CHUNK_ELEMS, MAX_CHAIN_DEPTH,
 };
 use crate::view::{encode_view_unit, ViewConfig};
 use crate::wal::{
@@ -36,6 +40,170 @@ use super::{
     AsyncFinishGuard, AsyncIngestJob, AsyncIngestWorker, AsyncStatus, SeriesState, SeriesStore,
     SharedTensorInput, StepLoc, TensorBytes, TensorInput, WriteState, INGEST_BATCH_TARGET_BYTES,
 };
+
+#[derive(Clone)]
+struct StepBatchPlan {
+    batch_id: u64,
+    /// `0`-based step position inside `batch_id` (`0` = 100% Keyframe barrier).
+    step_pos_in_batch: u32,
+    batch_anchor_step_id: u64,
+    opening_new_batch: bool,
+    step_ordinal: u64,
+}
+
+fn median_f64(vals: &mut [f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f64::total_cmp);
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        Some(vals[mid])
+    } else {
+        Some(0.5 * (vals[mid - 1] + vals[mid]))
+    }
+}
+
+/// Evaluates `SEC_SUMMARY`-guided Early Batch Reset (`early_batch_reset`) and updates post-step
+/// batch metadata without touching disk (0 extra I/O).
+#[allow(clippy::type_complexity)]
+fn evaluate_post_step_batch_meta(
+    ws: &WriteState,
+    plan: &StepBatchPlan,
+    summaries: &[TensorSummary],
+) -> (
+    WalCommitBatchMeta,
+    HashMap<u32, [u32; 64]>,
+    HashMap<u32, u64>,
+) {
+    let mut next_v_hist = ws.prev_v_hist.clone();
+    let mut next_nonfinite = ws.prev_nonfinite.clone();
+    let mut has_nonfinite_regime_change = false;
+    for s in summaries {
+        let prev_nf = ws.prev_nonfinite.get(&s.tensor_id).copied();
+        if (s.nonfinite > 0 && prev_nf != Some(s.nonfinite) && !(prev_nf.is_none() && plan.step_pos_in_batch == 0))
+            || (plan.step_pos_in_batch > 0 && s.nonfinite != prev_nf.unwrap_or(0))
+        {
+            has_nonfinite_regime_change = true;
+        }
+        next_nonfinite.insert(s.tensor_id, s.nonfinite);
+    }
+
+    let mut upd_vals: Vec<f64> = Vec::with_capacity(summaries.len());
+    let mut vhist_l1_vals: Vec<f64> = Vec::with_capacity(summaries.len());
+
+    for s in summaries {
+        if (s.flags & SUMMARY_FLAG_HAS_UPD_REF) != 0 && s.upd_ref_step != u64::MAX {
+            let delta_ord = match ws.step_ordinals.get(&s.upd_ref_step) {
+                Some(&ref_ord) if plan.step_ordinal > ref_ord => {
+                    (plan.step_ordinal - ref_ord) as f64
+                }
+                _ => 1.0,
+            };
+            let per_step = s.upd_ratio / delta_ord;
+            if per_step.is_finite() && per_step >= 0.0 {
+                upd_vals.push(per_step);
+            }
+        }
+        if (s.flags & SUMMARY_FLAG_HAS_V) != 0 {
+            if let Some(prev_h) = ws.prev_v_hist.get(&s.tensor_id) {
+                let sum_curr: u64 = s.v_hist.iter().map(|&x| u64::from(x)).sum();
+                let sum_prev: u64 = prev_h.iter().map(|&x| u64::from(x)).sum();
+                let tv_dist = if sum_curr == 0 && sum_prev == 0 {
+                    0.0
+                } else if sum_curr == 0 || sum_prev == 0 {
+                    1.0
+                } else {
+                    let inv_c = 1.0 / (sum_curr as f64);
+                    let inv_p = 1.0 / (sum_prev as f64);
+                    let mut l1 = 0.0_f64;
+                    for (&cv, &pv) in s.v_hist.iter().zip(prev_h.iter()) {
+                        let p_b = (cv as f64) * inv_c;
+                        let q_b = (pv as f64) * inv_p;
+                        l1 += (p_b - q_b).abs();
+                    }
+                    0.5 * l1
+                };
+                vhist_l1_vals.push(tv_dist);
+            }
+            next_v_hist.insert(s.tensor_id, s.v_hist);
+        }
+    }
+
+    let med_upd = median_f64(&mut upd_vals);
+    let med_vhist_l1 = median_f64(&mut vhist_l1_vals);
+
+    let mut next_force_reset = false;
+    let mut next_needs_reseed = ws.ema_needs_reseed;
+    let mut next_ema = ws.ema_median_upd_ratio;
+
+    if ws.config.early_batch_reset {
+        let mut anomaly = has_nonfinite_regime_change;
+        if !anomaly {
+            match plan.step_pos_in_batch {
+                0 => {
+                    // Rule 2 (`steps_in_batch == 0`): do NOT seed or update EMA because any
+                    // cached reference belongs to the regime prior to the batch boundary.
+                }
+                1 => {
+                    // Rule 3 (`steps_in_batch == 1`): seed/re-seed EMA directly with clean intra-batch baseline.
+                    if let Some(m_upd) = med_upd {
+                        if next_ema.is_none() || next_needs_reseed {
+                            next_ema = Some(m_upd);
+                            next_needs_reseed = false;
+                        } else if let Some(ema) = next_ema {
+                            next_ema = Some(0.8 * ema + 0.2 * m_upd);
+                        }
+                    }
+                }
+                _ => {
+                    // Rule 4 (`steps_in_batch >= 2`): detect regime spikes in `upd_ratio` or `v_hist` L1 shift.
+                    if !next_needs_reseed {
+                        if let (Some(m_upd), Some(ema)) = (med_upd, next_ema) {
+                            let thresh = (4.0 * ema).max(0.05);
+                            if m_upd > thresh {
+                                anomaly = true;
+                            }
+                        }
+                    }
+                    if let Some(m_l1) = med_vhist_l1 {
+                        if m_l1 > 0.35 {
+                            anomaly = true;
+                        }
+                    }
+                    if !anomaly {
+                        if let Some(m_upd) = med_upd {
+                            if next_ema.is_none() || next_needs_reseed {
+                                next_ema = Some(m_upd);
+                                next_needs_reseed = false;
+                            } else if let Some(ema) = next_ema {
+                                next_ema = Some(0.8 * ema + 0.2 * m_upd);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if anomaly {
+            next_force_reset = true;
+            next_needs_reseed = true;
+            // Do NOT update `next_ema` with the anomalous spike so the detector is never poisoned.
+        }
+    }
+
+    (
+        WalCommitBatchMeta {
+            batch_id: plan.batch_id,
+            steps_in_batch: plan.step_pos_in_batch.saturating_add(1),
+            batch_anchor_step_id: plan.batch_anchor_step_id,
+            force_next_batch_reset: next_force_reset,
+            ema_needs_reseed: next_needs_reseed,
+            ema_median_upd_ratio: next_ema,
+        },
+        next_v_hist,
+        next_nonfinite,
+    )
+}
 
 #[derive(Default)]
 struct IngestBlockCounts {
@@ -309,16 +477,81 @@ impl SeriesStore {
             }
         }
 
-        let mut working_manifest = {
+        let (has_prior_wal, latest_full_unpartitioned, had_any_history) = {
             let st = self.state.read().map_err(|_| {
                 ChronosError::InvalidState("state lock poisoned".to_string())
             })?;
-            if st.step_to_loc.contains_key(&step_id) {
+            if st.has_any_step(step_id) {
                 return Err(ChronosError::InvalidState(format!(
                     "step_id {step_id} already exists in series"
                 )));
             }
+            ws.ensure_prev_summaries_rehydrated(&st);
+            let latest_unpart = st.wal_steps.is_empty()
+                && st
+                    .manifest
+                    .segments
+                    .iter()
+                    .rev()
+                    .find(|m| m.tier_state == SegmentTierState::Full)
+                    .is_some_and(|m| m.batch_id == BATCH_ID_UNPARTITIONED);
+            let any_hist = !st.manifest.segments.is_empty()
+                || !st.manifest.empty_analytics_steps.is_empty()
+                || !st.wal_steps.is_empty();
+            (!st.wal_steps.is_empty(), latest_unpart, any_hist)
+        };
+
+        let opening_new_batch = ws.steps_in_batch == 0
+            || ws.force_next_batch_reset
+            || ws.steps_in_batch >= ws.config.delta_batch_steps.max(1)
+            || latest_full_unpartitioned;
+
+        // If opening a new batch while prior-batch steps still live in `wal.log`, flush first so
+        // every `.seg` belongs strictly to a single `batch_id` (`1..N` `.seg` per `batch_id`).
+        if opening_new_batch && has_prior_wal {
+            self.flush_with_write_state(&mut ws)?;
+        }
+
+        let mut working_manifest = {
+            let st = self.state.read().map_err(|_| {
+                ChronosError::InvalidState("state lock poisoned".to_string())
+            })?;
             st.manifest.clone()
+        };
+
+        let batch_plan = if opening_new_batch {
+            let is_very_first_batch = !had_any_history
+                && ws.steps_in_batch == 0
+                && ws.current_batch_id == 0
+                && !ws.force_next_batch_reset;
+            let next_bid = if is_very_first_batch {
+                0
+            } else {
+                let max_seg_bid = working_manifest
+                    .segments
+                    .iter()
+                    .filter(|m| m.batch_id != BATCH_ID_UNPARTITIONED)
+                    .map(|m| m.batch_id)
+                    .max();
+                max_seg_bid
+                    .map_or(ws.current_batch_id, |m| m.max(ws.current_batch_id))
+                    .saturating_add(1)
+            };
+            StepBatchPlan {
+                batch_id: next_bid,
+                step_pos_in_batch: 0,
+                batch_anchor_step_id: step_id,
+                opening_new_batch: true,
+                step_ordinal: ws.next_step_ordinal,
+            }
+        } else {
+            StepBatchPlan {
+                batch_id: ws.current_batch_id,
+                step_pos_in_batch: ws.steps_in_batch,
+                batch_anchor_step_id: ws.batch_anchor_step_id,
+                opening_new_batch: false,
+                step_ordinal: ws.next_step_ordinal,
+            }
         };
 
         let mut manifest_dirty = false;
@@ -344,6 +577,7 @@ impl SeriesStore {
         }
 
         if manifest_dirty {
+            ws.sync_batch_state_to_manifest(&mut working_manifest);
             working_manifest.save_atomic(&self.dir)?;
             let mut st = self.state.write().map_err(|_| {
                 ChronosError::InvalidState("state write lock poisoned".to_string())
@@ -374,7 +608,7 @@ impl SeriesStore {
                 }
             }
         }
-        let schema_epoch = working_manifest.tensors.len() as u64;
+        let schema_epoch = working_manifest.next_tensor_id as u64;
         ws.evaluate_step_warnings(
             schema_epoch,
             master_v_bytes,
@@ -389,6 +623,7 @@ impl SeriesStore {
             self.ingest_step_direct_to_segment(
                 &mut ws,
                 step_id,
+                &batch_plan,
                 &metas,
                 provider,
                 &tensor_ids,
@@ -401,6 +636,7 @@ impl SeriesStore {
             self.ingest_step_to_wal(
                 &mut ws,
                 step_id,
+                &batch_plan,
                 &metas,
                 provider,
                 &tensor_ids,
@@ -411,6 +647,9 @@ impl SeriesStore {
         };
         let out = match res {
             Ok((written, counts)) => {
+                if ws.config.auto_prune_keep_steps.is_some() {
+                    self.auto_prune_closed_batches(&mut ws)?;
+                }
                 self.metrics.record_ingest(
                     total_raw_bytes,
                     written as u64,
@@ -443,6 +682,7 @@ impl SeriesStore {
         ws: &mut WriteState,
         st: &SeriesState,
         metrics: &AtomicMetrics,
+        batch_plan: &StepBatchPlan,
         batch_indices: &[usize],
         metas: &'a [TensorBatchMeta],
         extracted: &HashMap<usize, TensorBytes>,
@@ -453,6 +693,7 @@ impl SeriesStore {
     ) -> Result<Vec<BatchEncodeJob<'a>>> {
         let mut jobs = Vec::with_capacity(batch_indices.len());
         let view_cfg = ws.config.view;
+        let force_keyframe = batch_plan.step_pos_in_batch == 0;
 
         for &idx in batch_indices {
             let m = &metas[idx];
@@ -514,26 +755,43 @@ impl SeriesStore {
             };
 
             let class_max_depth = if m.tensor_class == TensorClass::M {
-                ws.config.m_max_chain_depth
+                ws.config.m_max_chain_depth.min(MAX_CHAIN_DEPTH)
             } else {
-                ws.config.max_chain_depth
+                ws.config.max_chain_depth.min(MAX_CHAIN_DEPTH)
             };
 
-            let (prev_exact, kf_disk) = if compute_exact && derived_pair.is_none() {
-                if let Some(prev) = if same_active_tid {
+            let (prev_for_summary, prev_exact, kf_disk) = if compute_exact && derived_pair.is_none()
+            {
+                let cached = if same_active_tid {
                     ws.exact_prev_cache.get(&tid).cloned()
                 } else {
                     None
-                } {
+                };
+                if let Some(prev) = cached {
                     metrics.add_exact_cache_hits(1);
-                    (Some(prev), None)
+                    let in_curr_batch = !force_keyframe
+                        && !batch_plan.opening_new_batch
+                        && ws.batch_step_set.contains(&prev.step_id);
+                    let delta_prev = if in_curr_batch {
+                        Some(prev.clone())
+                    } else {
+                        None
+                    };
+                    (Some(prev), delta_prev, None)
                 } else {
                     metrics.add_exact_cache_misses(1);
-                    let kf_opt = if same_active_tid && class_max_depth >= 1 {
+                    let kf_opt = if !force_keyframe
+                        && !batch_plan.opening_new_batch
+                        && same_active_tid
+                        && class_max_depth >= 1
+                    {
                         ws.last_keyframe
                             .get(&tid)
                             .copied()
-                            .filter(|&(_, span)| span < ws.config.max_keyframe_span)
+                            .filter(|&(kf_step, span)| {
+                                span < ws.config.max_keyframe_span
+                                    && ws.batch_step_set.contains(&kf_step)
+                            })
                             .and_then(|(kf_step, _)| {
                                 st.get_block_entry(kf_step, tid, m.tensor_class)
                                     .ok()
@@ -542,10 +800,10 @@ impl SeriesStore {
                     } else {
                         None
                     };
-                    (None, kf_opt)
+                    (None, None, kf_opt)
                 }
             } else {
-                (None, None)
+                (None, None, None)
             };
 
             let prev_view = if compute_view
@@ -553,8 +811,11 @@ impl SeriesStore {
                 && is_summary_eligible_dtype(m.dtype)
                 && view_cfg.tau_for(m.dtype).is_some()
             {
-                let pv = if same_active_tid {
-                    ws.view_prev_cache.get(&tid).cloned()
+                let pv = if !force_keyframe && !batch_plan.opening_new_batch && same_active_tid {
+                    ws.view_prev_cache
+                        .get(&tid)
+                        .filter(|pv| ws.batch_step_set.contains(&pv.step_id))
+                        .cloned()
                 } else {
                     None
                 };
@@ -581,6 +842,7 @@ impl SeriesStore {
                 tid,
                 n_elems,
                 derived_pair,
+                prev_for_summary,
                 prev_exact,
                 kf_disk,
                 prev_view,
@@ -864,8 +1126,12 @@ impl SeriesStore {
                 };
 
             if is_eligible_master && summary_acc.is_none() {
+                let prev_ref = job
+                    .prev_for_summary
+                    .as_ref()
+                    .map(|p| (p.step_id, p.raw_bytes.as_slice(), t.dtype));
                 summary_acc = Some(SummaryAccumulator::from_master(
-                    step_id, tid, data_slice, t.dtype, None,
+                    step_id, tid, data_slice, t.dtype, prev_ref,
                 )?);
             }
 
@@ -1058,11 +1324,12 @@ impl SeriesStore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn write_step_records_to_wal(
         &self,
         ws: &mut WriteState,
         step_id: u64,
+        batch_plan: &StepBatchPlan,
         metas: &[TensorBatchMeta],
         provider: &mut dyn BatchTensorProvider,
         tensor_ids: &[u32],
@@ -1070,7 +1337,14 @@ impl SeriesStore {
         master_by_name: &HashMap<&str, (usize, u32)>,
         orig_wal_len: u64,
         deferred_drops: &mut Vec<TensorBytes>,
-    ) -> Result<(u64, usize, IngestBlockCounts, WalCommittedStep)> {
+    ) -> Result<(
+        u64,
+        usize,
+        IngestBlockCounts,
+        WalCommittedStep,
+        HashMap<u32, [u32; 64]>,
+        HashMap<u32, u64>,
+    )> {
         let exact_zstd_level = i32::from(ws.config.exact_zstd_level);
 
         let mut wal_entries: Vec<WalRecordEntry> =
@@ -1104,6 +1378,7 @@ impl SeriesStore {
                     ws,
                     &st,
                     &self.metrics,
+                    batch_plan,
                     &batch,
                     metas,
                     &scope.extracted,
@@ -1222,6 +1497,7 @@ impl SeriesStore {
             }
         }
 
+        let mut finished_summaries: Vec<TensorSummary> = Vec::with_capacity(master_order.len());
         for name in master_order {
             if let Some((tid, mut acc)) = summary_accs.remove(name) {
                 if let Some(ms) = m_stats_by_name.get(name) {
@@ -1230,7 +1506,9 @@ impl SeriesStore {
                 if let Some(vs) = v_stats_by_name.get(name) {
                     acc.apply_v_stats(vs);
                 }
-                let sum_bytes = acc.finish().encode()?;
+                let finished = acc.finish();
+                let sum_bytes = finished.encode()?;
+                finished_summaries.push(finished);
                 let sum_len = sum_bytes.len() as u64;
                 ws.wal_file.write_all(&sum_bytes)?;
                 total_written += sum_bytes.len();
@@ -1272,23 +1550,8 @@ impl SeriesStore {
             cursor += s_len;
         }
 
-        let batch_meta = {
-            let st = self.state.read().map_err(|_| {
-                ChronosError::InvalidState("state lock poisoned".to_string())
-            })?;
-            WalCommitBatchMeta {
-                batch_id: st.manifest.current_batch_id,
-                steps_in_batch: st.manifest.steps_in_batch.saturating_add(1),
-                batch_anchor_step_id: if st.manifest.batch_anchor_step_id == u64::MAX {
-                    step_id
-                } else {
-                    st.manifest.batch_anchor_step_id
-                },
-                force_next_batch_reset: st.manifest.force_next_batch_reset,
-                ema_needs_reseed: st.manifest.ema_needs_reseed,
-                ema_median_upd_ratio: st.manifest.ema_median_upd_ratio,
-            }
-        };
+        let (batch_meta, next_v_hist, next_nonfinite) =
+            evaluate_post_step_batch_meta(ws, batch_plan, &finished_summaries);
         let commit_bytes = WalCommitRecord {
             step_id,
             batch_meta,
@@ -1313,7 +1576,33 @@ impl SeriesStore {
                 views: step_views_meta,
                 summaries: step_summaries_meta,
             },
+            next_v_hist,
+            next_nonfinite,
         ))
+    }
+
+    fn commit_ws_batch_advance(
+        ws: &mut WriteState,
+        step_id: u64,
+        plan: &StepBatchPlan,
+        batch_meta: WalCommitBatchMeta,
+        next_v_hist: HashMap<u32, [u32; 64]>,
+        next_nonfinite: HashMap<u32, u64>,
+    ) {
+        if plan.opening_new_batch {
+            ws.batch_step_set.clear();
+        }
+        ws.batch_step_set.insert(step_id);
+        ws.current_batch_id = batch_meta.batch_id;
+        ws.steps_in_batch = batch_meta.steps_in_batch;
+        ws.batch_anchor_step_id = batch_meta.batch_anchor_step_id;
+        ws.force_next_batch_reset = batch_meta.force_next_batch_reset;
+        ws.ema_needs_reseed = batch_meta.ema_needs_reseed;
+        ws.ema_median_upd_ratio = batch_meta.ema_median_upd_ratio;
+        ws.prev_v_hist = next_v_hist;
+        ws.prev_nonfinite = next_nonfinite;
+        ws.step_ordinals.insert(step_id, plan.step_ordinal);
+        ws.next_step_ordinal = plan.step_ordinal.saturating_add(1);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1321,6 +1610,7 @@ impl SeriesStore {
         &self,
         ws: &mut WriteState,
         step_id: u64,
+        batch_plan: &StepBatchPlan,
         metas: &[TensorBatchMeta],
         provider: &mut dyn BatchTensorProvider,
         tensor_ids: &[u32],
@@ -1332,6 +1622,7 @@ impl SeriesStore {
         let write_res = self.write_step_records_to_wal(
             ws,
             step_id,
+            batch_plan,
             metas,
             provider,
             tensor_ids,
@@ -1340,30 +1631,42 @@ impl SeriesStore {
             orig_wal_len,
             deferred_drops,
         );
-        let (cursor, total_written, block_counts, wal_step) = match write_res {
-            Ok(res) => res,
-            Err(e) => {
-                // Roll back any partially appended bytes on O_APPEND WAL file so `ws.wal_len`
-                // and on-disk file length never diverge.
-                if ws.wal_file.set_len(orig_wal_len).is_err() {
-                    if let Ok(trunc) = OpenOptions::new().write(true).open(self.dir.join(WAL_FILENAME))
-                    {
-                        let _ = trunc.set_len(orig_wal_len);
-                        let _ = trunc.sync_all();
+        let (cursor, total_written, block_counts, wal_step, next_v_hist, next_nonfinite) =
+            match write_res {
+                Ok(res) => res,
+                Err(e) => {
+                    // Roll back any partially appended bytes on O_APPEND WAL file so `ws.wal_len`
+                    // and on-disk file length never diverge.
+                    if ws.wal_file.set_len(orig_wal_len).is_err() {
+                        if let Ok(trunc) =
+                            OpenOptions::new().write(true).open(self.dir.join(WAL_FILENAME))
+                        {
+                            let _ = trunc.set_len(orig_wal_len);
+                            let _ = trunc.sync_all();
+                        }
+                    } else {
+                        let _ = ws.wal_file.sync_all();
                     }
-                } else {
-                    let _ = ws.wal_file.sync_all();
+                    ws.wal_len = orig_wal_len;
+                    return Err(e);
                 }
-                ws.wal_len = orig_wal_len;
-                return Err(e);
-            }
-        };
+            };
         ws.wal_len = cursor;
+        let committed_bm = wal_step.batch_meta;
+        Self::commit_ws_batch_advance(
+            ws,
+            step_id,
+            batch_plan,
+            committed_bm,
+            next_v_hist,
+            next_nonfinite,
+        );
 
         let should_flush = {
             let mut st = self.state.write().map_err(|_| {
                 ChronosError::InvalidState("state write lock poisoned".to_string())
             })?;
+            ws.sync_batch_state_to_manifest(&mut st.manifest);
             st.wal_steps.insert(step_id, wal_step);
             st.step_to_loc.insert(step_id, StepLoc::Wal);
             st.wal_steps.len() >= ws.config.segment_steps as usize
@@ -1382,6 +1685,7 @@ impl SeriesStore {
         &self,
         ws: &mut WriteState,
         step_id: u64,
+        batch_plan: &StepBatchPlan,
         metas: &[TensorBatchMeta],
         provider: &mut dyn BatchTensorProvider,
         tensor_ids: &[u32],
@@ -1438,6 +1742,7 @@ impl SeriesStore {
                     ws,
                     &st,
                     &self.metrics,
+                    batch_plan,
                     &batch,
                     metas,
                     &scope.extracted,
@@ -1528,6 +1833,7 @@ impl SeriesStore {
                     ws,
                     &st,
                     &self.metrics,
+                    batch_plan,
                     &batch,
                     metas,
                     &scope.extracted,
@@ -1609,14 +1915,29 @@ impl SeriesStore {
 
         // Section 0 backfill + sync + atomic rename + manifest commit
         let mut encoded_summaries = Vec::with_capacity(summary_accs.len());
+        let mut finished_summaries = Vec::with_capacity(summary_accs.len());
         for (_, (tid, acc)) in summary_accs {
-            let sum_bytes = acc.finish().encode()?;
+            let finished = acc.finish();
+            let sum_bytes = finished.encode()?;
+            finished_summaries.push(finished);
             encoded_summaries.push((tid, sum_bytes));
         }
-        let seg_batch_id = next_manifest.current_batch_id;
+        finished_summaries.sort_by_key(|s| s.tensor_id);
+        let (batch_meta, next_v_hist, next_nonfinite) =
+            evaluate_post_step_batch_meta(ws, batch_plan, &finished_summaries);
+        let seg_batch_id = batch_plan.batch_id;
         let (meta, reader) = writer.finish_with_batch(encoded_summaries, seg_batch_id)?;
 
+        Self::commit_ws_batch_advance(
+            ws,
+            step_id,
+            batch_plan,
+            batch_meta,
+            next_v_hist,
+            next_nonfinite,
+        );
         next_manifest.segments.push(meta.clone());
+        ws.sync_batch_state_to_manifest(&mut next_manifest);
         next_manifest.save_atomic(&self.dir)?;
 
         {
@@ -1670,6 +1991,7 @@ impl SeriesStore {
         )?;
 
         next_manifest.segments.push(meta.clone());
+        ws.sync_batch_state_to_manifest(&mut next_manifest);
         next_manifest.save_atomic(&self.dir)?;
 
         // Update state mapping to the flushed segment BEFORE truncating wal.log so concurrent
@@ -2107,6 +2429,7 @@ struct BatchEncodeJob<'a> {
     tid: u32,
     n_elems: u64,
     derived_pair: Option<(TensorBytes, DerivedRule)>,
+    prev_for_summary: Option<ExactCacheItem>,
     prev_exact: Option<ExactCacheItem>,
     kf_disk: Option<(u64, StepLoc, SegBlockEntry)>,
     prev_view: Option<Option<ViewCacheItem>>,

@@ -482,6 +482,7 @@ impl PySeriesStore {
             async_staging_pressure_relief,
             async_staging_min_avail_bytes,
             async_staging_min_avail_pct,
+            ..SeriesConfig::default()
         };
 
         let dir = path;
