@@ -28,7 +28,7 @@ with SeriesStore.open("/nvme/run.cdb") as store:
 ```
 
 > [!NOTE]
-> In benchmark **B6-GC**, pruning `24` of `31` steps (`906.86 GB` total) reclaimed **`687.76 GB`** while rebasing `3,133` delta blocks (`187.49 GB` rewritten in `256.5 s`), passing full bit-exact verification on all `7` kept checkpoints. Schedule `prune_steps` between training stages or offline rather than inside latency-critical training steps.
+> In benchmark **B6-GC** (Wire v3), pruning `24` of `31` steps reclaimed **`689.22 GB`** in **`215.9 s`** on `ChronosDB_SkipTree_PostTraining` (`rebased_blocks = 3,551`, `186.38 GB` rewritten) and **`685.66 GB`** in **`240.8 s`** on online `ChronosDB_Prune` (`rebased_blocks = 2,468`, `184.32 GB` rewritten), passing full bit-exact verification on all `7` kept checkpoints. Schedule `prune_steps` between training stages or offline rather than inside latency-critical training steps—or use `auto_prune_keep_steps` below for O(1) online rolling retention.
 
 ---
 
@@ -127,7 +127,7 @@ with SeriesStore.open("/nvme/run.cdb") as store:
 ```
 
 > [!TIP]
-> In benchmark **B7** (averaging 10 `Qwen2.5-3B` cooldown checkpoints = `67.94 GB` logical), `ChronosDB_Streaming` finished in **`40.45 s` (`1.679 GB/s`)**—faster than `Mergekit_Linear_Lazy` (`45.07 s`), `Custom_SafeOpen_FP32` (`51.73 s`), and `PyTorch_Load_Mmap` (`54.94 s`), while achieving bit-exact `fp64` RNE accuracy.
+> In benchmark **B7** (averaging 10 `Qwen2.5-3B` cooldown checkpoints = `67.94 GB` logical), `ChronosDB_SkipTree_PostTraining` finished in **`39.61 s` (`1.715 GB/s`)** (`48.44 s` on unoptimized online `ChronosDB_Streaming`)—faster than `Mergekit_Linear_Lazy` (`43.72 s`), `Custom_SafeOpen_FP32` (`50.04 s`), and `PyTorch_Load_Mmap` (`53.50 s`), while achieving bit-exact `fp64` RNE accuracy.
 
 For distributed multi-rank runs, use [`ChronosFSDP2Checkpointer.average_distributed_steps`](Integration-FSDP2) or [`average_steps_to_hf`](Integration-Hugging-Face) for sharded Hugging Face exports.
 

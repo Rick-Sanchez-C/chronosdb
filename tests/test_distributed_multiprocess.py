@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,6 +55,8 @@ def _init_gloo(rank: int, world_size: int, init_file: str) -> None:
 
 def _dcp_save_worker(rank: int, world_size: int, init_file: str, root: str) -> None:
     _init_gloo(rank, world_size, init_file)
+    m: Any = None
+    mesh: Any = None
     try:
         # Each rank owns its slice of a 2x8 tensor via FSDP2/DTensor or local tensor keys
         mesh = init_device_mesh("cpu", (world_size,))
@@ -64,12 +67,16 @@ def _dcp_save_worker(rank: int, world_size: int, init_file: str, root: str) -> N
         save_dcp({"w": m.weight}, root, step_id=1, store_kwargs={"view": ViewConfig(enabled=False)})
         dist.barrier()
     finally:
+        del m, mesh
+        gc.collect()
         GLOBAL_RANK_STORE_CACHE.close_root(root)
         dist.destroy_process_group()
 
 
 def _dcp_load_4rank_worker(rank: int, world_size: int, init_file: str, root: str) -> None:
     _init_gloo(rank, world_size, init_file)
+    m: Any = None
+    mesh: Any = None
     try:
         mesh = init_device_mesh("cpu", (world_size,))
         m = torch.nn.Linear(8, 4, bias=False)
@@ -83,6 +90,8 @@ def _dcp_load_4rank_worker(rank: int, world_size: int, init_file: str, root: str
         assert torch.equal(m.weight.to_local(), expected[rank : rank + 1])
         dist.barrier()
     finally:
+        del m, mesh
+        gc.collect()
         GLOBAL_RANK_STORE_CACHE.close_root(root)
         dist.destroy_process_group()
 
@@ -90,6 +99,9 @@ def _dcp_load_4rank_worker(rank: int, world_size: int, init_file: str, root: str
 def _fsdp2_worker(rank: int, world_size: int, init_file: str, root: str) -> None:
     _init_gloo(rank, world_size, init_file)
     ckpt_pg = dist.new_group(backend="gloo")
+    m: Any = None
+    opt: Any = None
+    mesh: Any = None
     try:
         mesh = init_device_mesh("cpu", (world_size,))
         torch.manual_seed(77)
@@ -141,6 +153,8 @@ def _fsdp2_worker(rank: int, world_size: int, init_file: str, root: str) -> None
             assert torch.equal(torch.rand(4), rng_sample)
             dist.barrier()
     finally:
+        del m, opt, mesh
+        gc.collect()
         GLOBAL_RANK_STORE_CACHE.close_root(root)
         dist.destroy_process_group(ckpt_pg)
         dist.destroy_process_group()
@@ -214,6 +228,7 @@ def _megatron_worker(rank: int, world_size: int, init_file: str, root: str) -> N
         assert dst_sd["hyper"] == {"lr": 0.003, "tag": "meg_gloo"}
         dist.barrier()
     finally:
+        gc.collect()
         GLOBAL_RANK_STORE_CACHE.close_root(root)
         dist.destroy_process_group()
 

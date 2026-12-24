@@ -5,7 +5,7 @@ All notable changes to **ChronosDB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-24
 
 ### Added
 - **Wire Format v3 (`WIRE_VERSION_V3 = 3`) & `PlaneCodec::Huffman = 4` (`arXiv:2411.05239`):**
@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Read-Path `pread64` & Rayon `futex` Reductions:**
   - Coalesced segment footer+index and block header+directory opens into single `64 KiB` `pread64` probes, moved contiguous per-node batch `pread64` reads (`prefetch_batch_spans`) outside Rayon chunk loops, added adaptive `128 MiB`-capped chunk batching, and eliminated intermediate trajectory read allocations.
+- **GCP B1–B8 Performance Validation (`80/80` `PASS`):**
+  - Validated Wire v3, `ChronosDB_SkipTree_PostTraining` (`optimize_chains(preset="auto_knee")`), and `ZipNN_Delta` (`arXiv:2411.05239` §4.4) across `1.359 TB` of `Qwen2.5-3B` WSD checkpoints, `OLMoE-1B-7B`, and `AdamW8bit`: `901.18 GB` (`1.508×`) online compression vs `980.99 GB` (`1.385×`) `ZipNN_Delta` (`2.41×` faster encode), `11.31 s` (`3.874 GB/s`, `-49.9%`) cold restore at `step_300` (`40.8×` faster than `ZipNN_Delta`), `39.61 s` (`1.715 GB/s`) 10-step `fp64` RNE checkpoint averaging, and `5.58 s` (`1.504 GB/s`) 31-step full trajectory decode (`56.0 ms` via `CKSU`).
 
 ## [0.1.1] - 2026-12-10
 
