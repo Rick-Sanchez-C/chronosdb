@@ -435,7 +435,13 @@ def ingest_safetensors_file(
 
 
 def _extract_step_id_from_name(path: Path, fallback_idx: int) -> int:
-    nums = re.findall(r"\d+", path.stem)
+    if path.is_dir():
+        target = path.name
+    elif path.name.lower().endswith(".safetensors"):
+        target = path.name[: -len(".safetensors")]
+    else:
+        target = path.stem
+    nums = re.findall(r"\d+", target)
     if nums:
         return int(nums[-1])
     return fallback_idx

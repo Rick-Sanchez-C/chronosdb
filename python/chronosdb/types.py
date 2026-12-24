@@ -450,6 +450,39 @@ class AverageReport:
 
 
 @dataclass(frozen=True, slots=True)
+class OptimizeReport:
+    """Summary returned by `SeriesStore.optimize_chains` and `SeriesStore.ingest_offline_series`."""
+
+    optimized_steps: int
+    preserved_analytics_steps: int
+    optimized_tensors: int
+    reused_raw_blocks: int
+    patched_header_blocks: int
+    reencoded_blocks: int
+    striped_tensors: int
+    peak_open_bucket_fds: int
+    selected_max_depth: int
+    bytes_before: int
+    bytes_after: int
+
+    @classmethod
+    def from_raw_dict(cls, d: Mapping[str, Any]) -> OptimizeReport:
+        return cls(
+            optimized_steps=int(d["optimized_steps"]),
+            preserved_analytics_steps=int(d["preserved_analytics_steps"]),
+            optimized_tensors=int(d["optimized_tensors"]),
+            reused_raw_blocks=int(d["reused_raw_blocks"]),
+            patched_header_blocks=int(d["patched_header_blocks"]),
+            reencoded_blocks=int(d["reencoded_blocks"]),
+            striped_tensors=int(d["striped_tensors"]),
+            peak_open_bucket_fds=int(d["peak_open_bucket_fds"]),
+            selected_max_depth=int(d["selected_max_depth"]),
+            bytes_before=int(d["bytes_before"]),
+            bytes_after=int(d["bytes_after"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class StoreMetrics:
     """Immutable snapshot of lock-free `AtomicU64` operational counters from `SeriesStore.metrics()`."""
 

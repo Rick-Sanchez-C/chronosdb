@@ -5,6 +5,7 @@ mod cache;
 mod forest;
 mod ingest;
 mod metrics;
+mod optimize;
 mod prune;
 mod read;
 #[cfg(test)]
@@ -12,8 +13,14 @@ mod tests;
 
 pub use ingest::{BatchTensorProvider, FileRangeSpec, MultiFileRangeSpec, TensorBatchMeta};
 pub use metrics::StoreMetrics;
+pub use optimize::{
+    OfflineStepInput, OfflineTensorEntry, OfflineTensorSource, OptimizeConfig, OptimizePreset,
+    OptimizeReport, DEFAULT_OPTIMIZE_MAX_DEPTH, DEFAULT_OPTIMIZE_MAX_EPOCH_STEPS,
+    DEFAULT_OPTIMIZE_MAX_OPEN_FDS, DEFAULT_OPTIMIZE_MAX_READ_AMP, DEFAULT_OPTIMIZE_STRIPE_BYTES,
+    DEFAULT_OPTIMIZE_STRIPE_THRESHOLD_BYTES,
+};
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -24,11 +31,15 @@ use rayon::prelude::*;
 use crate::block::PredictorPolicy;
 use crate::error::{ChronosError, Result};
 use crate::manifest::{
-    SeriesManifest, DEFAULT_EXACT_ZSTD_LEVEL, DEFAULT_SEGMENT_STEPS,
+    SeriesManifest, DEFAULT_DELTA_BATCH_STEPS, DEFAULT_EXACT_ZSTD_LEVEL, DEFAULT_SEGMENT_STEPS,
 };
 use crate::segment::{segment_filename, sync_dir, SegmentReader};
+use crate::summary::{TensorSummary, SUMMARY_FLAG_HAS_V};
 use crate::sysmem::{auto_exact_cache_budget, available_ram_per_rank_bytes, local_world_size};
-use crate::types::{DType, PredMode, TensorClass, DEFAULT_MAX_CHAIN_DEPTH, MAX_CHAIN_DEPTH};
+use crate::types::{
+    DType, PredMode, SegmentTierState, TensorClass, BATCH_ID_UNPARTITIONED,
+    DEFAULT_MAX_CHAIN_DEPTH, MAX_CHAIN_DEPTH,
+};
 use crate::view::ViewConfig;
 use crate::wal::{scan_wal, WalCommittedStep, WAL_FILENAME};
 use crate::wire::{BlockHeader, SmallRecord};
@@ -79,6 +90,7 @@ pub enum ConfigWarningKind {
     StagingPoolOomRisk,
     ViewEnabledForLowPrecision,
     ViewCacheUndersized,
+    DeltaBatchStepsTooSmall,
 }
 
 impl ConfigWarningKind {
@@ -91,6 +103,7 @@ impl ConfigWarningKind {
             Self::StagingPoolOomRisk => "staging_pool_oom_risk",
             Self::ViewEnabledForLowPrecision => "view_enabled_for_low_precision",
             Self::ViewCacheUndersized => "view_cache_undersized",
+            Self::DeltaBatchStepsTooSmall => "delta_batch_steps_too_small",
         }
     }
 }
@@ -113,10 +126,28 @@ pub struct ConfigWarning {
     pub schema_epoch: u64,
 }
 
-/// Configuration for creating or opening a v2 [`SeriesStore`].
+/// Snapshot of online delta-batch isolation, early-reset, and O(1) auto-prune state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchPolicySnapshot {
+    pub delta_batch_steps: u32,
+    pub early_batch_reset: bool,
+    pub auto_prune_keep_steps: Option<u32>,
+    pub auto_prune_keep_views: bool,
+    pub current_batch_id: u64,
+    pub steps_in_batch: u32,
+    pub batch_anchor_step_id: Option<u64>,
+    pub force_next_batch_reset: bool,
+    pub max_chain_depth: u8,
+}
+
+/// Configuration for creating or opening a v3 [`SeriesStore`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeriesConfig {
     pub segment_steps: u32,
+    pub delta_batch_steps: u32,
+    pub early_batch_reset: bool,
+    pub auto_prune_keep_steps: Option<u32>,
+    pub auto_prune_keep_views: bool,
     pub segment_max_bytes: u64,
     pub direct_segment_threshold_bytes: u64,
     pub max_chain_depth: u8,
@@ -161,6 +192,10 @@ impl Default for SeriesConfig {
     fn default() -> Self {
         Self {
             segment_steps: DEFAULT_SEGMENT_STEPS,
+            delta_batch_steps: DEFAULT_DELTA_BATCH_STEPS,
+            early_batch_reset: true,
+            auto_prune_keep_steps: None,
+            auto_prune_keep_views: false,
             segment_max_bytes: DEFAULT_SEGMENT_MAX_BYTES,
             direct_segment_threshold_bytes: DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES,
             max_chain_depth: DEFAULT_MAX_CHAIN_DEPTH,
@@ -425,10 +460,50 @@ struct WriteState {
     last_saved: HashMap<(String, TensorClass), (u64, u32)>,
     /// Tracks `(keyframe_step_id, steps_since_keyframe)` for each `tensor_id` (`PredMode::None` anchor).
     last_keyframe: HashMap<u32, (u64, u32)>,
+    /// Active monotonic batch identifier (`delta_batch_steps` package isolation).
+    current_batch_id: u64,
+    /// Number of committed steps currently inside `current_batch_id` (`0` before first step).
+    steps_in_batch: u32,
+    /// First `step_id` of `current_batch_id` (`u64::MAX` when `steps_in_batch == 0`).
+    batch_anchor_step_id: u64,
+    /// Set by `CKSU` Early Batch Reset (or unpartitioned optimization) to force a new batch on the next step.
+    force_next_batch_reset: bool,
+    /// When `true`, re-seeds `ema_median_upd_ratio` on `step_pos_in_batch == 1` of the next batch.
+    ema_needs_reseed: bool,
+    /// Running EMA of per-step median `upd_ratio` (`None` until seeded at `step_pos_in_batch == 1`).
+    ema_median_upd_ratio: Option<f64>,
+    /// Set of `step_id`s committed inside `current_batch_id` (enforces strict intra-batch delta isolation).
+    batch_step_set: HashSet<u64>,
+    /// Previous step's `v_hist[64]` per `tensor_id` for 0-I/O L1 regime-shift detection.
+    prev_v_hist: HashMap<u32, [u32; 64]>,
+    /// Previous step's `nonfinite` count per `tensor_id` so static `-inf` masks do not thrash while any new/changed `NaN`/`Inf` triggers reset.
+    prev_nonfinite: HashMap<u32, u64>,
+    /// Deferred last-committed `step_id` whose `CKSU` records re-hydrate `prev_v_hist` / `prev_nonfinite` lazily on the first `ingest_step` after `open`.
+    pending_summary_rehydrate_step: Option<u64>,
+    /// Monotonic step ordinal index (`0, 1, 2, ...`) per `step_id` for `SubKeyframe` spill normalization.
+    step_ordinals: BTreeMap<u64, u64>,
+    next_step_ordinal: u64,
     diagnostics: DiagnosticsState,
 }
 
 impl WriteState {
+    fn sync_batch_state_to_manifest(&self, manifest: &mut SeriesManifest) {
+        manifest.delta_batch_steps = self.config.delta_batch_steps;
+        manifest.early_batch_reset = self.config.early_batch_reset;
+        manifest.auto_prune_keep_steps = self.config.auto_prune_keep_steps;
+        manifest.auto_prune_keep_views = self.config.auto_prune_keep_views;
+        manifest.current_batch_id = self.current_batch_id;
+        manifest.steps_in_batch = self.steps_in_batch;
+        manifest.batch_anchor_step_id = if self.steps_in_batch == 0 {
+            u64::MAX
+        } else {
+            self.batch_anchor_step_id
+        };
+        manifest.force_next_batch_reset = self.force_next_batch_reset;
+        manifest.ema_needs_reseed = self.ema_needs_reseed;
+        manifest.ema_median_upd_ratio = self.ema_median_upd_ratio;
+    }
+
     fn reset_volatile_caches(&mut self, state: &SeriesState) {
         self.exact_prev_cache.clear();
         self.view_prev_cache.clear();
@@ -437,7 +512,68 @@ impl WriteState {
         self.last_keyframe = last_keyframe;
     }
 
+    pub(super) fn ensure_prev_summaries_rehydrated(&mut self, state: &SeriesState) {
+        let Some(lsid) = self.pending_summary_rehydrate_step.take() else {
+            return;
+        };
+        let Ok((sum_entries, sum_loc)) = state.step_summaries_any(lsid) else {
+            return;
+        };
+        if sum_entries.is_empty() {
+            return;
+        }
+        if matches!(sum_loc, StepLoc::Segment(_)) {
+            let mut min_off = u64::MAX;
+            let mut max_end = 0u64;
+            for se in &sum_entries {
+                min_off = min_off.min(se.file_offset);
+                max_end = max_end.max(se.file_offset.saturating_add(se.total_len));
+            }
+            if max_end > min_off && (max_end - min_off) <= 64 * 1024 * 1024 {
+                if let Ok(bulk) = state.read_entry_bytes(sum_loc, min_off, max_end - min_off) {
+                    for se in &sum_entries {
+                        let start = (se.file_offset - min_off) as usize;
+                        let end = start.saturating_add(se.total_len as usize);
+                        if let Some(raw) = bulk.get(start..end) {
+                            if let Ok(sum) = TensorSummary::decode(raw) {
+                                self.prev_nonfinite.insert(sum.tensor_id, sum.nonfinite);
+                                if (sum.flags & SUMMARY_FLAG_HAS_V) != 0 {
+                                    self.prev_v_hist.insert(sum.tensor_id, sum.v_hist);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        for se in sum_entries {
+            if let Ok(raw) = state.read_entry_bytes(sum_loc, se.file_offset, se.total_len) {
+                if let Ok(sum) = TensorSummary::decode(&raw) {
+                    self.prev_nonfinite.insert(sum.tensor_id, sum.nonfinite);
+                    if (sum.flags & SUMMARY_FLAG_HAS_V) != 0 {
+                        self.prev_v_hist.insert(sum.tensor_id, sum.v_hist);
+                    }
+                }
+            }
+        }
+    }
+
     fn evaluate_static_warnings(&mut self, schema_epoch: u64) {
+        let b = self.config.delta_batch_steps;
+        if b < 4 {
+            let kf_floor_pct = 100.0 / (b.max(1) as f64);
+            self.diagnostics.record(ConfigWarning {
+                kind: ConfigWarningKind::DeltaBatchStepsTooSmall,
+                code: ConfigWarningKind::DeltaBatchStepsTooSmall.code(),
+                severity: WarningSeverity::Config,
+                message: format!(
+                    "delta_batch_steps={b} (< 4) forces a minimum 100%-keyframe floor of {kf_floor_pct:.0}% (1/{b} steps) and flushes segments at every batch boundary, severely degrading delta compression ratio and multiplying NVMe write bandwidth and fsync latency."
+                ),
+                recommended_action: "Set delta_batch_steps >= 8 (recommended default: 16) so temporal delta chains amortize keyframe size.".to_string(),
+                schema_epoch,
+            });
+        }
         let Some(per_rank_avail) = available_ram_per_rank_bytes() else {
             return;
         };
@@ -575,13 +711,129 @@ struct SeriesState {
     segments: BTreeMap<u32, Arc<SegmentReader>>,
     wal_file_ro: Option<File>,
     wal_steps: BTreeMap<u64, WalCommittedStep>,
+    /// Restorable `Full` steps (`SegmentTierState::Full` segments + `wal_steps`).
     step_to_loc: BTreeMap<u64, StepLoc>,
+    /// Tiered `AnalyticsOnly` steps (`Some(seg_id)` when backed by an `AnalyticsOnly` segment,
+    /// `None` when recorded in `manifest.empty_analytics_steps`).
+    analytics_only_locs: BTreeMap<u64, Option<u32>>,
     metrics: Arc<AtomicMetrics>,
 }
 
 impl SeriesState {
     fn step_ids(&self) -> Vec<u64> {
         self.step_to_loc.keys().copied().collect()
+    }
+
+    fn analytics_step_ids(&self) -> Vec<u64> {
+        let mut all: BTreeSet<u64> = self.step_to_loc.keys().copied().collect();
+        all.extend(self.analytics_only_locs.keys().copied());
+        all.into_iter().collect()
+    }
+
+    pub(super) fn analytics_step_had_stripped_views(&self, step_id: u64) -> bool {
+        let Some(&seg_opt) = self.analytics_only_locs.get(&step_id) else {
+            return false;
+        };
+        let Some(seg_id) = seg_opt else {
+            // `empty_analytics_steps` had zero `CKSU` summary records and therefore zero float `Master` tensors.
+            return false;
+        };
+        let Some(seg) = self.segments.get(&seg_id) else {
+            return false;
+        };
+        if !seg.step_views(step_id).is_empty() {
+            return false;
+        }
+        seg.step_summaries(step_id).into_iter().any(|se| {
+            self.manifest.tensor_by_id(se.tensor_id).is_some_and(|s| {
+                s.tensor_class == TensorClass::Master
+                    && crate::summary::is_summary_eligible_dtype(s.dtype)
+                    && self.manifest.view_config.tau_for(s.dtype).is_some()
+            })
+        })
+    }
+
+    fn view_step_ids(&self) -> Vec<u64> {
+        let mut all: BTreeSet<u64> = self.step_to_loc.keys().copied().collect();
+        for (&sid, &seg_opt) in &self.analytics_only_locs {
+            if self.analytics_step_had_stripped_views(sid) {
+                continue;
+            }
+            match seg_opt {
+                Some(seg_id) => {
+                    if let Some(seg) = self.segments.get(&seg_id) {
+                        if !seg.index().views.is_empty()
+                            || !self.manifest.view_config.enabled
+                            || self.manifest.auto_prune_keep_views
+                        {
+                            all.insert(sid);
+                        }
+                    }
+                }
+                None => {
+                    if !self.manifest.view_config.enabled || self.manifest.auto_prune_keep_views {
+                        all.insert(sid);
+                    }
+                }
+            }
+        }
+        all.into_iter().collect()
+    }
+
+    fn has_any_step(&self, step_id: u64) -> bool {
+        self.step_to_loc.contains_key(&step_id) || self.analytics_only_locs.contains_key(&step_id)
+    }
+
+    fn rebuild_step_maps(&mut self) -> Result<()> {
+        let mut next_full = BTreeMap::new();
+        let mut next_analytics = BTreeMap::new();
+        let tier_by_seg: HashMap<u32, SegmentTierState> = self
+            .manifest
+            .segments
+            .iter()
+            .map(|m| (m.segment_id, m.tier_state))
+            .collect();
+
+        for (&seg_id, reader) in &self.segments {
+            let tier = tier_by_seg
+                .get(&seg_id)
+                .copied()
+                .unwrap_or(SegmentTierState::Full);
+            for sid in reader.index().step_ids() {
+                if next_full.contains_key(&sid) || next_analytics.contains_key(&sid) {
+                    return Err(ChronosError::CorruptBlock(format!(
+                        "duplicate step_id {sid} across segments"
+                    )));
+                }
+                match tier {
+                    SegmentTierState::Full => {
+                        next_full.insert(sid, StepLoc::Segment(seg_id));
+                    }
+                    SegmentTierState::AnalyticsOnly => {
+                        next_analytics.insert(sid, Some(seg_id));
+                    }
+                }
+            }
+        }
+        for &sid in &self.manifest.empty_analytics_steps {
+            if next_full.contains_key(&sid) || next_analytics.contains_key(&sid) {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "empty_analytics_steps step_id {sid} duplicates segment step"
+                )));
+            }
+            next_analytics.insert(sid, None);
+        }
+        for &sid in self.wal_steps.keys() {
+            if next_full.contains_key(&sid) || next_analytics.contains_key(&sid) {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "WAL step {sid} duplicates step already committed in segment"
+                )));
+            }
+            next_full.insert(sid, StepLoc::Wal);
+        }
+        self.step_to_loc = next_full;
+        self.analytics_only_locs = next_analytics;
+        Ok(())
     }
 
     fn file_for_loc(&self, loc: StepLoc) -> Result<&File> {
@@ -705,6 +957,11 @@ fn cleanup_temp_and_orphan_files(
         let fname = entry.file_name();
         let name = fname.to_string_lossy();
         let path = entry.path();
+        if path.is_dir() && name.starts_with(".optimize_tmp_") {
+            fs::remove_dir_all(&path)?;
+            cleaned += 1;
+            continue;
+        }
         if !path.is_file() {
             continue;
         }
@@ -776,6 +1033,16 @@ impl SeriesStore {
                 "segment_steps must be > 0".to_string(),
             ));
         }
+        if config.delta_batch_steps == 0 {
+            return Err(ChronosError::InvalidState(
+                "delta_batch_steps must be >= 1".to_string(),
+            ));
+        }
+        if config.auto_prune_keep_steps == Some(0) {
+            return Err(ChronosError::InvalidState(
+                "auto_prune_keep_steps must be >= 1 when enabled".to_string(),
+            ));
+        }
         if config.m_max_chain_depth > MAX_CHAIN_DEPTH {
             return Err(ChronosError::InvalidState(format!(
                 "m_max_chain_depth {} exceeds MAX_CHAIN_DEPTH={MAX_CHAIN_DEPTH}",
@@ -802,6 +1069,15 @@ impl SeriesStore {
             config.exact_zstd_level,
             config.view,
         )?;
+        manifest.delta_batch_steps = config.delta_batch_steps;
+        manifest.early_batch_reset = config.early_batch_reset;
+        manifest.auto_prune_keep_steps = config.auto_prune_keep_steps;
+        manifest.auto_prune_keep_views = config.auto_prune_keep_views;
+        manifest.m_max_chain_depth = config.m_max_chain_depth;
+        manifest.min_delta_savings_pct = config.min_delta_savings_pct.min(100);
+        manifest.max_keyframe_span = config.max_keyframe_span;
+        manifest.segment_max_bytes = config.segment_max_bytes;
+        manifest.direct_segment_threshold_bytes = config.direct_segment_threshold_bytes;
         for (name, tc, dt, shape) in initial_schema {
             if name.is_empty() {
                 return Err(ChronosError::InvalidState(
@@ -824,7 +1100,7 @@ impl SeriesStore {
         let wal_file_ro = File::open(&wal_path)?;
 
         let (resolved_mode, resolved_exact_bytes) = config.resolve_exact_cache_budget();
-        let schema_epoch = manifest.tensors.len() as u64;
+        let schema_epoch = manifest.next_tensor_id as u64;
         let mut write_state = WriteState {
             wal_file,
             wal_len: 0,
@@ -835,6 +1111,18 @@ impl SeriesStore {
             view_prev_cache: PriorityByteLruCache::new(config.max_view_cache_bytes),
             last_saved: HashMap::new(),
             last_keyframe: HashMap::new(),
+            current_batch_id: 0,
+            steps_in_batch: 0,
+            batch_anchor_step_id: u64::MAX,
+            force_next_batch_reset: false,
+            ema_needs_reseed: false,
+            ema_median_upd_ratio: None,
+            batch_step_set: HashSet::new(),
+            prev_v_hist: HashMap::new(),
+            prev_nonfinite: HashMap::new(),
+            pending_summary_rehydrate_step: None,
+            step_ordinals: BTreeMap::new(),
+            next_step_ordinal: 0,
             diagnostics: DiagnosticsState::default(),
         };
         write_state.evaluate_static_warnings(schema_epoch);
@@ -845,6 +1133,7 @@ impl SeriesStore {
             wal_file_ro: Some(wal_file_ro),
             wal_steps: BTreeMap::new(),
             step_to_loc: BTreeMap::new(),
+            analytics_only_locs: BTreeMap::new(),
             metrics: Arc::clone(&metrics),
         };
 
@@ -915,20 +1204,51 @@ impl SeriesStore {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let tier_by_seg: HashMap<u32, SegmentTierState> = manifest
+            .segments
+            .iter()
+            .map(|m| (m.segment_id, m.tier_state))
+            .collect();
         let mut segments = BTreeMap::new();
         let mut step_to_loc = BTreeMap::new();
+        let mut analytics_only_locs = BTreeMap::new();
         for (seg_id, reader) in opened_readers {
+            let tier = tier_by_seg
+                .get(&seg_id)
+                .copied()
+                .unwrap_or(SegmentTierState::Full);
+            if tier == SegmentTierState::AnalyticsOnly
+                && (!reader.index().blocks.is_empty() || !reader.index().smalls.is_empty())
+            {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "AnalyticsOnly segment {seg_id} contains exact blocks or small records"
+                )));
+            }
             for step_id in reader.index().step_ids() {
-                if step_to_loc
-                    .insert(step_id, StepLoc::Segment(seg_id))
-                    .is_some()
+                if step_to_loc.contains_key(&step_id) || analytics_only_locs.contains_key(&step_id)
                 {
                     return Err(ChronosError::CorruptBlock(format!(
                         "duplicate step_id {step_id} across segments"
                     )));
                 }
+                match tier {
+                    SegmentTierState::Full => {
+                        step_to_loc.insert(step_id, StepLoc::Segment(seg_id));
+                    }
+                    SegmentTierState::AnalyticsOnly => {
+                        analytics_only_locs.insert(step_id, Some(seg_id));
+                    }
+                }
             }
             segments.insert(seg_id, Arc::new(reader));
+        }
+        for &sid in &manifest.empty_analytics_steps {
+            if step_to_loc.contains_key(&sid) || analytics_only_locs.contains_key(&sid) {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "empty_analytics_steps step_id {sid} duplicates segment step"
+                )));
+            }
+            analytics_only_locs.insert(sid, None);
         }
 
         let wal_path = dir.join(WAL_FILENAME);
@@ -938,9 +1258,12 @@ impl SeriesStore {
         let mut wal_steps = BTreeMap::new();
         let mut recovered_wal_steps = 0usize;
         let mut deduplicated_wal_steps = 0usize;
+        let mut last_kept_wal_step: Option<WalCommittedStep> = None;
 
         for wstep in scanned_steps {
-            if step_to_loc.contains_key(&wstep.step_id) {
+            if step_to_loc.contains_key(&wstep.step_id)
+                || analytics_only_locs.contains_key(&wstep.step_id)
+            {
                 if recover {
                     deduplicated_wal_steps += 1;
                     continue;
@@ -951,6 +1274,7 @@ impl SeriesStore {
                 )));
             }
             step_to_loc.insert(wstep.step_id, StepLoc::Wal);
+            last_kept_wal_step = Some(wstep.clone());
             wal_steps.insert(wstep.step_id, wstep);
             recovered_wal_steps += 1;
         }
@@ -964,6 +1288,92 @@ impl SeriesStore {
             valid_wal_len = 0;
         }
 
+        // Reconstruct active batch state from the latest surviving WAL commit (`CKCM` v3),
+        // or from `manifest.bin` (`CKMF` v3) when `wal.log` is empty.
+        let (
+            mut current_batch_id,
+            steps_in_batch,
+            batch_anchor_step_id,
+            mut force_next_batch_reset,
+            ema_needs_reseed,
+            ema_median_upd_ratio,
+        ) = if let Some(ref lw) = last_kept_wal_step {
+            let bm = lw.batch_meta;
+            manifest.current_batch_id = bm.batch_id;
+            manifest.steps_in_batch = bm.steps_in_batch;
+            manifest.batch_anchor_step_id = if bm.steps_in_batch == 0 {
+                u64::MAX
+            } else {
+                bm.batch_anchor_step_id
+            };
+            manifest.force_next_batch_reset = bm.force_next_batch_reset;
+            manifest.ema_needs_reseed = bm.ema_needs_reseed;
+            manifest.ema_median_upd_ratio = bm.ema_median_upd_ratio;
+            (
+                bm.batch_id,
+                bm.steps_in_batch,
+                bm.batch_anchor_step_id,
+                bm.force_next_batch_reset,
+                bm.ema_needs_reseed,
+                bm.ema_median_upd_ratio,
+            )
+        } else {
+            (
+                manifest.current_batch_id,
+                manifest.steps_in_batch,
+                manifest.batch_anchor_step_id,
+                manifest.force_next_batch_reset,
+                manifest.ema_needs_reseed,
+                manifest.ema_median_upd_ratio,
+            )
+        };
+
+        // Ensure `current_batch_id` is at least the maximum partitioned `batch_id` in `manifest.segments`.
+        if let Some(max_seg_bid) = manifest
+            .segments
+            .iter()
+            .filter(|m| m.batch_id != BATCH_ID_UNPARTITIONED)
+            .map(|m| m.batch_id)
+            .max()
+        {
+            if max_seg_bid > current_batch_id {
+                current_batch_id = max_seg_bid;
+            }
+        }
+        // If the most recent `Full` segment is `BATCH_ID_UNPARTITIONED` (e.g. post-`optimize_chains`)
+        // and `wal_steps` is empty, force opening a fresh partitioned batch with 100% Keyframe barrier.
+        if wal_steps.is_empty()
+            && manifest
+                .segments
+                .iter()
+                .rev()
+                .find(|m| m.tier_state == SegmentTierState::Full)
+                .is_some_and(|m| m.batch_id == BATCH_ID_UNPARTITIONED)
+        {
+            force_next_batch_reset = true;
+            manifest.force_next_batch_reset = true;
+        }
+
+        let mut batch_step_set: HashSet<u64> = HashSet::new();
+        if steps_in_batch > 0 && !force_next_batch_reset {
+            for seg_meta in &manifest.segments {
+                if seg_meta.tier_state == SegmentTierState::Full
+                    && seg_meta.batch_id == current_batch_id
+                {
+                    if let Some(r) = segments.get(&seg_meta.segment_id) {
+                        for sid in r.index().step_ids() {
+                            batch_step_set.insert(sid);
+                        }
+                    }
+                }
+            }
+            for wstep in wal_steps.values() {
+                if wstep.batch_meta.batch_id == current_batch_id {
+                    batch_step_set.insert(wstep.step_id);
+                }
+            }
+        }
+
         let wal_file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -973,12 +1383,16 @@ impl SeriesStore {
 
         let config = SeriesConfig {
             segment_steps: manifest.segment_steps,
-            segment_max_bytes: DEFAULT_SEGMENT_MAX_BYTES,
-            direct_segment_threshold_bytes: DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES,
+            delta_batch_steps: manifest.delta_batch_steps,
+            early_batch_reset: manifest.early_batch_reset,
+            auto_prune_keep_steps: manifest.auto_prune_keep_steps,
+            auto_prune_keep_views: manifest.auto_prune_keep_views,
+            segment_max_bytes: manifest.segment_max_bytes,
+            direct_segment_threshold_bytes: manifest.direct_segment_threshold_bytes,
             max_chain_depth: manifest.max_chain_depth,
-            m_max_chain_depth: 0,
-            min_delta_savings_pct: DEFAULT_MIN_DELTA_SAVINGS_PCT,
-            max_keyframe_span: DEFAULT_MAX_KEYFRAME_SPAN,
+            m_max_chain_depth: manifest.m_max_chain_depth,
+            min_delta_savings_pct: manifest.min_delta_savings_pct,
+            max_keyframe_span: manifest.max_keyframe_span,
             exact_zstd_level: manifest.exact_zstd_level,
             fast_ingest: fast_ingest_override.unwrap_or(false),
             predictor_policy: PredictorPolicy::Sampled,
@@ -993,18 +1407,34 @@ impl SeriesStore {
         };
 
         let metrics = Arc::new(AtomicMetrics::default());
-        let mut state = SeriesState {
+        let state = SeriesState {
             manifest,
             segments,
             wal_file_ro: Some(wal_file_ro),
             wal_steps,
             step_to_loc,
+            analytics_only_locs,
             metrics: Arc::clone(&metrics),
         };
+
+        // Reconstruct step ordinals across all historical + active steps, and defer `CKSU`
+        // re-hydration of `prev_v_hist` / `prev_nonfinite` until the first `ingest_step` so
+        // read-only `SeriesStore::open` executes zero `SEC_SUMMARY` disk reads.
+        let all_known_steps = state.analytics_step_ids();
+        let mut step_ordinals = BTreeMap::new();
+        for (ord, &sid) in all_known_steps.iter().enumerate() {
+            step_ordinals.insert(sid, ord as u64);
+        }
+        let next_step_ordinal = all_known_steps.len() as u64;
+        let last_committed_sid = last_kept_wal_step
+            .as_ref()
+            .map(|w| w.step_id)
+            .or_else(|| all_known_steps.last().copied());
+
         // Ensure WAL steps are ordered in `step_to_loc`; BTreeMap already keeps sorted step_ids.
         let (last_saved, last_keyframe) = rebuild_write_tracking(&state);
         let (resolved_mode, resolved_exact_bytes) = config.resolve_exact_cache_budget();
-        let schema_epoch = state.manifest.tensors.len() as u64;
+        let schema_epoch = state.manifest.next_tensor_id as u64;
         // On reopen/WAL replay, view_prev_cache and exact_prev_cache start empty (VW-04 trigger #4).
         let mut write_state = WriteState {
             wal_file,
@@ -1016,12 +1446,21 @@ impl SeriesStore {
             view_prev_cache: PriorityByteLruCache::new(DEFAULT_MAX_VIEW_CACHE_BYTES),
             last_saved,
             last_keyframe,
+            current_batch_id,
+            steps_in_batch,
+            batch_anchor_step_id,
+            force_next_batch_reset,
+            ema_needs_reseed,
+            ema_median_upd_ratio,
+            batch_step_set,
+            prev_v_hist: HashMap::new(),
+            prev_nonfinite: HashMap::new(),
+            pending_summary_rehydrate_step: last_committed_sid,
+            step_ordinals,
+            next_step_ordinal,
             diagnostics: DiagnosticsState::default(),
         };
         write_state.evaluate_static_warnings(schema_epoch);
-
-        // Keep unused mut warning away if needed
-        let _ = &mut state;
 
         let report = RecoveryReport {
             used_prev_manifest,
@@ -1138,13 +1577,69 @@ impl SeriesStore {
         let schema_epoch = self
             .state
             .read()
-            .map(|st| st.manifest.tensors.len() as u64)
+            .map(|st| st.manifest.next_tensor_id as u64)
             .unwrap_or(0);
         ws.evaluate_static_warnings(schema_epoch);
         self.metrics.set_cache_used_bytes(
             ws.exact_prev_cache.used_bytes() as u64,
             ws.view_prev_cache.used_bytes() as u64,
         );
+        Ok(())
+    }
+
+    /// Updates online batch reset and O(1) auto-prune retention policies on an open store,
+    /// persisting changes to `manifest.bin` and evaluating any newly eligible closed batches.
+    pub fn configure_batch_policy(
+        &self,
+        early_batch_reset: Option<bool>,
+        auto_prune_keep_steps: Option<Option<u32>>,
+        auto_prune_keep_views: Option<bool>,
+    ) -> Result<()> {
+        if let Some(Some(0)) = auto_prune_keep_steps {
+            return Err(ChronosError::InvalidState(
+                "auto_prune_keep_steps must be >= 1 when enabled".to_string(),
+            ));
+        }
+        self.wait_async()?;
+        let mut ws = self.write_state.lock().map_err(|_| {
+            ChronosError::InvalidState("write_state mutex poisoned".to_string())
+        })?;
+        let mut dirty = false;
+        if let Some(ebr) = early_batch_reset {
+            if ws.config.early_batch_reset != ebr {
+                ws.config.early_batch_reset = ebr;
+                dirty = true;
+            }
+        }
+        if let Some(ap_steps) = auto_prune_keep_steps {
+            if ws.config.auto_prune_keep_steps != ap_steps {
+                ws.config.auto_prune_keep_steps = ap_steps;
+                dirty = true;
+            }
+        }
+        if let Some(ap_views) = auto_prune_keep_views {
+            if ws.config.auto_prune_keep_views != ap_views {
+                ws.config.auto_prune_keep_views = ap_views;
+                dirty = true;
+            }
+        }
+        if dirty {
+            let mut next_manifest = {
+                let st = self.state.read().map_err(|_| {
+                    ChronosError::InvalidState("state lock poisoned".to_string())
+                })?;
+                st.manifest.clone()
+            };
+            ws.sync_batch_state_to_manifest(&mut next_manifest);
+            next_manifest.save_atomic(&self.dir)?;
+            let mut st = self.state.write().map_err(|_| {
+                ChronosError::InvalidState("state write lock poisoned".to_string())
+            })?;
+            st.manifest = next_manifest;
+        }
+        if ws.config.auto_prune_keep_steps.is_some() {
+            let _ = self.auto_prune_closed_batches(&mut ws)?;
+        }
         Ok(())
     }
 
@@ -1180,7 +1675,7 @@ impl SeriesStore {
         let schema_epoch = self
             .state
             .read()
-            .map(|st| st.manifest.tensors.len() as u64)
+            .map(|st| st.manifest.next_tensor_id as u64)
             .unwrap_or(0);
         ws.evaluate_static_warnings(schema_epoch);
         Ok(())
@@ -1256,6 +1751,36 @@ impl SeriesStore {
             .clone()
     }
 
+    /// Returns a consistent snapshot of the active batch policy and live batch counters.
+    #[must_use]
+    pub fn batch_policy_snapshot(&self) -> BatchPolicySnapshot {
+        let _ = self.wait_until_idle();
+        let ws = self
+            .write_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let max_chain_depth = self
+            .state
+            .read()
+            .map(|st| st.manifest.max_chain_depth)
+            .unwrap_or(ws.config.max_chain_depth);
+        BatchPolicySnapshot {
+            delta_batch_steps: ws.config.delta_batch_steps,
+            early_batch_reset: ws.config.early_batch_reset,
+            auto_prune_keep_steps: ws.config.auto_prune_keep_steps,
+            auto_prune_keep_views: ws.config.auto_prune_keep_views,
+            current_batch_id: ws.current_batch_id,
+            steps_in_batch: ws.steps_in_batch,
+            batch_anchor_step_id: if ws.steps_in_batch == 0 || ws.batch_anchor_step_id == u64::MAX {
+                None
+            } else {
+                Some(ws.batch_anchor_step_id)
+            },
+            force_next_batch_reset: ws.force_next_batch_reset,
+            max_chain_depth,
+        }
+    }
+
     #[must_use]
     pub fn step_ids(&self) -> Vec<u64> {
         let _ = self.wait_until_idle();
@@ -1263,6 +1788,16 @@ impl SeriesStore {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .step_ids()
+    }
+
+    /// Returns sorted `step_id`s across both tiered `AnalyticsOnly` batches and restorable `Full` steps.
+    #[must_use]
+    pub fn analytics_step_ids(&self) -> Vec<u64> {
+        let _ = self.wait_until_idle();
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .analytics_step_ids()
     }
 
     #[must_use]

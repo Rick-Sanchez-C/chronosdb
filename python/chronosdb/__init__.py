@@ -20,6 +20,7 @@ from ._core import (
 from .store import SeriesStore
 from .types import (
     AverageReport,
+    OptimizeReport,
     PruneReport,
     RecoveryReport,
     StepData,
@@ -55,6 +56,7 @@ __all__ = [
     "StepData",
     "VerifyReport",
     "AverageReport",
+    "OptimizeReport",
     "PruneReport",
     "RecoveryReport",
     "StoreMetrics",

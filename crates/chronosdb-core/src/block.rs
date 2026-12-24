@@ -12,6 +12,7 @@ use zstd::dict::{DecoderDictionary, EncoderDictionary};
 
 use crate::derived::{decode_derived_rne, encode_derived_rne};
 use crate::error::{ChronosError, Result};
+use crate::huffman::{compress_huffman, decompress_huffman_exact};
 use crate::math::{bf16_to_f32, f16_to_f32};
 use crate::planes::{
     delta_split_planes, merge_planes_and_delta_decode_in_place, merge_planes_and_delta_decode_into,
@@ -24,7 +25,7 @@ use crate::types::{
 use crate::wire::{
     encode_standard_directory, parse_standard_payload, BlockHeader, ByteCursor, PlaneDesc,
     BLOCK_HEADER_LEN_V2, MAX_PLANE_COMPRESSED_LEN, PLANE_DESC_WIRE_LEN, STREAM_PREALLOC_CAP,
-    WIRE_VERSION_V2,
+    WIRE_VERSION_V3,
 };
 
 /// BlockHeader flag bit indicating the zstd payload used an external dictionary.
@@ -103,7 +104,7 @@ fn gf2_matrix_times(mat: &[u32; GF2_DIM], mut vec: u32) -> u32 {
 /// Combines `crc1 = crc32c(A)` and `crc2 = crc32c(B)` into `crc32c(A || B)` in O(popcount(len2))
 /// using precomputed static GF(2) tables instead of squaring matrices per call.
 #[inline]
-fn crc32c_combine_fast(mut crc1: u32, crc2: u32, len2: usize) -> u32 {
+pub(crate) fn crc32c_combine_fast(mut crc1: u32, crc2: u32, len2: usize) -> u32 {
     if len2 == 0 {
         return crc1;
     }
@@ -483,6 +484,7 @@ fn rle_zero_decode(src: &[u8], expected_raw_len: usize) -> Result<Vec<u8>> {
 
 fn compress_plane_v2(
     raw_plane: Vec<u8>,
+    transform_mode: TransformMode,
     codec: Codec,
     zstd_level: i32,
     enc_dict: Option<&EncoderDictionary<'_>>,
@@ -518,6 +520,23 @@ fn compress_plane_v2(
                     let rle = rle_zero_encode(&raw_plane);
                     if rle.len() < raw_plane.len() {
                         return Ok((PlaneCodec::RleZero, rle));
+                    }
+                }
+                // ZipNN (`arXiv:2411.05239`): dense byte-plane streams (`Rotl1BytePlanes` exponent/mantissa
+                // and low-zero-density `< 50%` `BytePlanes`) derive compressibility from 0-th order symbol
+                // skew. Try 4-stream SIMD `Huff0` first (`HUF_flags_suspectUncompressible` bails out on a
+                // 409-byte subsample when uniform). For float keyframes (`Rotl1BytePlanes`), uniform
+                // mantissa planes return `PlaneCodec::Raw` directly without wasting LZ77 work; for
+                // `BytePlanes` (deltas / integers), fall through to the 4 KiB Zstd probe so periodic
+                // uniform-histogram integer sequences (`0..255` tiled) still compress via LZ77.
+                if transform_mode != TransformMode::Identity
+                    && zeros.saturating_mul(100) < raw_plane.len().saturating_mul(50)
+                {
+                    if let Some(huf) = compress_huffman(&raw_plane)? {
+                        return Ok((PlaneCodec::Huffman, huf));
+                    }
+                    if transform_mode == TransformMode::Rotl1BytePlanes {
+                        return Ok((PlaneCodec::Raw, raw_plane));
                     }
                 }
                 if raw_plane.len() >= 8192 {
@@ -578,6 +597,10 @@ pub(crate) fn decompress_plane_v2<'a>(
             }
         }
         PlaneCodec::RleZero => Ok(Cow::Owned(rle_zero_decode(
+            compressed_plane,
+            expected_raw_len,
+        )?)),
+        PlaneCodec::Huffman => Ok(Cow::Owned(decompress_huffman_exact(
             compressed_plane,
             expected_raw_len,
         )?)),
@@ -646,6 +669,11 @@ fn validate_plane_desc(
         PlaneCodec::Zstd if len == 0 => Err(ChronosError::CorruptBlock(
             "PlaneCodec::Zstd plane len cannot be 0".to_string(),
         )),
+        PlaneCodec::Huffman if len < 2 || expected_plane_len == 0 => {
+            Err(ChronosError::CorruptBlock(format!(
+                "invalid PlaneCodec::Huffman len {len} for expected {expected_plane_len}"
+            )))
+        }
         _ => Ok(()),
     }
 }
@@ -658,9 +686,9 @@ struct EncodedChunk {
     chunk_data_len: usize,
 }
 
-type EncodedChunkPlanes = (u64, Vec<(PlaneCodec, Vec<u8>)>, u32, usize);
+pub(crate) type EncodedChunkPlanes = (u64, Vec<(PlaneCodec, Vec<u8>)>, u32, usize);
 
-fn encode_chunk_planes(
+pub(crate) fn encode_chunk_planes(
     curr_chunk: &[u8],
     ref_chunk: Option<&[u8]>,
     dtype: DType,
@@ -675,7 +703,7 @@ fn encode_chunk_planes(
     let mut chunk_crc = 0u32;
     let mut chunk_data_len = 0usize;
     for plane in planes {
-        let (pcodec, cp) = compress_plane_v2(plane, codec, zstd_level, enc_dict)?;
+        let (pcodec, cp) = compress_plane_v2(plane, transform_mode, codec, zstd_level, enc_dict)?;
         chunk_crc = crc32c_append(chunk_crc, &cp);
         chunk_data_len = chunk_data_len
             .checked_add(cp.len())
@@ -740,7 +768,7 @@ fn assemble_standard_block(
         0
     };
     let header = BlockHeader {
-        version: WIRE_VERSION_V2,
+        version: WIRE_VERSION_V3,
         flags: u16::from(has_dict),
         header_len: BLOCK_HEADER_LEN_V2,
         tensor_id: cfg.tensor_id,
@@ -814,7 +842,7 @@ pub fn encode_block(
         })?;
         let payload = encode_derived_rne(master, raw_bytes, cfg.derived_rule)?;
         let header = BlockHeader {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: 0,
             header_len: BLOCK_HEADER_LEN_V2,
             tensor_id: cfg.tensor_id,
@@ -910,7 +938,13 @@ pub fn encode_block(
         dir_buf[4..12].copy_from_slice(&chunk_hash.to_le_bytes());
         let mut plane_data_len = 0usize;
         for (p, plane) in planes.into_iter().enumerate() {
-            let (pcodec, cp) = compress_plane_v2(plane, cfg.codec, cfg.zstd_level, enc_dict.as_ref())?;
+            let (pcodec, cp) = compress_plane_v2(
+                plane,
+                cfg.transform_mode,
+                cfg.codec,
+                cfg.zstd_level,
+                enc_dict.as_ref(),
+            )?;
             let compressed_len = u32::try_from(cp.len()).map_err(|_| {
                 ChronosError::CorruptBlock("plane compressed_len overflows u32".to_string())
             })?;
@@ -939,7 +973,7 @@ pub fn encode_block(
             0
         };
         let header = BlockHeader {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: u16::from(has_dict),
             header_len: BLOCK_HEADER_LEN_V2,
             tensor_id: cfg.tensor_id,
@@ -1044,10 +1078,20 @@ fn decode_chunk_planes_and_merge<'a>(
     let k_planes = descs.len();
     let mut planes: [Cow<'a, [u8]>; 8] = std::array::from_fn(|_| Cow::Borrowed(&[][..]));
     for (p, &desc) in descs.iter().enumerate() {
-        let rel_off = (desc.payload_offset - span_start) as usize;
+        let rel_u64 = desc.payload_offset.checked_sub(span_start).ok_or_else(|| {
+            ChronosError::CorruptBlock(format!(
+                "plane payload_offset {} precedes batch span_start {span_start}",
+                desc.payload_offset
+            ))
+        })?;
+        let rel_off = usize::try_from(rel_u64)
+            .map_err(|_| ChronosError::CorruptBlock("plane relative offset overflows usize".to_string()))?;
         let len = desc.compressed_len as usize;
+        let rel_end = rel_off
+            .checked_add(len)
+            .ok_or_else(|| ChronosError::CorruptBlock("plane slice end overflow".to_string()))?;
         let comp_slice = chunk_span
-            .get(rel_off..rel_off + len)
+            .get(rel_off..rel_end)
             .ok_or_else(|| ChronosError::CorruptBlock("plane slice out of bounds".to_string()))?;
         planes[p] = decompress_plane_v2(comp_slice, expected_plane_len, desc.codec, dec_dict)?;
     }
@@ -1639,20 +1683,20 @@ impl<'a> ParsedDiskBlock<'a> {
         Ok(parsed)
     }
 
-    /// Parses only the `BlockHeader` + `ChunkDir` + `ChunkHashes` + `PlaneDesc`s of any standard `CKBK` v2 block on disk
-    /// (`PredMode::None`, `SubPrev`, or `SubKeyframe`), enabling chunk-selective `pread` slicing.
+    /// Parses only the `BlockHeader` + `ChunkDir` + `ChunkHashes` + `PlaneDesc`s of any standard `CKBK` v3 block on disk
+    /// (`PredMode::None`, `SubPrev`, or `SubKeyframe`) in a single `64 KiB` `pread` whenever the directory fits.
     pub fn open_any(file: &'a File, block_offset: u64, block_len: u64) -> Result<Self> {
         if block_len < u64::from(BLOCK_HEADER_LEN_V2) + 4 {
             return Err(ChronosError::TruncatedInput);
         }
-        let probe_len = usize::try_from(block_len.min(4096)).unwrap_or(4096);
-        let probe = read_exact_at(file, block_offset, probe_len)?;
+        let initial_probe_len = usize::try_from(block_len.min(65_536)).unwrap_or(65_536);
+        let mut probe = read_exact_at(file, block_offset, initial_probe_len)?;
         let (header, header_len) = match BlockHeader::decode(&probe) {
             Ok(res) => res,
-            Err(ChronosError::TruncatedInput) if block_len > probe_len as u64 => {
-                let wider_len = usize::try_from(block_len.min(65536)).unwrap_or(65536);
-                let wider = read_exact_at(file, block_offset, wider_len)?;
-                BlockHeader::decode(&wider)?
+            Err(ChronosError::TruncatedInput) if block_len > probe.len() as u64 => {
+                let wider_len = usize::try_from(block_len.min(262_144)).unwrap_or(262_144);
+                probe = read_exact_at(file, block_offset, wider_len)?;
+                BlockHeader::decode(&probe)?
             }
             Err(e) => return Err(e),
         };
@@ -1695,6 +1739,12 @@ impl<'a> ParsedDiskBlock<'a> {
             )));
         }
 
+        if u64::from(header.n_chunks) > header.n_elems {
+            return Err(ChronosError::CorruptBlock(format!(
+                "n_chunks {} exceeds n_elems {}",
+                header.n_chunks, header.n_elems
+            )));
+        }
         let n_chunks = usize::try_from(header.n_chunks)
             .map_err(|_| ChronosError::CorruptBlock("n_chunks overflows usize".to_string()))?;
         let k_planes = header.transform_mode.plane_count(header.dtype);
@@ -1726,14 +1776,23 @@ impl<'a> ParsedDiskBlock<'a> {
             return Err(ChronosError::TruncatedInput);
         }
 
-        let dir_buf = read_exact_at(
-            file,
-            block_offset
-                .checked_add(header_len as u64)
-                .ok_or_else(|| ChronosError::CorruptBlock("dir offset overflow".to_string()))?,
-            dir_total,
-        )?;
-        let mut cur = ByteCursor::new(&dir_buf);
+        let dir_end_in_probe = header_len.checked_add(dir_total).ok_or_else(|| {
+            ChronosError::CorruptBlock("header_len + dir_total overflow".to_string())
+        })?;
+        let owned_dir_fallback;
+        let dir_slice: &[u8] = if dir_end_in_probe <= probe.len() {
+            &probe[header_len..dir_end_in_probe]
+        } else {
+            owned_dir_fallback = read_exact_at(
+                file,
+                block_offset
+                    .checked_add(header_len as u64)
+                    .ok_or_else(|| ChronosError::CorruptBlock("dir offset overflow".to_string()))?,
+                dir_total,
+            )?;
+            &owned_dir_fallback
+        };
+        let mut cur = ByteCursor::new(dir_slice);
         let mut chunk_elem_counts = Vec::with_capacity(n_chunks.min(4096));
         let mut total_elems: u64 = 0;
         for _ in 0..n_chunks {
@@ -1823,6 +1882,162 @@ impl<'a> ParsedDiskBlock<'a> {
         })
     }
 
+    /// Returns `(span_start_in_plane_data, span_byte_len)` for contiguous chunks `[chunk_start..chunk_end)`.
+    pub fn batch_compressed_span_bounds(
+        &self,
+        chunk_start: usize,
+        chunk_end: usize,
+    ) -> Result<(u64, usize)> {
+        if chunk_start >= chunk_end || chunk_end > self.chunk_elem_counts.len() {
+            return Err(ChronosError::CorruptBlock(format!(
+                "invalid chunk range [{chunk_start}..{chunk_end}) for n_chunks {}",
+                self.chunk_elem_counts.len()
+            )));
+        }
+        let k_planes = self.header.transform_mode.plane_count(self.header.dtype);
+        let first = self.plane_descs[chunk_start * k_planes];
+        let last = self.plane_descs[chunk_end * k_planes - 1];
+        let span_start = first.payload_offset;
+        let span_end = last.payload_offset + u64::from(last.compressed_len);
+        let span_len = usize::try_from(span_end - span_start)
+            .map_err(|_| ChronosError::CorruptBlock("batch chunk span overflows usize".to_string()))?;
+        Ok((span_start, span_len))
+    }
+
+    /// Reads the entire compressed byte span covering `[chunk_start..chunk_end)` in ONE contiguous `pread64`.
+    pub fn read_chunk_batch_span(
+        &self,
+        chunk_start: usize,
+        chunk_end: usize,
+    ) -> Result<(Vec<u8>, u64)> {
+        let (span_start, span_len) = self.batch_compressed_span_bounds(chunk_start, chunk_end)?;
+        let file_off = self
+            .plane_data_file_offset
+            .checked_add(span_start)
+            .ok_or_else(|| ChronosError::CorruptBlock("batch span file offset overflow".to_string()))?;
+        let raw_span = read_exact_at(self.file, file_off, span_len)?;
+        Ok((raw_span, span_start))
+    }
+
+    /// Decodes a `PredMode::None` chunk `chunk_idx` directly from a prefetched `read_chunk_batch_span` buffer
+    /// in memory (`0` kernel syscalls), verifying `xxh3_64` against `chunk_hashes[chunk_idx]`.
+    pub fn decode_chunk_from_batch_span(
+        &self,
+        chunk_idx: usize,
+        batch_raw: &[u8],
+        batch_span_start: u64,
+    ) -> Result<Vec<u8>> {
+        if self.header.pred_mode != PredMode::None {
+            return Err(ChronosError::InvalidState(format!(
+                "decode_chunk_from_batch_span requires PredMode::None, got {:?}",
+                self.header.pred_mode
+            )));
+        }
+        if chunk_idx >= self.chunk_elem_counts.len() {
+            return Err(ChronosError::CorruptBlock(format!(
+                "chunk_idx {chunk_idx} >= n_chunks {}",
+                self.chunk_elem_counts.len()
+            )));
+        }
+        let cnt = self.chunk_elem_counts[chunk_idx] as usize;
+        let elem_size = self.header.dtype.byte_size();
+        let chunk_bytes = cnt
+            .checked_mul(elem_size)
+            .ok_or_else(|| ChronosError::CorruptBlock("chunk bytes overflow".to_string()))?;
+        let expected_plane_len = if self.header.transform_mode == TransformMode::Identity {
+            chunk_bytes
+        } else {
+            cnt
+        };
+        let k_planes = self.header.transform_mode.plane_count(self.header.dtype);
+        let base = chunk_idx * k_planes;
+        let mut out = vec![0u8; chunk_bytes];
+        decode_chunk_planes_and_merge(
+            batch_raw,
+            batch_span_start,
+            &self.plane_descs[base..base + k_planes],
+            cnt,
+            self.header.dtype,
+            self.header.transform_mode,
+            expected_plane_len,
+            None,
+            None,
+            false,
+            &mut out,
+        )?;
+        let actual_hash = xxh3_64(&out);
+        let expected_hash = self.chunk_hashes[chunk_idx];
+        if actual_hash != expected_hash {
+            return Err(ChronosError::HashMismatch {
+                expected: expected_hash,
+                actual: actual_hash,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Decodes a delta chunk (`SubPrev`/`SubKeyframe`) in place onto `buf` directly from a prefetched
+    /// `read_chunk_batch_span` buffer in memory (`0` kernel syscalls), verifying `xxh3_64`.
+    pub fn decode_chunk_in_place_from_batch_span(
+        &self,
+        chunk_idx: usize,
+        batch_raw: &[u8],
+        batch_span_start: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        if self.header.pred_mode == PredMode::None {
+            return Err(ChronosError::InvalidState(
+                "decode_chunk_in_place_from_batch_span requires SubPrev or SubKeyframe".to_string(),
+            ));
+        }
+        if chunk_idx >= self.chunk_elem_counts.len() {
+            return Err(ChronosError::CorruptBlock(format!(
+                "chunk_idx {chunk_idx} >= n_chunks {}",
+                self.chunk_elem_counts.len()
+            )));
+        }
+        let cnt = self.chunk_elem_counts[chunk_idx] as usize;
+        let elem_size = self.header.dtype.byte_size();
+        let chunk_bytes = cnt
+            .checked_mul(elem_size)
+            .ok_or_else(|| ChronosError::CorruptBlock("chunk bytes overflow".to_string()))?;
+        if buf.len() != chunk_bytes {
+            return Err(ChronosError::CorruptBlock(format!(
+                "decode_chunk_in_place_from_batch_span buffer len {} != expected {chunk_bytes}",
+                buf.len()
+            )));
+        }
+        let expected_plane_len = if self.header.transform_mode == TransformMode::Identity {
+            chunk_bytes
+        } else {
+            cnt
+        };
+        let k_planes = self.header.transform_mode.plane_count(self.header.dtype);
+        let base = chunk_idx * k_planes;
+        decode_chunk_planes_and_merge(
+            batch_raw,
+            batch_span_start,
+            &self.plane_descs[base..base + k_planes],
+            cnt,
+            self.header.dtype,
+            self.header.transform_mode,
+            expected_plane_len,
+            None,
+            None,
+            true,
+            buf,
+        )?;
+        let actual_hash = xxh3_64(buf);
+        let expected_hash = self.chunk_hashes[chunk_idx];
+        if actual_hash != expected_hash {
+            return Err(ChronosError::HashMismatch {
+                expected: expected_hash,
+                actual: actual_hash,
+            });
+        }
+        Ok(())
+    }
+
     fn read_chunk_span(&self, chunk_idx: usize) -> Result<(usize, usize, usize, Vec<u8>, u64)> {
         if chunk_idx >= self.chunk_elem_counts.len() {
             return Err(ChronosError::CorruptBlock(format!(
@@ -1848,11 +2063,11 @@ impl<'a> ParsedDiskBlock<'a> {
         let span_end = last.payload_offset + u64::from(last.compressed_len);
         let span_len = usize::try_from(span_end - span_start)
             .map_err(|_| ChronosError::CorruptBlock("chunk span overflows usize".to_string()))?;
-        let raw_span = read_exact_at(
-            self.file,
-            self.plane_data_file_offset + span_start,
-            span_len,
-        )?;
+        let file_off = self
+            .plane_data_file_offset
+            .checked_add(span_start)
+            .ok_or_else(|| ChronosError::CorruptBlock("chunk span file offset overflow".to_string()))?;
+        let raw_span = read_exact_at(self.file, file_off, span_len)?;
         Ok((cnt, chunk_bytes, expected_plane_len, raw_span, span_start))
     }
 
@@ -1935,6 +2150,69 @@ impl<'a> ParsedDiskBlock<'a> {
         }
         Ok(())
     }
+}
+
+/// Validates an on-disk `CKBK` block's header and payload `CRC32C` without decompressing planes,
+/// then patches `(pred_mode, chain_depth, ref_step_id)` and re-signs `header_crc` in place (`optimize_chains`).
+pub(crate) fn verify_and_patch_raw_block_header(
+    raw_block: &mut [u8],
+    new_pred_mode: PredMode,
+    new_chain_depth: u8,
+    new_ref_step_id: u64,
+) -> Result<()> {
+    validate_chain_depth(new_pred_mode, new_chain_depth)?;
+    let (mut hdr, hdr_len) = BlockHeader::decode(raw_block)?;
+    if hdr.derived_rule != DerivedRule::None
+        || hdr.transform_mode == TransformMode::DerivedExceptions
+    {
+        return Err(ChronosError::InvalidState(
+            "cannot patch pred_mode/chain_depth on a DERIVED_RNE block".to_string(),
+        ));
+    }
+    if (hdr.pred_mode == PredMode::None) != (new_pred_mode == PredMode::None) {
+        return Err(ChronosError::InvalidState(format!(
+            "cannot patch raw block across keyframe/delta boundary ({:?} -> {:?})",
+            hdr.pred_mode, new_pred_mode
+        )));
+    }
+    if new_pred_mode != PredMode::None && hdr.ref_step_id != new_ref_step_id {
+        return Err(ChronosError::InvalidState(format!(
+            "cannot patch delta raw block ref_step_id {} -> {new_ref_step_id} without recompression",
+            hdr.ref_step_id
+        )));
+    }
+    let payload_len = usize::try_from(hdr.payload_len)
+        .map_err(|_| ChronosError::CorruptBlock("payload_len overflows usize".to_string()))?;
+    let payload_end = hdr_len
+        .checked_add(payload_len)
+        .ok_or_else(|| ChronosError::CorruptBlock("payload_end overflow".to_string()))?;
+    if payload_end.checked_add(4) != Some(raw_block.len()) {
+        return Err(ChronosError::TruncatedInput);
+    }
+    let expected_pcrc = ByteCursor::new(&raw_block[payload_end..payload_end + 4]).read_u32()?;
+    let actual_pcrc = crc32c(&raw_block[hdr_len..payload_end]);
+    if expected_pcrc != actual_pcrc {
+        return Err(ChronosError::CrcMismatch {
+            context: "BlockPayload",
+            expected: expected_pcrc,
+            actual: actual_pcrc,
+        });
+    }
+    if hdr_len != BLOCK_HEADER_LEN_V2 as usize {
+        return Err(ChronosError::CorruptBlock(format!(
+            "cannot in-place patch extended BlockHeader len {hdr_len}"
+        )));
+    }
+    hdr.pred_mode = new_pred_mode;
+    hdr.chain_depth = new_chain_depth;
+    hdr.ref_step_id = if new_pred_mode == PredMode::None {
+        0
+    } else {
+        new_ref_step_id
+    };
+    let patched = hdr.encode();
+    raw_block[..hdr_len].copy_from_slice(&patched);
+    Ok(())
 }
 
 /// Computes exact `f64` sum of squared element differences `sum((curr[i] - prev[i])^2)` for a chunk (`SU-01`/`SU-06`).
@@ -2026,10 +2304,10 @@ pub fn sample_prefers_delta(
         let c_slice = &curr[start..end];
         let r_slice = &reference[start..end];
         for p in delta_split_planes(c_slice, Some(r_slice), dtype, delta_mode)? {
-            delta_bytes += compress_plane_v2(p, Codec::Zstd, zstd_level, None)?.1.len();
+            delta_bytes += compress_plane_v2(p, delta_mode, Codec::Zstd, zstd_level, None)?.1.len();
         }
         for p in delta_split_planes(c_slice, None, dtype, none_mode)? {
-            none_bytes += compress_plane_v2(p, Codec::Zstd, zstd_level, None)?.1.len();
+            none_bytes += compress_plane_v2(p, none_mode, Codec::Zstd, zstd_level, None)?.1.len();
         }
     }
     let keep_pct = usize::from(100u8.saturating_sub(min_savings_pct.min(100)));
@@ -2070,10 +2348,10 @@ pub fn sample_prefers_disk_keyframe(
             .ok_or_else(|| ChronosError::CorruptBlock("sample keyframe chunk OOB".to_string()))?;
         let kf_chunk = disk_kf.decode_chunk(idx)?;
         for p in delta_split_planes(c_slice, Some(&kf_chunk), disk_kf.header.dtype, delta_mode)? {
-            delta_bytes += compress_plane_v2(p, Codec::Zstd, zstd_level, None)?.1.len();
+            delta_bytes += compress_plane_v2(p, delta_mode, Codec::Zstd, zstd_level, None)?.1.len();
         }
         for p in delta_split_planes(c_slice, None, disk_kf.header.dtype, none_mode)? {
-            none_bytes += compress_plane_v2(p, Codec::Zstd, zstd_level, None)?.1.len();
+            none_bytes += compress_plane_v2(p, none_mode, Codec::Zstd, zstd_level, None)?.1.len();
         }
     }
     let keep_pct = usize::from(100u8.saturating_sub(min_savings_pct.min(100)));
@@ -2350,7 +2628,7 @@ mod tests {
         )
         .unwrap();
         let hdr = BlockHeader {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: 0,
             header_len: BLOCK_HEADER_LEN_V2,
             tensor_id: 0,
@@ -2403,7 +2681,7 @@ mod tests {
         )
         .unwrap();
         let bomb_hdr = BlockHeader {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: BLOCK_FLAG_HAS_DICT,
             header_len: BLOCK_HEADER_LEN_V2,
             tensor_id: 0,
@@ -2562,7 +2840,7 @@ mod tests {
         )
         .unwrap();
         let oom_hdr = BlockHeader {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: 0,
             header_len: BLOCK_HEADER_LEN_V2,
             tensor_id: 0,
@@ -2605,7 +2883,7 @@ mod tests {
         )
         .unwrap();
         let none_hdr = BlockHeader {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: 0,
             header_len: BLOCK_HEADER_LEN_V2,
             tensor_id: 0,
@@ -2750,7 +3028,9 @@ mod tests {
     fn v2_per_plane_codec_dispatch_thresholds_and_zero_copy() {
         // 1) All-zero plane -> ConstByte with 0-byte payload
         let zeros = vec![0u8; 65_536];
-        let (c_zero, enc_zero) = compress_plane_v2(zeros.clone(), Codec::Zstd, 3, None).unwrap();
+        let (c_zero, enc_zero) =
+            compress_plane_v2(zeros.clone(), TransformMode::BytePlanes, Codec::Zstd, 3, None)
+                .unwrap();
         assert_eq!(c_zero, PlaneCodec::ConstByte);
         assert!(enc_zero.is_empty());
         let dec_zero = decompress_plane_v2(&enc_zero, zeros.len(), c_zero, None).unwrap();
@@ -2759,7 +3039,8 @@ mod tests {
 
         // 2) Constant non-zero byte -> ConstByte with 1-byte payload
         let const_nz = vec![0x7Bu8; 65_536];
-        let (c_cnz, enc_cnz) = compress_plane_v2(const_nz.clone(), Codec::Zstd, 3, None).unwrap();
+        let (c_cnz, enc_cnz) =
+            compress_plane_v2(const_nz.clone(), TransformMode::BytePlanes, Codec::Zstd, 3, None).unwrap();
         assert_eq!(c_cnz, PlaneCodec::ConstByte);
         assert_eq!(enc_cnz, vec![0x7B]);
         let dec_cnz = decompress_plane_v2(&enc_cnz, const_nz.len(), c_cnz, None).unwrap();
@@ -2770,7 +3051,8 @@ mod tests {
         for i in (0..sparse_99.len()).step_by(100) {
             sparse_99[i] = ((i % 250) + 1) as u8;
         }
-        let (c_99, enc_99) = compress_plane_v2(sparse_99.clone(), Codec::Zstd, 3, None).unwrap();
+        let (c_99, enc_99) =
+            compress_plane_v2(sparse_99.clone(), TransformMode::BytePlanes, Codec::Zstd, 3, None).unwrap();
         assert_eq!(c_99, PlaneCodec::RleZero);
         assert!(enc_99.len() < sparse_99.len());
         let dec_99 = decompress_plane_v2(&enc_99, sparse_99.len(), c_99, None).unwrap();
@@ -2781,10 +3063,26 @@ mod tests {
         for i in (0..sparse_90.len()).step_by(10) {
             sparse_90[i] = ((i % 250) + 1) as u8;
         }
-        let (c_90, enc_90) = compress_plane_v2(sparse_90.clone(), Codec::Zstd, 3, None).unwrap();
+        let (c_90, enc_90) =
+            compress_plane_v2(sparse_90.clone(), TransformMode::BytePlanes, Codec::Zstd, 3, None).unwrap();
         assert_eq!(c_90, PlaneCodec::Zstd);
         let dec_90 = decompress_plane_v2(&enc_90, sparse_90.len(), c_90, None).unwrap();
         assert_eq!(dec_90.as_ref(), sparse_90.as_slice());
+
+        // 4b) Skewed exponent plane (< 50% zeros on Rotl1BytePlanes) -> Huffman (Huff0 4X)
+        let skewed_exp: Vec<u8> = (0..65_536).map(|i| 120 + ((i * 13) % 6) as u8).collect();
+        let (c_huf, enc_huf) = compress_plane_v2(
+            skewed_exp.clone(),
+            TransformMode::Rotl1BytePlanes,
+            Codec::Zstd,
+            3,
+            None,
+        )
+        .unwrap();
+        assert_eq!(c_huf, PlaneCodec::Huffman);
+        assert!(enc_huf.len() < skewed_exp.len() / 2);
+        let dec_huf = decompress_plane_v2(&enc_huf, skewed_exp.len(), c_huf, None).unwrap();
+        assert_eq!(dec_huf.as_ref(), skewed_exp.as_slice());
 
         // 5) Incompressible bytes -> Raw (true zero-copy Cow::Borrowed on decode)
         let mut rng_state = 0x1234_5678_9ABC_DEF0u64;
@@ -2793,7 +3091,14 @@ mod tests {
             rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             incomp.extend_from_slice(&rng_state.to_le_bytes());
         }
-        let (c_inc, enc_inc) = compress_plane_v2(incomp.clone(), Codec::Zstd, 3, None).unwrap();
+        let (c_inc, enc_inc) = compress_plane_v2(
+            incomp.clone(),
+            TransformMode::Rotl1BytePlanes,
+            Codec::Zstd,
+            3,
+            None,
+        )
+        .unwrap();
         assert_eq!(c_inc, PlaneCodec::Raw);
         assert_eq!(enc_inc.len(), incomp.len());
         let dec_inc = decompress_plane_v2(&enc_inc, incomp.len(), c_inc, None).unwrap();
@@ -2814,7 +3119,7 @@ mod tests {
         let cfg = EncodeConfig::baseline(1, 0, TensorClass::Master, DType::F32, 3);
         let block = encode_block(&f32_bytes, None, &cfg, None).unwrap();
         let (hdr, decoded) = decode_block(&block, None, None).unwrap();
-        assert_eq!(hdr.version, WIRE_VERSION_V2);
+        assert_eq!(hdr.version, WIRE_VERSION_V3);
         assert_eq!(decoded, f32_bytes);
     }
 
@@ -2964,5 +3269,121 @@ mod tests {
             crc32c_combine_fast(crc32c(a), crc32c(&b), b.len()),
             crc32c(&ab)
         );
+    }
+
+    #[test]
+    fn v3_huffman_float_planes_batch_span_decode_and_header_patch() {
+        // Construct realistic neural-weight F32 & BF16 payloads across 3 chunks (196,608 elems):
+        // exponents concentrated around ~2^-6..2^-1 with pseudo-random mantissa bits.
+        let n_elems = 65_536 * 3;
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        let mut f32_bytes = Vec::with_capacity(n_elems * 4);
+        let mut bf16_bytes = Vec::with_capacity(n_elems * 2);
+        for i in 0..n_elems {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let sign = ((s >> 63) as u32) << 31;
+            let exp = (121u32 + ((i * 13 + ((s >> 40) as usize)) % 6) as u32) << 23;
+            let mant = ((s >> 17) as u32) & 0x007F_FFFF;
+            let bits = sign | exp | mant;
+            f32_bytes.extend_from_slice(&bits.to_le_bytes());
+            bf16_bytes.extend_from_slice(&((bits >> 16) as u16).to_le_bytes());
+        }
+
+        for (dt, raw) in [(DType::F32, &f32_bytes), (DType::BF16, &bf16_bytes)] {
+            let cfg = EncodeConfig::baseline(7, 10, TensorClass::Master, dt, 3);
+            let block = encode_block(raw, None, &cfg, None).unwrap();
+
+            let tmp_path = std::env::temp_dir().join(format!(
+                "chronosdb_v3_huf_batch_{}_{:?}.bin",
+                std::process::id(),
+                dt
+            ));
+            std::fs::write(&tmp_path, &block).unwrap();
+            let f_ro = File::open(&tmp_path).unwrap();
+            let parsed = ParsedDiskBlock::open_any(&f_ro, 0, block.len() as u64).unwrap();
+            assert_eq!(parsed.header.version, WIRE_VERSION_V3);
+            // Exponent plane must pick PlaneCodec::Huffman, mantissa planes PlaneCodec::Raw.
+            assert!(
+                parsed.plane_descs.iter().any(|d| d.codec == PlaneCodec::Huffman),
+                "expected PlaneCodec::Huffman on {dt:?} exponent plane, got {:?}",
+                parsed.plane_descs
+            );
+            assert!(
+                parsed.plane_descs.iter().any(|d| d.codec == PlaneCodec::Raw),
+                "expected PlaneCodec::Raw bail-out on {dt:?} mantissa plane"
+            );
+
+            // Contiguous multi-chunk batch span read (`1` pread for chunks `0..3`)
+            let (span, base_off) = parsed.read_chunk_batch_span(0, 3).unwrap();
+            let mut reassembled = Vec::with_capacity(raw.len());
+            for c_idx in 0..3 {
+                let c_out = parsed
+                    .decode_chunk_from_batch_span(c_idx, &span, base_off)
+                    .unwrap();
+                reassembled.extend_from_slice(&c_out);
+            }
+            assert_eq!(&reassembled, raw);
+
+            let (_, full_dec) = decode_block(&block, None, None).unwrap();
+            assert_eq!(&full_dec, raw);
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+
+        // Also test verify_and_patch_raw_block_header + decode_chunk_in_place_from_batch_span on a SubPrev delta block:
+        let mut prev_f32 = f32_bytes.clone();
+        prev_f32[0] ^= 0x01;
+        let mut sub_cfg = EncodeConfig::baseline(7, 11, TensorClass::Master, DType::F32, 3);
+        sub_cfg.pred_mode = PredMode::SubPrev;
+        sub_cfg.ref_step_id = 10;
+        sub_cfg.transform_mode = TransformMode::BytePlanes;
+        sub_cfg.chain_depth = 1;
+        let mut sub_block = encode_block(&f32_bytes, Some(&prev_f32), &sub_cfg, None).unwrap();
+        verify_and_patch_raw_block_header(&mut sub_block, PredMode::SubKeyframe, 4, 10).unwrap();
+        let (patched_hdr, patched_dec) = decode_block(&sub_block, Some(&prev_f32), None).unwrap();
+        assert_eq!(patched_hdr.pred_mode, PredMode::SubKeyframe);
+        assert_eq!(patched_hdr.chain_depth, 4);
+        assert_eq!(patched_hdr.ref_step_id, 10);
+        assert_eq!(patched_dec, f32_bytes);
+
+        let sub_path = std::env::temp_dir().join(format!(
+            "chronosdb_v3_huf_sub_batch_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&sub_path, &sub_block).unwrap();
+        let f_sub = File::open(&sub_path).unwrap();
+        let parsed_sub = ParsedDiskBlock::open_any(&f_sub, 0, sub_block.len() as u64).unwrap();
+        let (sub_span, sub_base) = parsed_sub.read_chunk_batch_span(0, 3).unwrap();
+        let mut in_place_buf = prev_f32.clone();
+        for c_idx in 0..3 {
+            let start = c_idx * 65_536 * 4;
+            let end = start + 65_536 * 4;
+            parsed_sub
+                .decode_chunk_in_place_from_batch_span(
+                    c_idx,
+                    &sub_span,
+                    sub_base,
+                    &mut in_place_buf[start..end],
+                )
+                .unwrap();
+        }
+        assert_eq!(in_place_buf, f32_bytes);
+        // Out-of-span chunk_idx must return CorruptBlock cleanly without underflow panic (`M2`):
+        let (span_tail, base_tail) = parsed_sub.read_chunk_batch_span(1, 3).unwrap();
+        let mut dummy_buf = vec![0u8; 65_536 * 4];
+        assert!(parsed_sub
+            .decode_chunk_in_place_from_batch_span(0, &span_tail, base_tail, &mut dummy_buf)
+            .is_err());
+        // Invalid ref_step_id or keyframe/delta transition in verify_and_patch_raw_block_header must error (`M3`):
+        assert!(verify_and_patch_raw_block_header(&mut sub_block, PredMode::SubKeyframe, 2, 99).is_err());
+        assert!(verify_and_patch_raw_block_header(&mut sub_block, PredMode::None, 0, 0).is_err());
+        let _ = std::fs::remove_file(&sub_path);
+
+        // Corrupting 1 payload byte before patching must fail CRC verification:
+        let bad_idx = sub_block.len() - 10;
+        sub_block[bad_idx] ^= 0x40;
+        assert!(matches!(
+            verify_and_patch_raw_block_header(&mut sub_block, PredMode::SubKeyframe, 2, 10),
+            Err(ChronosError::CrcMismatch { .. })
+        ));
     }
 }

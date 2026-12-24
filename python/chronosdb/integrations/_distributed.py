@@ -16,12 +16,13 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .._core import ChronosStateError
 from ..store import SeriesStore
 
 SERIES_META_FILENAME = "series_meta.json"
 STEP_META_FILENAME = "chronos_step.json"
 
-_OPEN_STORE_KEYS = frozenset(
+_READONLY_OPEN_STORE_KEYS = frozenset(
     {
         "fast_ingest",
         "max_view_cache_bytes",
@@ -35,6 +36,15 @@ _OPEN_STORE_KEYS = frozenset(
         "async_staging_pressure_relief",
         "async_staging_min_avail_bytes",
         "async_staging_min_avail_pct",
+    }
+)
+
+_OPEN_STORE_KEYS = _READONLY_OPEN_STORE_KEYS | frozenset(
+    {
+        "early_batch_reset",
+        "auto_prune_keep_steps",
+        "disable_auto_prune",
+        "auto_prune_keep_views",
     }
 )
 
@@ -175,7 +185,8 @@ def open_or_create_rank_store(
             return store
         return SeriesStore.open(p, **open_kwargs)
     p.mkdir(parents=True, exist_ok=True)
-    return SeriesStore.create(p, **kwargs)
+    create_kwargs = {k: v for k, v in kwargs.items() if k != "disable_auto_prune"}
+    return SeriesStore.create(p, **create_kwargs)
 
 
 def open_rank_store_readonly(
@@ -188,18 +199,69 @@ def open_rank_store_readonly(
     if not (p / "manifest.bin").exists():
         raise FileNotFoundError(f"ChronosDB store not found at {p}")
     open_kwargs = {
-        k: v for k, v in (store_kwargs or {}).items() if k in _OPEN_STORE_KEYS
+        k: v for k, v in (store_kwargs or {}).items() if k in _READONLY_OPEN_STORE_KEYS
     }
     return SeriesStore.open(p, **open_kwargs)
+
+
+def _intersect_rank_step_ids(
+    root: Path,
+    *,
+    include_analytics_only: bool = False,
+    open_recover: bool = False,
+) -> set[int] | None:
+    ranks_dir = root / "ranks"
+    if not ranks_dir.is_dir():
+        return None
+    rank_entries: list[tuple[int, Path]] = []
+    for entry in sorted(ranks_dir.iterdir()):
+        if (
+            entry.is_dir()
+            and entry.name.startswith("rank_")
+            and entry.name[5:].isdigit()
+            and (
+                (entry / "manifest.bin").is_file()
+                or (entry / "manifest.bin.prev").is_file()
+            )
+        ):
+            rank_entries.append((int(entry.name[5:]), entry))
+    if not rank_entries:
+        return None
+    intersection: set[int] | None = None
+    for rank_id, rdir in rank_entries:
+        cached = GLOBAL_RANK_STORE_CACHE.get_if_open(root, rank_id)
+        if cached is not None:
+            sids = set(
+                cached.analytics_step_ids if include_analytics_only else cached.step_ids
+            )
+        else:
+            if open_recover:
+                store, _rep = SeriesStore.open_recover(rdir)
+            else:
+                store = open_rank_store_readonly(rdir)
+            try:
+                sids = set(
+                    store.analytics_step_ids
+                    if include_analytics_only
+                    else store.step_ids
+                )
+            finally:
+                store.close()
+        intersection = sids if intersection is None else (intersection & sids)
+    return intersection
 
 
 def list_committed_steps(
     root: str | PathLike[str],
     *,
     marker_filename: str = STEP_META_FILENAME,
+    include_analytics_only: bool = False,
+    open_recover: bool = False,
+    intersect_ranks: bool = True,
 ) -> list[int]:
-    """Lists committed distributed `step_id`s that contain `marker_filename` in `<root>/steps/`."""
-    steps_root = Path(root) / "steps"
+    """Lists committed distributed `step_id`s restorable across all rank stores under `root`."""
+    root_path = Path(root)
+    steps_root = root_path / "steps"
     if not steps_root.exists():
         return []
     found: list[int] = []
@@ -211,7 +273,17 @@ def list_committed_steps(
             continue
         if (entry / marker_filename).is_file():
             found.append(int(suffix))
+    if not found:
+        return []
     found.sort()
+    if intersect_ranks:
+        rank_intersection = _intersect_rank_step_ids(
+            root_path,
+            include_analytics_only=include_analytics_only,
+            open_recover=open_recover,
+        )
+        if rank_intersection is not None:
+            found = [sid for sid in found if sid in rank_intersection]
     return found
 
 
@@ -220,21 +292,36 @@ def resolve_step_id(
     step_id: int | Literal["latest"] = "latest",
     *,
     marker_filename: str = STEP_META_FILENAME,
+    open_recover: bool = False,
 ) -> int:
+    root_path = Path(root)
     if isinstance(step_id, str):
         if step_id != "latest":
             raise ValueError(f"unsupported step_id selector {step_id!r}; expected int or 'latest'")
-        steps = list_committed_steps(root, marker_filename=marker_filename)
+        steps = list_committed_steps(
+            root_path,
+            marker_filename=marker_filename,
+            open_recover=open_recover,
+        )
         if not steps:
             raise FileNotFoundError(
-                f"no committed ChronosDB steps (missing {marker_filename}) in {Path(root)}"
+                f"no restorable committed ChronosDB steps (marker {marker_filename}) in {root_path}"
             )
         return steps[-1]
     sid = int(step_id)
-    sdir = step_dir(root, sid)
+    sdir = step_dir(root_path, sid)
     if not (sdir / marker_filename).is_file():
         raise FileNotFoundError(
             f"step {sid} not committed (missing {sdir / marker_filename})"
+        )
+    rank_intersection = _intersect_rank_step_ids(
+        root_path,
+        include_analytics_only=False,
+        open_recover=open_recover,
+    )
+    if rank_intersection is not None and sid not in rank_intersection:
+        raise ChronosStateError(
+            f"step {sid} was pruned to AnalyticsOnly on one or more ranks and cannot be restored"
         )
     return sid
 

@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use crate::error::{ChronosError, Result};
 use crate::math::{bf16_to_f32, f16_to_f32};
 use crate::types::{DType, MAGIC_SUMMARY};
-use crate::wire::{ByteCursor, WIRE_VERSION_V2};
+use crate::wire::{ByteCursor, WIRE_VERSION_V3};
 
 const SUMMARY_CHUNK_ELEMS: usize = 65_536;
 const SUMMARY_PAR_THRESHOLD_ELEMS: usize = 262_144;
@@ -357,6 +357,119 @@ impl SummaryAccumulator {
         Ok(acc)
     }
 
+    /// Computes per-`65,536`-element `(c_w_sq, c_diff_sq, c_nonfinite)` partials for a chunk-aligned
+    /// horizontal `Master` stripe so sequential accumulation across stripes achieves `0`-ULP IEEE-754
+    /// equivalence with single-pass [`Self::from_master`].
+    pub(crate) fn compute_master_chunk_partials(
+        w_raw: &[u8],
+        w_dtype: DType,
+        prev_opt: Option<(&[u8], DType)>,
+    ) -> Result<Vec<(f64, f64, u64)>> {
+        let n_elems = validate_float_slice(w_raw, w_dtype, "master")?;
+        let w_es = w_dtype.byte_size();
+        let n_chunks = n_elems.div_ceil(SUMMARY_CHUNK_ELEMS);
+        if let Some((prev_raw, prev_dtype)) = prev_opt {
+            let prev_elems = validate_float_slice(prev_raw, prev_dtype, "prev_master")?;
+            if prev_elems != n_elems {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "prev_master element count {prev_elems} != master element count {n_elems}"
+                )));
+            }
+            let p_es = prev_dtype.byte_size();
+            let chunk_fn = |c_idx: usize| -> (f64, f64, u64) {
+                let start = c_idx * SUMMARY_CHUNK_ELEMS;
+                let end = (start + SUMMARY_CHUNK_ELEMS).min(n_elems);
+                let mut c_w_sq = 0.0_f64;
+                let mut c_diff_sq = 0.0_f64;
+                let mut c_nf = 0u64;
+                for_each_f64_pair(
+                    &w_raw[start * w_es..end * w_es],
+                    w_dtype,
+                    &prev_raw[start * p_es..end * p_es],
+                    prev_dtype,
+                    |wt, wp| {
+                        if !wt.is_finite() {
+                            c_nf = c_nf.saturating_add(1);
+                        }
+                        c_w_sq += wt * wt;
+                        let d = wt - wp;
+                        c_diff_sq += d * d;
+                    },
+                );
+                (c_w_sq, c_diff_sq, c_nf)
+            };
+            Ok(if n_elems >= SUMMARY_PAR_THRESHOLD_ELEMS {
+                (0..n_chunks).into_par_iter().map(chunk_fn).collect()
+            } else {
+                (0..n_chunks).map(chunk_fn).collect()
+            })
+        } else {
+            let chunk_fn = |c_idx: usize| -> (f64, f64, u64) {
+                let start = c_idx * SUMMARY_CHUNK_ELEMS;
+                let end = (start + SUMMARY_CHUNK_ELEMS).min(n_elems);
+                let mut c_w_sq = 0.0_f64;
+                let mut c_nf = 0u64;
+                for_each_f64(&w_raw[start * w_es..end * w_es], w_dtype, |x| {
+                    if !x.is_finite() {
+                        c_nf = c_nf.saturating_add(1);
+                    }
+                    c_w_sq += x * x;
+                });
+                (c_w_sq, 0.0, c_nf)
+            };
+            Ok(if n_elems >= SUMMARY_PAR_THRESHOLD_ELEMS {
+                (0..n_chunks).into_par_iter().map(chunk_fn).collect()
+            } else {
+                (0..n_chunks).map(chunk_fn).collect()
+            })
+        }
+    }
+
+    /// Computes per-`65,536`-element `(c_m_sq, c_absmax, c_has_nan, c_nonfinite)` partials for a
+    /// chunk-aligned horizontal `M` stripe with `0`-ULP equivalence to [`Self::compute_m_stats`].
+    pub(crate) fn compute_m_chunk_partials(
+        m_raw: &[u8],
+        m_dtype: DType,
+        expected_elems: usize,
+    ) -> Result<Vec<(f64, f64, bool, u64)>> {
+        let m_elems = validate_float_slice(m_raw, m_dtype, "m")?;
+        if m_elems != expected_elems {
+            return Err(ChronosError::CorruptBlock(format!(
+                "m element count {m_elems} != master element count {expected_elems}",
+            )));
+        }
+        let m_es = m_dtype.byte_size();
+        let n_chunks = m_elems.div_ceil(SUMMARY_CHUNK_ELEMS);
+        let chunk_fn = |c_idx: usize| -> (f64, f64, bool, u64) {
+            let start = c_idx * SUMMARY_CHUNK_ELEMS;
+            let end = (start + SUMMARY_CHUNK_ELEMS).min(m_elems);
+            let mut c_m_sq = 0.0_f64;
+            let mut c_absmax = 0.0_f64;
+            let mut c_nan = false;
+            let mut c_nf = 0u64;
+            for_each_f64(&m_raw[start * m_es..end * m_es], m_dtype, |x| {
+                if !x.is_finite() {
+                    c_nf = c_nf.saturating_add(1);
+                }
+                if x.is_nan() {
+                    c_nan = true;
+                } else {
+                    let ax = x.abs();
+                    if ax > c_absmax {
+                        c_absmax = ax;
+                    }
+                }
+                c_m_sq += x * x;
+            });
+            (c_m_sq, c_absmax, c_nan, c_nf)
+        };
+        Ok(if m_elems >= SUMMARY_PAR_THRESHOLD_ELEMS {
+            (0..n_chunks).into_par_iter().map(chunk_fn).collect()
+        } else {
+            (0..n_chunks).map(chunk_fn).collect()
+        })
+    }
+
     /// Computes partial `M` summary stats without mutating self (safe for parallel batch reduction).
     pub fn compute_m_stats(m_raw: &[u8], m_dtype: DType, expected_elems: usize) -> Result<MStats> {
         let m_elems = validate_float_slice(m_raw, m_dtype, "m")?;
@@ -638,7 +751,7 @@ impl TensorSummary {
         }
         let mut out = Vec::with_capacity(SUMMARY_RECORD_LEN_V2);
         out.extend_from_slice(&MAGIC_SUMMARY);
-        out.extend_from_slice(&WIRE_VERSION_V2.to_le_bytes());
+        out.extend_from_slice(&WIRE_VERSION_V3.to_le_bytes());
         out.extend_from_slice(&self.flags.to_le_bytes());
         out.extend_from_slice(&self.step_id.to_le_bytes());
         out.extend_from_slice(&self.tensor_id.to_le_bytes());
@@ -672,7 +785,7 @@ impl TensorSummary {
             return Err(ChronosError::TruncatedInput);
         }
         let version = cur.read_u16()?;
-        if version != WIRE_VERSION_V2 {
+        if version != WIRE_VERSION_V3 {
             return Err(ChronosError::UnsupportedVersion(version));
         }
         let flags = cur.read_u16()?;

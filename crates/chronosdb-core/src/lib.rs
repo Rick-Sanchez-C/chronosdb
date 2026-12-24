@@ -53,6 +53,7 @@
 pub mod block;
 pub mod derived;
 pub mod error;
+pub mod huffman;
 pub mod manifest;
 pub mod math;
 pub mod planes;
@@ -72,8 +73,9 @@ pub use block::{
 };
 pub use error::{ChronosError, Result};
 pub use manifest::{
-    SegmentMeta, SeriesManifest, TensorSchema, DEFAULT_EXACT_ZSTD_LEVEL, DEFAULT_SEGMENT_STEPS,
-    MANIFEST_HEADER_LEN_V2, MANIFEST_VIEW_FLAG_ENABLED, SEGMENT_META_LEN_V2,
+    SegmentMeta, SeriesManifest, TensorSchema, DEFAULT_DELTA_BATCH_STEPS,
+    DEFAULT_EXACT_ZSTD_LEVEL, DEFAULT_SEGMENT_STEPS, MANIFEST_HEADER_LEN_V2,
+    MANIFEST_HEADER_LEN_V3, MANIFEST_VIEW_FLAG_ENABLED, SEGMENT_META_LEN_V2, SEGMENT_META_LEN_V3,
 };
 pub use segment::{
     segment_filename, SegBlockEntry, SegSmallEntry, SegSummaryEntry, SegViewEntry, SegmentFooter,
@@ -83,14 +85,19 @@ pub use segment::{
     SEG_BLOCK_ENTRY_LEN, SEG_FOOTER_LEN_V2, SEG_SUMMARY_ENTRY_LEN, SEG_VIEW_ENTRY_LEN,
 };
 pub use series::{
-    AverageReport, BatchTensorProvider, CacheBudget, ConfigWarning, ConfigWarningKind,
-    FileRangeSpec, MultiFileRangeSpec, PruneReport, RecoveryReport, SeriesConfig, SeriesStore,
-    SharedTensorInput, StepData, StorageBreakdown, StoreMetrics, TensorBatchMeta, TensorBytes,
-    TensorInput, VerifyReport, ViewOutput, WarningSeverity, DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES,
-    DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT, DEFAULT_ASYNC_STAGING_POOL_BYTES,
-    DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF, DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES,
-    DEFAULT_MAX_EXACT_PREV_CACHE_BYTES, DEFAULT_MAX_KEYFRAME_SPAN, DEFAULT_MAX_VIEW_CACHE_BYTES,
-    DEFAULT_MIN_DELTA_SAVINGS_PCT, DEFAULT_SEGMENT_MAX_BYTES,
+    AverageReport, BatchPolicySnapshot, BatchTensorProvider, CacheBudget, ConfigWarning,
+    ConfigWarningKind, FileRangeSpec, MultiFileRangeSpec, OfflineStepInput, OfflineTensorEntry,
+    OfflineTensorSource, OptimizeConfig, OptimizePreset, OptimizeReport, PruneReport,
+    RecoveryReport, SeriesConfig, SeriesStore, SharedTensorInput, StepData, StorageBreakdown,
+    StoreMetrics, TensorBatchMeta, TensorBytes, TensorInput, VerifyReport, ViewOutput,
+    WarningSeverity,
+    DEFAULT_ASYNC_STAGING_MIN_AVAIL_BYTES, DEFAULT_ASYNC_STAGING_MIN_AVAIL_PCT,
+    DEFAULT_ASYNC_STAGING_POOL_BYTES, DEFAULT_ASYNC_STAGING_PRESSURE_RELIEF,
+    DEFAULT_DIRECT_SEGMENT_THRESHOLD_BYTES, DEFAULT_MAX_EXACT_PREV_CACHE_BYTES,
+    DEFAULT_MAX_KEYFRAME_SPAN, DEFAULT_MAX_VIEW_CACHE_BYTES, DEFAULT_MIN_DELTA_SAVINGS_PCT,
+    DEFAULT_OPTIMIZE_MAX_DEPTH, DEFAULT_OPTIMIZE_MAX_EPOCH_STEPS, DEFAULT_OPTIMIZE_MAX_OPEN_FDS,
+    DEFAULT_OPTIMIZE_MAX_READ_AMP, DEFAULT_OPTIMIZE_STRIPE_BYTES,
+    DEFAULT_OPTIMIZE_STRIPE_THRESHOLD_BYTES, DEFAULT_SEGMENT_MAX_BYTES,
 };
 pub use sysmem::{
     auto_exact_cache_budget, available_host_ram_bytes, available_ram_per_rank_bytes,
@@ -103,9 +110,10 @@ pub use summary::{
     V_HIST_EXP_OFFSET,
 };
 pub use types::{
-    Codec, DType, DerivedRule, PlaneCodec, PredMode, TensorClass, TransformMode, ViewBlockMode,
-    ViewResidualCodec, DEFAULT_CHUNK_ELEMS, DEFAULT_MAX_CHAIN_DEPTH, MAGIC_BLOCK, MAGIC_COMMIT,
-    MAGIC_MANIFEST, MAGIC_SEGMENT, MAGIC_SMALL, MAGIC_SUMMARY, MAGIC_VIEW, MAX_CHAIN_DEPTH,
+    Codec, DType, DerivedRule, PlaneCodec, PredMode, SegmentTierState, TensorClass, TransformMode,
+    ViewBlockMode, ViewResidualCodec, BATCH_ID_UNPARTITIONED, DEFAULT_CHUNK_ELEMS,
+    DEFAULT_MAX_CHAIN_DEPTH, MAGIC_BLOCK, MAGIC_COMMIT, MAGIC_MANIFEST, MAGIC_SEGMENT, MAGIC_SMALL,
+    MAGIC_SUMMARY, MAGIC_VIEW, MAX_CHAIN_DEPTH,
 };
 pub use view::{
     compute_q, decode_view_unit, encode_view_unit, reconstruct, ViewBlockEntry, ViewConfig,
@@ -116,7 +124,11 @@ pub use view::{
     VIEW_MAX_K_ABS,
 };
 pub use wal::{
-    scan_wal, WalCommitRecord, WalCommittedStep, WalRecordEntry, WalRecordKind,
-    COMMIT_HEADER_LEN_V2, MAX_COMMIT_PAYLOAD_BYTES, WAL_FILENAME, WAL_RECORD_ENTRY_LEN,
+    scan_wal, WalCommitBatchMeta, WalCommitRecord, WalCommittedStep, WalRecordEntry, WalRecordKind,
+    COMMIT_HEADER_LEN_V2, COMMIT_HEADER_LEN_V3, MAX_COMMIT_PAYLOAD_BYTES, WAL_FILENAME,
+    WAL_RECORD_ENTRY_LEN,
 };
-pub use wire::{BlockHeader, ByteCursor, PlaneDesc, SmallRecord, WIRE_VERSION_V1, WIRE_VERSION_V2};
+pub use wire::{
+    BlockHeader, ByteCursor, PlaneDesc, SmallRecord, WIRE_VERSION_V1, WIRE_VERSION_V2,
+    WIRE_VERSION_V3,
+};

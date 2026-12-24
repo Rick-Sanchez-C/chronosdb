@@ -12,10 +12,12 @@ use crate::types::{
     MAGIC_SMALL,
 };
 
-/// Legacy v1 wire format version (rejected by all v2 decoders).
+/// Legacy v1 wire format version (rejected by all v3 decoders).
 pub const WIRE_VERSION_V1: u16 = 1;
-/// Current v2 wire format version.
+/// Legacy v2 wire format version (rejected by all v3 decoders).
 pub const WIRE_VERSION_V2: u16 = 2;
+/// Current v3 wire format version.
+pub const WIRE_VERSION_V3: u16 = 3;
 /// Minimum v2 `BlockHeader` length in bytes.
 pub const BLOCK_HEADER_LEN_V2: u32 = 80;
 /// Minimum v2 `SmallRecord` header length in bytes.
@@ -206,7 +208,7 @@ impl BlockHeader {
         }
 
         let version = cur.read_u16()?;
-        if version != WIRE_VERSION_V2 {
+        if version != WIRE_VERSION_V3 {
             return Err(ChronosError::UnsupportedVersion(version));
         }
         let flags = cur.read_u16()?;
@@ -393,6 +395,12 @@ pub fn parse_standard_payload<'a>(
             "n_chunks > 0 with chunk_elems == 0".to_string(),
         ));
     }
+    if u64::from(header.n_chunks) > header.n_elems {
+        return Err(ChronosError::CorruptBlock(format!(
+            "n_chunks {} exceeds n_elems {}",
+            header.n_chunks, header.n_elems
+        )));
+    }
     let n_chunks = usize::try_from(header.n_chunks)
         .map_err(|_| ChronosError::CorruptBlock("n_chunks overflows usize".to_string()))?;
     let k_planes = header.transform_mode.plane_count(header.dtype);
@@ -529,7 +537,7 @@ impl SmallRecord {
             SMALL_HEADER_LEN_V2 as usize + name_bytes.len() + stored_payload.len() + 4,
         );
         out.extend_from_slice(&MAGIC_SMALL);
-        out.extend_from_slice(&WIRE_VERSION_V2.to_le_bytes());
+        out.extend_from_slice(&WIRE_VERSION_V3.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // flags
         out.extend_from_slice(&SMALL_HEADER_LEN_V2.to_le_bytes());
         out.extend_from_slice(&self.step_id.to_le_bytes());
@@ -576,7 +584,7 @@ impl SmallRecord {
         }
 
         let version = cur.read_u16()?;
-        if version != WIRE_VERSION_V2 {
+        if version != WIRE_VERSION_V3 {
             return Err(ChronosError::UnsupportedVersion(version));
         }
         let flags = cur.read_u16()?;
@@ -761,7 +769,7 @@ mod tests {
 
     fn sample_header() -> BlockHeader {
         BlockHeader {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: 0,
             header_len: BLOCK_HEADER_LEN_V2,
             tensor_id: 7,
@@ -857,6 +865,7 @@ mod tests {
             PlaneCodec::Zstd,
             PlaneCodec::ConstByte,
             PlaneCodec::RleZero,
+            PlaneCodec::Huffman,
         ] {
             let d = PlaneDesc {
                 codec,
@@ -872,10 +881,10 @@ mod tests {
             assert_eq!(unpacked, d);
         }
         assert!(matches!(
-            PlaneDesc::from_wire_u32(4u32 << PLANE_LEN_BITS, 0).unwrap_err(),
+            PlaneDesc::from_wire_u32(5u32 << PLANE_LEN_BITS, 0).unwrap_err(),
             ChronosError::InvalidEnum {
                 field: "PlaneCodec",
-                value: 4
+                value: 5
             }
         ));
         assert!(matches!(
@@ -1046,7 +1055,7 @@ mod tests {
                 data: vec![0x5a; 5120],
             };
             let mut encoded = rec.encode(codec, level).unwrap();
-            assert_eq!(u16::from_le_bytes(encoded[4..6].try_into().unwrap()), WIRE_VERSION_V2);
+            assert_eq!(u16::from_le_bytes(encoded[4..6].try_into().unwrap()), WIRE_VERSION_V3);
             assert_eq!(
                 u32::from_le_bytes(encoded[8..12].try_into().unwrap()),
                 SMALL_HEADER_LEN_V2
@@ -1249,7 +1258,7 @@ mod tests {
     #[test]
     fn block_header_roundtrip_all_nonzero_fields() {
         let hdr = BlockHeader {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: 0x0005,
             header_len: BLOCK_HEADER_LEN_V2,
             tensor_id: 0x1122_3344,

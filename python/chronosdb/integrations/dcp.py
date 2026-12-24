@@ -193,7 +193,11 @@ class ChronosStorageWriter(StorageWriter):
         if self._step_id not in store.step_ids:
             return store
         committed = set(
-            list_committed_steps(self.root_path, marker_filename=DCP_METADATA_FILENAME)
+            list_committed_steps(
+                self.root_path,
+                marker_filename=DCP_METADATA_FILENAME,
+                intersect_ranks=False,
+            )
         )
         if self._step_id in committed:
             return store
@@ -425,6 +429,7 @@ class ChronosStorageReader(StorageReader):
                 self.root_path,
                 self._requested_step_id,
                 marker_filename=DCP_METADATA_FILENAME,
+                open_recover=self._open_recover,
             )
         return self._resolved_step_id
 
@@ -557,9 +562,19 @@ class ChronosStorageReader(StorageReader):
         return fut
 
 
-def list_dcp_steps(root_path: str | PathLike[str]) -> list[int]:
-    """Lists committed DCP `step_id`s stored under `root_path`."""
-    return list_committed_steps(root_path, marker_filename=DCP_METADATA_FILENAME)
+def list_dcp_steps(
+    root_path: str | PathLike[str],
+    *,
+    include_analytics_only: bool = False,
+    open_recover: bool = False,
+) -> list[int]:
+    """Lists committed DCP `step_id`s restorable across all ranks under `root_path`."""
+    return list_committed_steps(
+        root_path,
+        marker_filename=DCP_METADATA_FILENAME,
+        include_analytics_only=include_analytics_only,
+        open_recover=open_recover,
+    )
 
 
 def save_dcp(

@@ -10,9 +10,9 @@ use crc32c::{crc32c, crc32c_append};
 use crate::error::{ChronosError, Result};
 use crate::manifest::SegmentMeta;
 use crate::summary::SUMMARY_RECORD_LEN_V2;
-use crate::types::{PredMode, TensorClass, MAGIC_SEGMENT, MAX_CHAIN_DEPTH};
+use crate::types::{PredMode, SegmentTierState, TensorClass, MAGIC_SEGMENT, MAX_CHAIN_DEPTH};
 use crate::wal::WalCommittedStep;
-use crate::wire::{ByteCursor, STREAM_PREALLOC_CAP, WIRE_VERSION_V2};
+use crate::wire::{ByteCursor, STREAM_PREALLOC_CAP, WIRE_VERSION_V3};
 
 /// Fixed EOF footer length for unified segment files (`CKSG`).
 pub const SEG_FOOTER_LEN_V2: usize = 64;
@@ -31,11 +31,11 @@ pub const SEG_VIEW_ENTRY_LEN: usize = 36;
 pub const SEG_BLOCK_ENTRY_LEN: usize = 40;
 const MIN_SEG_SMALL_ENTRY_LEN: usize = 28;
 
-/// Section indices inside `SegmentIndexTable.section_spans`.
+/// Section indices inside `SegmentIndexTable.section_spans` (`CKSG` v3 `C3` single-pass order).
 pub const SEC_SUMMARY: usize = 0;
-pub const SEC_VIEW: usize = 1;
-pub const SEC_WEIGHTS: usize = 2;
-pub const SEC_OPTIMIZER: usize = 3;
+pub const SEC_WEIGHTS: usize = 1;
+pub const SEC_OPTIMIZER: usize = 2;
+pub const SEC_VIEW: usize = 3;
 pub const SEC_SMALL: usize = 4;
 
 /// Streaming chunk size for `stream_crc32c_at` and raw segment copying (`1 MiB`).
@@ -70,24 +70,53 @@ pub(crate) fn validate_pred_chain_depth(pred_mode: PredMode, chain_depth: u8) ->
     Ok(())
 }
 
-/// Lock-free positional read of `len` bytes from `&File` at `offset`.
-pub(crate) fn read_exact_at(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; len];
-    if len == 0 {
-        return Ok(buf);
+/// Lock-free positional read into `dst` from `&File` at `offset` (`pread` on Unix, `OVERLAPPED` `seek_read` on Windows).
+pub(crate) fn read_slice_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8]) -> Result<()> {
+    if dst.is_empty() {
+        return Ok(());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
-        file.read_exact_at(&mut buf, offset)?;
+        file.read_exact_at(dst, offset)?;
+        let _ = (&mut offset, &mut dst);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !dst.is_empty() {
+            match file.seek_read(dst, offset) {
+                Ok(0) => {
+                    return Err(ChronosError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer in positional seek_read",
+                    )));
+                }
+                Ok(n) => {
+                    offset = offset.checked_add(n as u64).ok_or_else(|| {
+                        ChronosError::CorruptBlock("positional read offset overflow".to_string())
+                    })?;
+                    dst = &mut dst[n..];
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(ChronosError::Io(e)),
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         use std::io::{Read as _, Seek, SeekFrom};
         let mut cloned = file.try_clone()?;
         cloned.seek(SeekFrom::Start(offset))?;
-        cloned.read_exact(&mut buf)?;
+        cloned.read_exact(dst)?;
     }
+    Ok(())
+}
+
+/// Lock-free positional read of `len` bytes from `&File` at `offset`.
+pub(crate) fn read_exact_at(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    read_slice_exact_at(file, offset, &mut buf)?;
     Ok(buf)
 }
 
@@ -100,18 +129,7 @@ pub(crate) fn stream_crc32c_at(file: &File, offset: u64, len: u64) -> Result<u32
     let mut scratch = vec![0u8; buf_len];
     while remaining > 0 {
         let to_read = remaining.min(scratch.len() as u64) as usize;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            file.read_exact_at(&mut scratch[..to_read], cur_off)?;
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::{Read as _, Seek, SeekFrom};
-            let mut cloned = file.try_clone()?;
-            cloned.seek(SeekFrom::Start(cur_off))?;
-            cloned.read_exact(&mut scratch[..to_read])?;
-        }
+        read_slice_exact_at(file, cur_off, &mut scratch[..to_read])?;
         crc = crc32c_append(crc, &scratch[..to_read]);
         cur_off = cur_off.checked_add(to_read as u64).ok_or_else(|| {
             ChronosError::CorruptBlock("stream_crc32c_at offset overflow".to_string())
@@ -128,7 +146,7 @@ pub(crate) fn sync_dir(dir: &Path) {
 }
 
 /// Positional write of `data` at `offset` on `&File`.
-pub(crate) fn write_all_at(file: &File, offset: u64, data: &[u8]) -> Result<()> {
+pub(crate) fn write_all_at(file: &File, mut offset: u64, mut data: &[u8]) -> Result<()> {
     if data.is_empty() {
         return Ok(());
     }
@@ -136,8 +154,31 @@ pub(crate) fn write_all_at(file: &File, offset: u64, data: &[u8]) -> Result<()> 
     {
         use std::os::unix::fs::FileExt;
         file.write_all_at(data, offset)?;
+        let _ = (&mut offset, &mut data);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !data.is_empty() {
+            match file.seek_write(data, offset) {
+                Ok(0) => {
+                    return Err(ChronosError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole buffer in positional seek_write",
+                    )));
+                }
+                Ok(n) => {
+                    offset = offset.checked_add(n as u64).ok_or_else(|| {
+                        ChronosError::CorruptBlock("positional write offset overflow".to_string())
+                    })?;
+                    data = &data[n..];
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(ChronosError::Io(e)),
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let mut cloned = file.try_clone()?;
         cloned.seek(SeekFrom::Start(offset))?;
@@ -200,7 +241,7 @@ pub struct SegSmallEntry {
 /// Zstd-compressed index payload stored immediately before the 64-byte `CKSG` EOF footer (`US-03`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SegmentIndexTable {
-    /// `(offset, byte_len)` spans for `[SUMMARY, VIEW, WEIGHTS, OPTIMIZER, SMALL]`.
+    /// `(offset, byte_len)` spans for `[SUMMARY, WEIGHTS, OPTIMIZER, VIEW, SMALL]`.
     pub section_spans: [(u64, u64); 5],
     pub summaries: Vec<SegSummaryEntry>,
     pub views: Vec<SegViewEntry>,
@@ -560,7 +601,7 @@ impl SegmentFooter {
             return Err(ChronosError::TruncatedInput);
         }
         let version = cur.read_u16()?;
-        if version != WIRE_VERSION_V2 {
+        if version != WIRE_VERSION_V3 {
             return Err(ChronosError::UnsupportedVersion(version));
         }
         let flags = cur.read_u16()?;
@@ -630,18 +671,7 @@ fn copy_file_slice<W: Write>(
     let mut cur = src_offset;
     while remaining > 0 {
         let to_read = remaining.min(scratch.len() as u64) as usize;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            src_file.read_exact_at(&mut scratch[..to_read], cur)?;
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::{Read as _, Seek, SeekFrom};
-            let mut cloned = src_file.try_clone()?;
-            cloned.seek(SeekFrom::Start(cur))?;
-            cloned.read_exact(&mut scratch[..to_read])?;
-        }
+        read_slice_exact_at(src_file, cur, &mut scratch[..to_read])?;
         dst.write_all(&scratch[..to_read])?;
         cur = cur
             .checked_add(to_read as u64)
@@ -670,7 +700,7 @@ fn write_index_and_footer(
     }
     let index_crc = crc32c(&comp_index);
     let footer = SegmentFooter {
-        version: WIRE_VERSION_V2,
+        version: WIRE_VERSION_V3,
         flags: 0,
         segment_id,
         index_offset,
@@ -691,10 +721,11 @@ fn write_index_and_footer(
 pub struct SegmentWriter;
 
 impl SegmentWriter {
-    /// Copies committed WAL steps into `sNNNNNN.seg` sorted across the 5 contiguous sections.
+    /// Copies committed WAL steps into `sNNNNNN.seg` sorted across the 5 contiguous v3 sections.
     pub fn write_segment_from_wal(
         dir: &Path,
         segment_id: u32,
+        batch_id: u64,
         wal_file: &File,
         wal_steps: &[&WalCommittedStep],
     ) -> Result<(SegmentMeta, SegmentReader)> {
@@ -759,23 +790,8 @@ impl SegmentWriter {
             }
             table.section_spans[SEC_SUMMARY] = (sec0_start, cursor - sec0_start);
 
-            // Section 1: VIEW
+            // Section 1: WEIGHTS (Master, Derived, Buffer)
             let sec1_start = cursor;
-            for v in &views_src {
-                copy_file_slice(wal_file, v.file_offset, v.total_len, &mut writer, &mut scratch)?;
-                table.views.push(SegViewEntry {
-                    step_id: v.step_id,
-                    tensor_id: v.tensor_id,
-                    ref_step_id: v.ref_step_id,
-                    file_offset: cursor,
-                    total_len: v.total_len,
-                });
-                cursor += v.total_len;
-            }
-            table.section_spans[SEC_VIEW] = (sec1_start, cursor - sec1_start);
-
-            // Section 2: WEIGHTS (Master, Derived, Buffer)
-            let sec2_start = cursor;
             for b in &weights_src {
                 copy_file_slice(wal_file, b.file_offset, b.total_len, &mut writer, &mut scratch)?;
                 table.blocks.push(SegBlockEntry {
@@ -790,10 +806,10 @@ impl SegmentWriter {
                 });
                 cursor += b.total_len;
             }
-            table.section_spans[SEC_WEIGHTS] = (sec2_start, cursor - sec2_start);
+            table.section_spans[SEC_WEIGHTS] = (sec1_start, cursor - sec1_start);
 
-            // Section 3: OPTIMIZER (M, V)
-            let sec3_start = cursor;
+            // Section 2: OPTIMIZER (M, V)
+            let sec2_start = cursor;
             for b in &opt_src {
                 copy_file_slice(wal_file, b.file_offset, b.total_len, &mut writer, &mut scratch)?;
                 table.blocks.push(SegBlockEntry {
@@ -808,7 +824,22 @@ impl SegmentWriter {
                 });
                 cursor += b.total_len;
             }
-            table.section_spans[SEC_OPTIMIZER] = (sec3_start, cursor - sec3_start);
+            table.section_spans[SEC_OPTIMIZER] = (sec2_start, cursor - sec2_start);
+
+            // Section 3: VIEW
+            let sec3_start = cursor;
+            for v in &views_src {
+                copy_file_slice(wal_file, v.file_offset, v.total_len, &mut writer, &mut scratch)?;
+                table.views.push(SegViewEntry {
+                    step_id: v.step_id,
+                    tensor_id: v.tensor_id,
+                    ref_step_id: v.ref_step_id,
+                    file_offset: cursor,
+                    total_len: v.total_len,
+                });
+                cursor += v.total_len;
+            }
+            table.section_spans[SEC_VIEW] = (sec3_start, cursor - sec3_start);
 
             // Section 4: SMALL
             let sec4_start = cursor;
@@ -848,6 +879,8 @@ impl SegmentWriter {
             + table.smalls.len()) as u64;
         let meta = SegmentMeta {
             segment_id,
+            tier_state: SegmentTierState::Full,
+            batch_id,
             first_step,
             last_step,
             step_count: wal_steps.len() as u32,
@@ -865,12 +898,22 @@ pub(crate) struct CompactedSegmentWriter {
     segment_id: u32,
     seg_path: PathBuf,
     tmp_path: PathBuf,
-    writer: BufWriter<File>,
+    writer: Option<BufWriter<File>>,
     table: SegmentIndexTable,
     cursor: u64,
     stage: usize,
     sec_start: u64,
     scratch: Vec<u8>,
+    finished: bool,
+}
+
+impl Drop for CompactedSegmentWriter {
+    fn drop(&mut self) {
+        drop(self.writer.take());
+        if !self.finished {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 impl CompactedSegmentWriter {
@@ -886,12 +929,13 @@ impl CompactedSegmentWriter {
             segment_id,
             seg_path,
             tmp_path,
-            writer,
+            writer: Some(writer),
             table: SegmentIndexTable::default(),
             cursor: 0,
             stage: SEC_SUMMARY,
             sec_start: 0,
             scratch: vec![0u8; IO_CHUNK_BYTES],
+            finished: false,
         })
     }
 
@@ -912,7 +956,8 @@ impl CompactedSegmentWriter {
 
     pub(crate) fn copy_summary(&mut self, src: &File, entry: &SegSummaryEntry) -> Result<()> {
         self.advance_stage(SEC_SUMMARY)?;
-        copy_file_slice(src, entry.file_offset, entry.total_len, &mut self.writer, &mut self.scratch)?;
+        let w = self.writer.as_mut().expect("CompactedSegmentWriter active");
+        copy_file_slice(src, entry.file_offset, entry.total_len, w, &mut self.scratch)?;
         self.table.summaries.push(SegSummaryEntry {
             step_id: entry.step_id,
             tensor_id: entry.tensor_id,
@@ -925,7 +970,8 @@ impl CompactedSegmentWriter {
 
     pub(crate) fn copy_view(&mut self, src: &File, entry: &SegViewEntry) -> Result<()> {
         self.advance_stage(SEC_VIEW)?;
-        copy_file_slice(src, entry.file_offset, entry.total_len, &mut self.writer, &mut self.scratch)?;
+        let w = self.writer.as_mut().expect("CompactedSegmentWriter active");
+        copy_file_slice(src, entry.file_offset, entry.total_len, w, &mut self.scratch)?;
         self.table.views.push(SegViewEntry {
             step_id: entry.step_id,
             tensor_id: entry.tensor_id,
@@ -946,7 +992,10 @@ impl CompactedSegmentWriter {
     ) -> Result<()> {
         self.advance_stage(SEC_VIEW)?;
         let len = bytes.len() as u64;
-        self.writer.write_all(bytes)?;
+        self.writer
+            .as_mut()
+            .expect("CompactedSegmentWriter active")
+            .write_all(bytes)?;
         self.table.views.push(SegViewEntry {
             step_id,
             tensor_id,
@@ -965,7 +1014,8 @@ impl CompactedSegmentWriter {
             SEC_OPTIMIZER
         };
         self.advance_stage(target_sec)?;
-        copy_file_slice(src, entry.file_offset, entry.total_len, &mut self.writer, &mut self.scratch)?;
+        let w = self.writer.as_mut().expect("CompactedSegmentWriter active");
+        copy_file_slice(src, entry.file_offset, entry.total_len, w, &mut self.scratch)?;
         self.table.blocks.push(SegBlockEntry {
             step_id: entry.step_id,
             tensor_id: entry.tensor_id,
@@ -998,7 +1048,10 @@ impl CompactedSegmentWriter {
         };
         self.advance_stage(target_sec)?;
         let len = bytes.len() as u64;
-        self.writer.write_all(bytes)?;
+        self.writer
+            .as_mut()
+            .expect("CompactedSegmentWriter active")
+            .write_all(bytes)?;
         self.table.blocks.push(SegBlockEntry {
             step_id,
             tensor_id,
@@ -1015,7 +1068,8 @@ impl CompactedSegmentWriter {
 
     pub(crate) fn copy_small(&mut self, src: &File, entry: &SegSmallEntry) -> Result<()> {
         self.advance_stage(SEC_SMALL)?;
-        copy_file_slice(src, entry.file_offset, entry.total_len, &mut self.writer, &mut self.scratch)?;
+        let w = self.writer.as_mut().expect("CompactedSegmentWriter active");
+        copy_file_slice(src, entry.file_offset, entry.total_len, w, &mut self.scratch)?;
         self.table.smalls.push(SegSmallEntry {
             step_id: entry.step_id,
             name: entry.name.clone(),
@@ -1026,11 +1080,62 @@ impl CompactedSegmentWriter {
         Ok(())
     }
 
+    pub(crate) fn copy_file_range(
+        &mut self,
+        target_sec: usize,
+        src: &File,
+        src_offset: u64,
+        len: u64,
+    ) -> Result<u64> {
+        self.advance_stage(target_sec)?;
+        let out_off = self.cursor;
+        let w = self.writer.as_mut().expect("CompactedSegmentWriter active");
+        copy_file_slice(src, src_offset, len, w, &mut self.scratch)?;
+        self.cursor += len;
+        Ok(out_off)
+    }
+
+    pub(crate) fn push_summary_entry(&mut self, entry: SegSummaryEntry) {
+        self.table.summaries.push(entry);
+    }
+
+    pub(crate) fn push_block_entry(&mut self, entry: SegBlockEntry) {
+        self.table.blocks.push(entry);
+    }
+
+    pub(crate) fn push_view_entry(&mut self, entry: SegViewEntry) {
+        self.table.views.push(entry);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn push_small_entry(&mut self, entry: SegSmallEntry) {
+        self.table.smalls.push(entry);
+    }
+
+    pub(crate) fn write_small_bytes(&mut self, step_id: u64, name: String, bytes: &[u8]) -> Result<()> {
+        self.advance_stage(SEC_SMALL)?;
+        let len = bytes.len() as u64;
+        self.writer
+            .as_mut()
+            .expect("CompactedSegmentWriter active")
+            .write_all(bytes)?;
+        self.table.smalls.push(SegSmallEntry {
+            step_id,
+            name,
+            file_offset: self.cursor,
+            total_len: len,
+        });
+        self.cursor += len;
+        Ok(())
+    }
+
     pub(crate) fn finish(
         mut self,
         first_step: u64,
         last_step: u64,
         step_count: u32,
+        batch_id: u64,
+        tier_state: SegmentTierState,
     ) -> Result<(SegmentMeta, SegmentReader)> {
         self.advance_stage(SEC_SMALL)?;
         self.table.section_spans[SEC_SMALL] = (self.sec_start, self.cursor - self.sec_start);
@@ -1043,22 +1148,23 @@ impl CompactedSegmentWriter {
             .smalls
             .sort_by(|a, b| a.step_id.cmp(&b.step_id).then_with(|| a.name.cmp(&b.name)));
 
+        let mut writer = self.writer.take().expect("CompactedSegmentWriter active");
         let file_len = write_index_and_footer(
-            &mut self.writer,
+            &mut writer,
             &self.table,
             self.segment_id,
             self.cursor,
             first_step,
             last_step,
         )?;
-        let inner = self
-            .writer
+        let inner = writer
             .into_inner()
             .map_err(|e| ChronosError::Io(e.into_error()))?;
         inner.sync_all()?;
         drop(inner);
 
         fs::rename(&self.tmp_path, &self.seg_path)?;
+        self.finished = true;
         sync_dir(&self.dir);
 
         let n_records = (self.table.summaries.len()
@@ -1067,6 +1173,8 @@ impl CompactedSegmentWriter {
             + self.table.smalls.len()) as u64;
         let meta = SegmentMeta {
             segment_id: self.segment_id,
+            tier_state,
+            batch_id,
             first_step,
             last_step,
             step_count,
@@ -1080,9 +1188,9 @@ impl CompactedSegmentWriter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum StreamSectionStage {
-    View = 1,
-    Weights = 2,
-    Optimizer = 3,
+    Weights = 1,
+    Optimizer = 2,
+    View = 3,
     Small = 4,
 }
 
@@ -1097,13 +1205,23 @@ pub struct StreamingSegmentWriter {
     step_id: u64,
     seg_path: PathBuf,
     tmp_path: PathBuf,
-    writer: BufWriter<File>,
+    writer: Option<BufWriter<File>>,
     table: SegmentIndexTable,
     reserved_summary_slots: usize,
     summary_reserved_bytes: u64,
     cursor: u64,
     stage: StreamSectionStage,
     sec_start: u64,
+    finished: bool,
+}
+
+impl Drop for StreamingSegmentWriter {
+    fn drop(&mut self) {
+        drop(self.writer.take());
+        if !self.finished {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 impl StreamingSegmentWriter {
@@ -1130,9 +1248,9 @@ impl StreamingSegmentWriter {
         let writer = BufWriter::with_capacity(STREAM_WRITER_BUF_BYTES, file);
         let mut table = SegmentIndexTable::default();
         table.section_spans[SEC_SUMMARY] = (0, summary_reserved_bytes);
-        table.section_spans[SEC_VIEW] = (summary_reserved_bytes, 0);
         table.section_spans[SEC_WEIGHTS] = (summary_reserved_bytes, 0);
         table.section_spans[SEC_OPTIMIZER] = (summary_reserved_bytes, 0);
+        table.section_spans[SEC_VIEW] = (summary_reserved_bytes, 0);
         table.section_spans[SEC_SMALL] = (summary_reserved_bytes, 0);
 
         Ok(Self {
@@ -1141,13 +1259,14 @@ impl StreamingSegmentWriter {
             step_id,
             seg_path,
             tmp_path,
-            writer,
+            writer: Some(writer),
             table,
             reserved_summary_slots: n_summary_slots,
             summary_reserved_bytes,
             cursor: summary_reserved_bytes,
-            stage: StreamSectionStage::View,
+            stage: StreamSectionStage::Weights,
             sec_start: summary_reserved_bytes,
+            finished: false,
         })
     }
 
@@ -1162,9 +1281,9 @@ impl StreamingSegmentWriter {
             let cur_idx = self.stage as usize;
             self.table.section_spans[cur_idx] = (self.sec_start, self.cursor - self.sec_start);
             self.stage = match self.stage {
-                StreamSectionStage::View => StreamSectionStage::Weights,
                 StreamSectionStage::Weights => StreamSectionStage::Optimizer,
-                StreamSectionStage::Optimizer => StreamSectionStage::Small,
+                StreamSectionStage::Optimizer => StreamSectionStage::View,
+                StreamSectionStage::View => StreamSectionStage::Small,
                 StreamSectionStage::Small => break,
             };
             self.sec_start = self.cursor;
@@ -1172,11 +1291,14 @@ impl StreamingSegmentWriter {
         Ok(())
     }
 
-    /// Streams one `CKVW` record into Section 1 (`VIEW`).
+    /// Streams one `CKVW` record into Section 3 (`VIEW`).
     pub fn write_view(&mut self, tensor_id: u32, ref_step_id: u64, bytes: &[u8]) -> Result<()> {
         self.advance_stage(StreamSectionStage::View)?;
         let len = bytes.len() as u64;
-        self.writer.write_all(bytes)?;
+        self.writer
+            .as_mut()
+            .expect("StreamingSegmentWriter active")
+            .write_all(bytes)?;
         self.table.views.push(SegViewEntry {
             step_id: self.step_id,
             tensor_id,
@@ -1188,7 +1310,7 @@ impl StreamingSegmentWriter {
         Ok(())
     }
 
-    /// Streams one `CKBK` weight-class (`Master`, `Derived`, `Buffer`) record into Section 2 (`WEIGHTS`).
+    /// Streams one `CKBK` weight-class (`Master`, `Derived`, `Buffer`) record into Section 1 (`WEIGHTS`).
     pub fn write_weight_block(
         &mut self,
         tensor_id: u32,
@@ -1205,7 +1327,10 @@ impl StreamingSegmentWriter {
         }
         self.advance_stage(StreamSectionStage::Weights)?;
         let len = bytes.len() as u64;
-        self.writer.write_all(bytes)?;
+        self.writer
+            .as_mut()
+            .expect("StreamingSegmentWriter active")
+            .write_all(bytes)?;
         self.table.blocks.push(SegBlockEntry {
             step_id: self.step_id,
             tensor_id,
@@ -1220,7 +1345,7 @@ impl StreamingSegmentWriter {
         Ok(())
     }
 
-    /// Streams one `CKBK` optimizer-class (`M`, `V`) record into Section 3 (`OPTIMIZER`).
+    /// Streams one `CKBK` optimizer-class (`M`, `V`) record into Section 2 (`OPTIMIZER`).
     pub fn write_optimizer_block(
         &mut self,
         tensor_id: u32,
@@ -1237,7 +1362,10 @@ impl StreamingSegmentWriter {
         }
         self.advance_stage(StreamSectionStage::Optimizer)?;
         let len = bytes.len() as u64;
-        self.writer.write_all(bytes)?;
+        self.writer
+            .as_mut()
+            .expect("StreamingSegmentWriter active")
+            .write_all(bytes)?;
         self.table.blocks.push(SegBlockEntry {
             step_id: self.step_id,
             tensor_id,
@@ -1256,7 +1384,10 @@ impl StreamingSegmentWriter {
     pub fn write_small(&mut self, name: String, bytes: &[u8]) -> Result<()> {
         self.advance_stage(StreamSectionStage::Small)?;
         let len = bytes.len() as u64;
-        self.writer.write_all(bytes)?;
+        self.writer
+            .as_mut()
+            .expect("StreamingSegmentWriter active")
+            .write_all(bytes)?;
         self.table.smalls.push(SegSmallEntry {
             step_id: self.step_id,
             name,
@@ -1268,7 +1399,19 @@ impl StreamingSegmentWriter {
     }
 
     /// Finalizes `SegmentIndexTable`, `CKSG` footer, backfills Section 0 (`SUMMARY`), syncs, and atomically renames.
-    pub fn finish(mut self, mut summaries: Vec<(u32, Vec<u8>)>) -> Result<(SegmentMeta, SegmentReader)> {
+    pub fn finish(
+        self,
+        summaries: Vec<(u32, Vec<u8>)>,
+    ) -> Result<(SegmentMeta, SegmentReader)> {
+        self.finish_with_batch(summaries, 0)
+    }
+
+    /// Finalizes `StreamingSegmentWriter` tagging the output `SegmentMeta` with `batch_id`.
+    pub fn finish_with_batch(
+        mut self,
+        mut summaries: Vec<(u32, Vec<u8>)>,
+        batch_id: u64,
+    ) -> Result<(SegmentMeta, SegmentReader)> {
         if summaries.len() != self.reserved_summary_slots {
             return Err(ChronosError::InvalidState(format!(
                 "StreamingSegmentWriter summary count {} != reserved {}",
@@ -1319,7 +1462,7 @@ impl StreamingSegmentWriter {
         }
         let index_crc = crc32c(&comp_index);
         let footer = SegmentFooter {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: 0,
             segment_id: self.segment_id,
             index_offset: self.cursor,
@@ -1330,13 +1473,13 @@ impl StreamingSegmentWriter {
             last_step: self.step_id,
             footer_crc: 0,
         };
-        self.writer.write_all(&comp_index)?;
-        self.writer.write_all(&footer.encode())?;
-        self.writer.flush()?;
+        let mut writer = self.writer.take().expect("StreamingSegmentWriter active");
+        writer.write_all(&comp_index)?;
+        writer.write_all(&footer.encode())?;
+        writer.flush()?;
         let file_len = self.cursor + comp_index.len() as u64 + SEG_FOOTER_LEN_V2 as u64;
 
-        let inner = self
-            .writer
+        let inner = writer
             .into_inner()
             .map_err(|e| ChronosError::Io(e.into_error()))?;
         if !summary_buf.is_empty() {
@@ -1346,6 +1489,7 @@ impl StreamingSegmentWriter {
         drop(inner);
 
         fs::rename(&self.tmp_path, &self.seg_path)?;
+        self.finished = true;
         sync_dir(&self.dir);
 
         let n_records = (self.table.summaries.len()
@@ -1354,6 +1498,8 @@ impl StreamingSegmentWriter {
             + self.table.smalls.len()) as u64;
         let meta = SegmentMeta {
             segment_id: self.segment_id,
+            tier_state: SegmentTierState::Full,
+            batch_id,
             first_step: self.step_id,
             last_step: self.step_id,
             step_count: 1,
@@ -1383,7 +1529,8 @@ pub struct SegmentReader {
 }
 
 impl SegmentReader {
-    /// Strictly opens and validates a unified segment file (`US-03`, `US-06`).
+    /// Strictly opens and validates a unified segment file in a single `64 KiB` tail `pread`
+    /// whenever `SegmentFooter` + compressed `SegmentIndexTable` fit in `64 KiB` (`US-03`, `US-06`).
     pub fn open(path: &Path, expected_segment_id: u32) -> Result<Self> {
         let file = File::open(path)?;
         let file_len = file.metadata()?.len();
@@ -1391,9 +1538,12 @@ impl SegmentReader {
             return Err(ChronosError::TruncatedInput);
         }
 
+        let tail_len = usize::try_from(file_len.min(65_536)).unwrap_or(65_536);
+        let tail_off = file_len - tail_len as u64;
+        let tail_buf = read_exact_at(&file, tail_off, tail_len)?;
+
         let footer_off = file_len - SEG_FOOTER_LEN_V2 as u64;
-        let footer_bytes = read_exact_at(&file, footer_off, SEG_FOOTER_LEN_V2)?;
-        let footer = SegmentFooter::decode(&footer_bytes)?;
+        let footer = SegmentFooter::decode(&tail_buf[tail_len - SEG_FOOTER_LEN_V2..])?;
         if footer.segment_id != expected_segment_id {
             return Err(ChronosError::CorruptBlock(format!(
                 "SegmentFooter segment_id {} != expected {expected_segment_id}",
@@ -1416,8 +1566,16 @@ impl SegmentReader {
         let raw_len_usize = usize::try_from(footer.index_raw_len)
             .map_err(|_| ChronosError::CorruptBlock("index_raw_len overflows usize".to_string()))?;
 
-        let comp_bytes = read_exact_at(&file, footer.index_offset, comp_len_usize)?;
-        let actual_icrc = crc32c(&comp_bytes);
+        let owned_comp_fallback;
+        let comp_bytes: &[u8] = if footer.index_offset >= tail_off {
+            let rel_start = (footer.index_offset - tail_off) as usize;
+            let rel_end = rel_start + comp_len_usize;
+            &tail_buf[rel_start..rel_end]
+        } else {
+            owned_comp_fallback = read_exact_at(&file, footer.index_offset, comp_len_usize)?;
+            &owned_comp_fallback
+        };
+        let actual_icrc = crc32c(comp_bytes);
         if actual_icrc != footer.index_crc {
             return Err(ChronosError::CrcMismatch {
                 context: "SegmentIndexTable",
@@ -1426,7 +1584,7 @@ impl SegmentReader {
             });
         }
 
-        let dec = zstd::stream::Decoder::new(Cursor::new(&comp_bytes))
+        let dec = zstd::stream::Decoder::new(Cursor::new(comp_bytes))
             .map_err(|e| ChronosError::CodecError(e.to_string()))?;
         let mut raw_bytes = Vec::with_capacity(raw_len_usize.min(STREAM_PREALLOC_CAP));
         dec.take(footer.index_raw_len.saturating_add(1))
@@ -1600,7 +1758,7 @@ mod tests {
     #[test]
     fn segment_footer_and_index_table_nonzero_roundtrip() {
         let footer = SegmentFooter {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: 0,
             segment_id: 7,
             index_offset: 123_456,
@@ -1622,7 +1780,7 @@ mod tests {
         assert_eq!(fdec.last_step, 115);
 
         let table = SegmentIndexTable {
-            section_spans: [(0, 356), (356, 512), (868, 1024), (1892, 2048), (3940, 200)],
+            section_spans: [(0, 356), (356, 1024), (1380, 2048), (3428, 512), (3940, 200)],
             summaries: vec![SegSummaryEntry {
                 step_id: 100,
                 tensor_id: 1,
@@ -1633,7 +1791,7 @@ mod tests {
                 step_id: 100,
                 tensor_id: 1,
                 ref_step_id: u64::MAX,
-                file_offset: 356,
+                file_offset: 3428,
                 total_len: 512,
             }],
             blocks: vec![
@@ -1644,7 +1802,7 @@ mod tests {
                     pred_mode: PredMode::SubPrev,
                     chain_depth: 3,
                     ref_step_id: 99,
-                    file_offset: 868,
+                    file_offset: 356,
                     total_len: 1024,
                 },
                 SegBlockEntry {
@@ -1654,7 +1812,7 @@ mod tests {
                     pred_mode: PredMode::None,
                     chain_depth: 0,
                     ref_step_id: 0,
-                    file_offset: 1892,
+                    file_offset: 1380,
                     total_len: 2048,
                 },
             ],
@@ -1691,7 +1849,7 @@ mod tests {
 
         // Block placed in wrong section (M in WEIGHTS span) rejected
         table.summaries.clear();
-        table.section_spans = [(0, 0), (0, 0), (0, 100), (100, 0), (100, 0)];
+        table.section_spans = [(0, 0), (0, 100), (100, 0), (100, 0), (100, 0)];
         table.blocks.push(SegBlockEntry {
             step_id: 0,
             tensor_id: 0,
@@ -1710,7 +1868,7 @@ mod tests {
 
         // Footer bit flip -> CrcMismatch
         let footer = SegmentFooter {
-            version: WIRE_VERSION_V2,
+            version: WIRE_VERSION_V3,
             flags: 0,
             segment_id: 1,
             index_offset: 0,

@@ -8,7 +8,7 @@
 [![Python CI](https://github.com/Rick-Sanchez-C/chronosdb/actions/workflows/python.yml/badge.svg)](https://github.com/Rick-Sanchez-C/chronosdb/actions/workflows/python.yml)
 [![Security](https://github.com/Rick-Sanchez-C/chronosdb/actions/workflows/security.yml/badge.svg)](https://github.com/Rick-Sanchez-C/chronosdb/actions/workflows/security.yml)
 
-Lossless checkpoint & controlled-lossy weight view binary storage engine (`CKMF`/`CKSG`/`CKCM`/`CKBK`/`CKVW`/`CKSU`/`CKSM`) for ML training, implemented in Rust with Python bindings via PyO3/Maturin.
+Lossless checkpoint & controlled-lossy weight view binary storage engine (`CKMF`/`CKSG`/`CKCM`/`CKBK`/`CKVW`/`CKSU`/`CKSM`, Wire Format v3) for ML training, implemented in Rust with Python bindings via PyO3/Maturin.
 
 **[Documentation (Wiki)](https://github.com/Rick-Sanchez-C/chronosdb/wiki)** · **[Quickstart](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Quickstart)** · **[Integrations](#ecosystem-integrations)** · **[Python API](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Python-API-Reference)** · **[Benchmarks](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Benchmarks)** · **[PyPI](https://pypi.org/project/chronosdb/)** · **[crates.io](https://crates.io/crates/chronosdb-core)**
 
@@ -80,38 +80,36 @@ with tempfile.TemporaryDirectory() as tmpdir:
         print(f"Verified {report.n_steps} step(s), {report.verified_blocks} block(s)")
 ```
 
-See the [Wiki Quickstart](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Quickstart) for PyTorch `bfloat16`, async checkpointing, slicing, longitudinal trajectories, and crash recovery examples.
+See the [Wiki Quickstart](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Quickstart) for PyTorch `bfloat16`, async checkpointing, post-training Skip-Tree optimization, slicing, longitudinal trajectories, and crash recovery examples.
 
 ---
 
 ## Features
 
-- **Bit-exact checkpoint series (`SeriesStore`):** Temporal delta encoding (`SUB_PREV` / `SUB_KEYFRAME`), `ROTL1_BYTEPLANES` / `BYTEPLANES` + `zstd` compression, and exact `DERIVED_RNE` representation (`fp32 -> bf16`/`fp16` with sparse exceptions).
-- **Unified segment storage & WAL recovery:** Append-only WAL (`wal.log`), multi-section segment files (`sNNNNNN.seg`), schema registry (`manifest.bin`), CRC32C + `xxh3_64` integrity checks, and crash recovery via `SeriesStore.open_recover(...)`.
+- **Wire Format v3 & 4-stream SIMD/BMI2 `Huff0` plane codec (`SeriesStore`):** Temporal delta encoding (`SUB_PREV` / `SUB_KEYFRAME`), `ROTL1_BYTEPLANES` / `BYTEPLANES` + canonical 4-stream `Huff0` / `zstd` / `RleZero` / `ConstByte` plane compression, and exact `DERIVED_RNE` representation (`fp32 -> bf16`/`fp16` with sparse exceptions).
+- **Post-training variable-length Skip-Tree optimizer (`optimize_chains` & `ingest_offline_series`):** Exact 3D-Pareto interval DP + Kneedle selection (`auto_knee | min_storage | fast_restore`) with `SEC_SUMMARY` candidate pruning, adaptive stratified sampling, raw block reuse, and bounded-RAM Tensor-Major Bélády materialization (`64 MiB` chunk-striping for `> 256 MiB` tensors).
+- **Synchronized delta batches & O(1) zero-rebase auto-prune (`delta_batch_steps`, `auto_prune_keep_steps`):** Optional online package isolation with `CKSU`-guided early batch reset and instant O(1) `unlink` tiering of expired batches to lightweight `AnalyticsOnly` segments while preserving `SEC_SUMMARY` forensics.
+- **Unified segment storage & WAL recovery:** Single-pass `C3` segments (`sNNNNNN.seg`), append-only WAL (`wal.log`), schema registry (`manifest.bin`), CRC32C + `xxh3_64` integrity checks, and crash recovery via `SeriesStore.open_recover(...)`.
 - **Two-phase async snapshot ingestion:** `ingest_step_async(...)` / `wait_async()` and `flush()` to overlap training compute with checkpoint serialization and disk writes.
-- **Selective & streaming reads:**
-  - Full checkpoint restore (`read_step`)
-  - Weight-only reads (`read_weights`) and element-range slicing (`read_tensor_slice`)
-  - Single-tensor longitudinal trajectories (`read_tensor_trajectory`)
-  - Streaming checkpoint averaging / EMA (`average_steps`) and retention pruning (`prune_steps`)
-- **Controlled-lossy weight views & O(1) summaries:** Optional quantized weight views (`ViewConfig` / `read_view`) and per-tensor exact `f64` statistics + `v_hist` histograms (`TensorSummary` / `read_summary`).
-- **Lightweight observability:** Lock-free atomic store metrics exposed via `store.metrics()` (`StoreMetrics`) for logging to W&B, TensorBoard, Prometheus, or OpenTelemetry.
+- **Selective & batched-syscall reads:** Single-`pread64` `64 KiB` metadata probes and contiguous per-node batch `pread64` prefetching across `read_step`, `read_weights`, `read_tensor_slice`, `read_tensor_trajectory`, streaming `average_steps`, and `prune_steps`.
+- **Controlled-lossy weight views & O(1) summaries:** Optional quantized weight views (`ViewConfig` / `read_view`) and per-tensor exact `f64` statistics + `v_hist` histograms (`TensorSummary` / `read_summary`), plus lock-free `store.metrics()` (`StoreMetrics`).
 
 ---
 
-## Headline Benchmarks (GCP Suite B1–B8)
+## Headline Benchmarks (GCP Suite B1–B8, v0.2.0 Wire v3)
 
-Evaluated across `31` full `Qwen2.5-3B` WSD training snapshots (`1.359 TB` raw) plus `OLMoE-1B-7B` and `AdamW8bit` workloads on GCP (`g2-standard-32` L4 GPU & `c2d-standard-32` 8× NVMe RAID 0), with `59/59` runs verified bit-exact / SHA-256 / crash-safe:
+Evaluated across `31` full `Qwen2.5-3B` WSD training snapshots (`1.359 TB` raw) plus `OLMoE-1B-7B` and `AdamW8bit` workloads on GCP (`g2-standard-32` L4 GPU & `c2d-standard-32` 8× NVMe RAID 0), comparing online **`ChronosDB`** and post-training **`ChronosDB_SkipTree_PostTraining`** (`optimize_chains(preset="auto_knee")`) against `ZipNN`, `ZipNN_Delta` (`arXiv:2411.05239`), `TensorStore (Zarr v3)`, `PyTorch DCP`, `Safetensors`, `Mergekit`, and `Lance` (`80 / 80` trials `PASS`):
 
-| Benchmark | Workload | ChronosDB Result | Comparison |
+| Benchmark | Workload | ChronosDB v0.2.0 Result | Head-to-Head Comparison |
 | :--- | :--- | :--- | :--- |
-| **B3 (Live GPU Ingest)** | `43.20 GB` snapshot during active training | **`1.53 s`** GPU stall, `0.00%` tok/s drop, **`40.60 s`** `fdatasync`, **`10.57 GB`** NVMe write | `1.53×` lower stall & `2.69×` faster `fdatasync` than `PyTorch_DCP_Async`; `4.09×` less NVMe write |
-| **B4 (Lossless Compression)** | `31` WSD steps (`1.359 TB` raw) | **`906.86 GB`** (`1.498×` ratio) in `25.9 min` | `1.40×` faster & smaller than `ZipNN`; `1.76×` faster than `Zarr v3` |
-| **B5 (Forensic Query)** | `31`-step $L_2$-norm trajectory (`CKSU`) | **`56.1 ms`** P50 (`17.1 MB` read, `0.002×` read amp) | Avoids scanning `7–10 GB` of tensor blocks across steps |
-| **B7 (Checkpoint Averaging)** | `10`-step cooldown EMA (`67.94 GB`) | **`40.45 s`** (`1.679 GB/s`, bit-exact `fp64` RNE) | Faster than `Mergekit_Linear_Lazy` (`45.07 s`) & `torch.load` mmap (`54.94 s`) |
-| **B8 (Quantized + Crash)** | `AdamW8bit` (`65.32 GB`) + `SIGKILL` recovery | **`1.661×`** compression, SHA-256 bit-exact, `open_recover` pass | `1.26×` smaller on-disk than `ZipNN` (`39.32 GB` vs `49.60 GB`) |
+| **B3 (Live GPU Ingest)** | `43.20 GB` snapshot during active training | **`1.61 s`** GPU stall, `0.00%` tok/s drop, **`39.25 s`** `fdatasync`, **`10.42 GB`** NVMe write | `1.41×` lower stall & `2.78×` faster `fdatasync` than `PyTorch_DCP_Async` (`1.83%` drop); `4.15×` less NVMe write |
+| **B4 (Lossless Compression)** | `31` WSD steps (`1.359 TB` raw) | **`901.18 GB`** (`1.508×`) online in `24.7 min`; **`906.81 GB`** (`1.498×`) Skip-Tree | `79.8 GB` smaller & `2.41×` faster encode than `ZipNN_Delta` (`980.99 GB`, `59.5 min`); `190 GB` smaller than `ZipNN` |
+| **B1-CPU (Cold Restore)** | `43.83 GB` full state (`step_300` cold RAM) | **`11.31 s`** (`3.874 GB/s`, `0.711×` read amp) with `SkipTree_PostTraining` (`22.56 s` online) | **`2.00×` faster** than online chain; faster than `TensorStore_Zarr3` (`13.82 s`), `2.44×` faster than `PyTorch_DCP` (`27.63 s`), **`40.8×` faster than `ZipNN_Delta`** (`461.46 s`) |
+| **B5 (Forensic Query)** | `31`-step $L_2$-norm trajectory (`8.39 GB`) | **`56.0 ms`** (`CKSU` index) · **`5.58 s`** (`1.504 GB/s` full Skip-Tree trajectory) | Full decode beats `Safetensors_Iterative` (`5.76 s`), `TensorStore_Zarr3_4D` (`7.30 s`), and `Lance` (`25.64 s`) |
+| **B7 (Checkpoint Averaging)** | `10`-step cooldown EMA (`67.94 GB`) | **`39.61 s`** (`1.715 GB/s`, bit-exact `fp64` RNE) with `SkipTree_PostTraining` | #1 fastest engine, beating `Mergekit_Linear_Lazy` (`43.72 s`), `Custom_SafeOpen_FP32` (`50.04 s`), and `torch.load` mmap (`53.50 s`) |
+| **B8 (Quantized + Crash)** | `AdamW8bit` (`65.32 GB`) + `SIGKILL` recovery | **`38.54 GB`** (`1.695×`) online, SHA-256 bit-exact, `open_recover` pass | Tighter compression than both `ZipNN_Delta` (`39.99 GB`, `1.633×`) and `ZipNN` (`49.59 GB`, `1.317×`) |
 
-See the full [Benchmarks Report](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Benchmarks) and [When to Use ChronosDB](https://github.com/Rick-Sanchez-C/chronosdb/wiki/When-to-Use-ChronosDB) for trade-offs (including cold-read latency vs. uncompressed `safetensors` `mmap`).
+See the full [Benchmarks Report](https://github.com/Rick-Sanchez-C/chronosdb/wiki/Benchmarks) and [When to Use ChronosDB](https://github.com/Rick-Sanchez-C/chronosdb/wiki/When-to-Use-ChronosDB) for complete tables and architectural trade-offs.
 
 ---
 

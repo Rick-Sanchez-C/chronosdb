@@ -1,6 +1,6 @@
-# Lifecycle: Pruning, Checkpoint Averaging & Safetensors I/O
+# Lifecycle: Pruning, Auto-Prune, Skip-Tree Optimization & Checkpoint Averaging
 
-ChronosDB manages the entire checkpoint lifecycle—from **reclaiming disk space safely**, to **streaming checkpoint averaging (EMA)**, to **lossless `.safetensors` import/export**.
+ChronosDB manages the entire checkpoint lifecycle—from **O(1) online auto-pruning (`AnalyticsOnly` tiering)** and **arbitrary milestone rebasing (`prune_steps`)**, to **post-training Skip-Tree delta reorganization (`optimize_chains` / `ingest_offline_series`)**, **streaming checkpoint averaging (EMA)**, and **lossless `.safetensors` import/export**.
 
 ---
 
@@ -28,7 +28,70 @@ with SeriesStore.open("/nvme/run.cdb") as store:
 ```
 
 > [!NOTE]
-> In benchmark **B6-GC**, pruning `24` of `31` steps (`906.86 GB` total) reclaimed **`687.76 GB`** while rebasing `3,133` delta blocks (`187.49 GB` rewritten in `256.5 s`), passing full bit-exact verification on all `7` kept checkpoints. Schedule `prune_steps` between training stages or offline rather than inside latency-critical training steps.
+> In benchmark **B6-GC** (Wire v3), pruning `24` of `31` steps reclaimed **`689.22 GB`** in **`215.9 s`** on `ChronosDB_SkipTree_PostTraining` (`rebased_blocks = 3,551`, `186.38 GB` rewritten) and **`685.66 GB`** in **`240.8 s`** on online `ChronosDB_Prune` (`rebased_blocks = 2,468`, `184.32 GB` rewritten), passing full bit-exact verification on all `7` kept checkpoints. Schedule `prune_steps` between training stages or offline rather than inside latency-critical training steps—or use `auto_prune_keep_steps` below for O(1) online rolling retention.
+
+---
+
+## 1.5 Online O(1) Zero-Rebase Auto-Prune (`auto_prune_keep_steps`)
+
+For long training runs where you only need to restore from the most recent $K$ checkpoints—while **retaining lightweight `CKSU` (`TensorSummary`) and optional `CKVW` (`ViewUnit`) analytics across the entire training history**—enable `auto_prune_keep_steps` (disabled by default; never enabled in storage benchmarks):
+
+```python
+from chronosdb import SeriesStore
+
+with SeriesStore.create(
+    "/nvme/train.cdb",
+    delta_batch_steps=16,          # Synchronized batch isolation (default 16)
+    early_batch_reset=True,        # CKSU-guided regime-break reset (default True)
+    auto_prune_keep_steps=32,      # Keep >= 32 most recent Full restorable steps
+    auto_prune_keep_views=False,   # False = keep CKSU summaries (~KB); True = keep CKSU + CKVW views
+) as store:
+    ...
+    print("Restorable Full steps:", store.step_ids)
+    print("Full + historical AnalyticsOnly steps:", store.analytics_step_ids)
+    all_summaries = store.read_summary()  # Queries full run history in milliseconds!
+```
+
+### Why Auto-Prune Is O(1) (`rebased_blocks == 0`)
+Because every batch of `delta_batch_steps` opens with a **100% Keyframe barrier** and never references earlier batches, once at least `auto_prune_keep_steps` newer `Full` steps exist after a closed batch `b_old`, ChronosDB consolidates `b_old`'s `SEC_SUMMARY` (and `SEC_VIEW` when `auto_prune_keep_views=True`) into a tiny `AnalyticsOnly` segment, garbage-collects orphaned `TensorSchema` entries, atomically rotates `manifest.bin`, and `unlink`s the multi-GB `Full` `.seg` files with **zero tensor decompression or delta rebasing**.
+
+> [!WARNING]
+> **Choosing `delta_batch_steps` with `auto_prune_keep_steps`:** Auto-prune reclaims disk space at whole-batch granularity (`delta_batch_steps = B`), meaning up to `auto_prune_keep_steps + B - 1` `Full` steps may reside on disk before a batch closes and unlinks. Avoid setting `delta_batch_steps < 4` to force finer deletion granularity: values `< 4` trigger `ChronosConfigWarning` (`delta_batch_steps_too_small`), force `33%–100%` keyframes on every tensor, and multiply NVMe writes and `fsync` stalls. Use `delta_batch_steps = 8..32`.
+
+> [!TIP]
+> In distributed training (`DCP`, `FSDP2`, `Megatron-Core`), either pass `store_kwargs={"early_batch_reset": False, ...}` for strict rank lockstep, or leave `early_batch_reset=True`—`list_dcp_steps`, `ChronosFSDP2Checkpointer.steps()`, `list_megatron_steps`, and `resolve_step_id(..., "latest")` automatically compute the **intersection** of restorable `step_ids` across all rank stores (`include_analytics_only=True` lists historical analytics steps).
+
+---
+
+## 1.6 Post-Training Variable-Length Skip-Tree Optimization (`optimize_chains` & `ingest_offline_series`)
+
+Online training uses fixed-bound `delta_batch_steps` packages for predictable RAM and zero-rebase pruning. Once training finishes—or when archiving already-exported `.safetensors` checkpoints—ChronosDB can reorganize delta topologies into **per-tensor variable-length dyadic Skip-Trees** (`PredMode::SubPrev` `j-1` + `PredMode::SubKeyframe` jumps `{j-2, j-4, j-8, j-16}`):
+
+1. **O(1) `SEC_SUMMARY` Jump Pruning & Adaptive Stratified Sampling (`8 -> 16` stripes):** Prunes jumps across gradient/regime spikes, samples deterministic `splitmix64` chunks across tensor stripes (handling fused GQA `qkv_proj` / `gate_up_proj` layouts without bias), and calibrates separate `beta_KF` and `beta_Delta` factors against on-disk blocks.
+2. **Exact 3D-Pareto Interval DP + Kneedle Selection:** Solves non-crossing ordered tree intervals (`W_max <= 64`, `D_max <= 16`) with a 3D Pareto frontier `(cost, MaxAllowedR, height)` enforcing hard per-step read amplification (`R_u <= max_read_amplification * K_u`) and depth caps with Bellman optimality, selecting the knee on the normalized convex hull (`preset="auto_knee" | "min_storage" | "fast_restore"`).
+3. **Bounded-RAM Tensor-Major Bélády Materialization:** Holds only active ancestors (`rem_uses > 0`) of **one tensor at a time**, horizontally stripes giant tensors (`> 256 MiB` in `64 MiB` stripes), reuses raw on-disk blocks via 80-byte `BlockHeader` patching when parents match, and writes 100% step-contiguous segments through an LRU-bounded (`<= 32` FDs) bucket writer pool.
+
+```python
+from chronosdb import SeriesStore
+
+# A) Optimize an existing SeriesStore in place (preserves AnalyticsOnly history, views & summaries)
+with SeriesStore.open("/nvme/train.cdb") as store:
+    opt_rep = store.optimize_chains(
+        preset="auto_knee",            # "auto_knee" | "min_storage" | "fast_restore"
+        max_epoch_steps=32,
+        max_depth=16,
+        max_read_amplification=3.0,
+    )
+    print(f"Optimized {opt_rep.optimized_steps} steps: {opt_rep.bytes_before} -> {opt_rep.bytes_after} B")
+
+# B) Batch-ingest a directory of .safetensors files (or sharded HF checkpoint-* dirs) via Rust pread
+offline_store, rep = SeriesStore.ingest_offline_series(
+    "/nvme/archived_run.cdb",
+    "/nvme/exported_safetensors_dir/",
+    preset="auto_knee",
+)
+offline_store.close()
+```
 
 ---
 
@@ -64,7 +127,7 @@ with SeriesStore.open("/nvme/run.cdb") as store:
 ```
 
 > [!TIP]
-> In benchmark **B7** (averaging 10 `Qwen2.5-3B` cooldown checkpoints = `67.94 GB` logical), `ChronosDB_Streaming` finished in **`40.45 s` (`1.679 GB/s`)**—faster than `Mergekit_Linear_Lazy` (`45.07 s`), `Custom_SafeOpen_FP32` (`51.73 s`), and `PyTorch_Load_Mmap` (`54.94 s`), while achieving bit-exact `fp64` RNE accuracy.
+> In benchmark **B7** (averaging 10 `Qwen2.5-3B` cooldown checkpoints = `67.94 GB` logical), `ChronosDB_SkipTree_PostTraining` finished in **`39.61 s` (`1.715 GB/s`)** (`48.44 s` on unoptimized online `ChronosDB_Streaming`)—faster than `Mergekit_Linear_Lazy` (`43.72 s`), `Custom_SafeOpen_FP32` (`50.04 s`), and `PyTorch_Load_Mmap` (`53.50 s`), while achieving bit-exact `fp64` RNE accuracy.
 
 For distributed multi-rank runs, use [`ChronosFSDP2Checkpointer.average_distributed_steps`](Integration-FSDP2) or [`average_steps_to_hf`](Integration-Hugging-Face) for sharded Hugging Face exports.
 
@@ -83,9 +146,9 @@ from chronosdb.io_safetensors import (
 )
 
 with SeriesStore.create("/tmp/from_st.cdb") as store:
-    # Ingest a single .safetensors file or an entire sharded directory
+    # Ingest a single .safetensors file or a directory of per-step .safetensors files
     ingest_safetensors_file(store, step_id=1, path="/models/model.safetensors")
-    ingest_safetensors_dir(store, step_id=2, directory="/models/sharded_ckpt/")
+    ingest_safetensors_dir(store, "/models/per_step_ckpts/")
 
     # Export weights (master/derived/buffer) back to a standalone .safetensors file
     export_step_to_safetensors(store, step_id=2, out_path="/tmp/exported_step2.safetensors")

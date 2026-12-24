@@ -13,14 +13,14 @@ use crate::segment::{
     SegmentReader, SEC_OPTIMIZER, SEC_SMALL, SEC_SUMMARY, SEC_VIEW, SEC_WEIGHTS,
 };
 use crate::summary::TensorSummary;
-use crate::types::{DType, DerivedRule, PredMode, TensorClass};
+use crate::types::{DType, DerivedRule, PredMode, SegmentTierState, TensorClass};
 use crate::view::decode_view_unit;
 use crate::wal::{scan_wal, WAL_FILENAME};
 use crate::wire::SmallRecord;
 
 use super::forest::{
-    materialize_derived_chunk_bytes, materialize_derived_slice_bytes, TargetBinding,
-    TensorForestPlan,
+    materialize_derived_chunk_into, materialize_derived_slice_bytes, NodeBatchSpan, TargetBinding,
+    TensorForestPlan, FOREST_BATCH_PREFETCH_BUDGET_BYTES,
 };
 use super::{
     SeriesState, SeriesStore, StepData, StepLoc, StorageBreakdown, TensorInput, VerifyReport,
@@ -37,15 +37,26 @@ impl SeriesState {
         crate::segment::read_exact_at(file, offset, len_usize)
     }
 
+    pub(super) fn missing_restorable_step_err(&self, step_id: u64) -> ChronosError {
+        if self.analytics_only_locs.contains_key(&step_id) {
+            ChronosError::InvalidState(format!(
+                "step {step_id} has been auto-pruned to analytics-only tier (exact weights and optimizer blocks removed)"
+            ))
+        } else {
+            ChronosError::InvalidState(format!("step {step_id} not found in series"))
+        }
+    }
+
     pub(super) fn get_block_entry(
         &self,
         step_id: u64,
         tensor_id: u32,
         tensor_class: TensorClass,
     ) -> Result<(&SegBlockEntry, StepLoc)> {
-        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
-            ChronosError::InvalidState(format!("step {step_id} not found in series"))
-        })?;
+        let loc = *self
+            .step_to_loc
+            .get(&step_id)
+            .ok_or_else(|| self.missing_restorable_step_err(step_id))?;
         match loc {
             StepLoc::Segment(seg_id) => {
                 let seg = self.segments.get(&seg_id).ok_or_else(|| {
@@ -95,9 +106,10 @@ impl SeriesState {
     }
 
     pub(super) fn step_blocks(&self, step_id: u64) -> Result<(Vec<SegBlockEntry>, StepLoc)> {
-        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
-            ChronosError::InvalidState(format!("step {step_id} not found in series"))
-        })?;
+        let loc = *self
+            .step_to_loc
+            .get(&step_id)
+            .ok_or_else(|| self.missing_restorable_step_err(step_id))?;
         match loc {
             StepLoc::Segment(seg_id) => {
                 let seg = self.segments.get(&seg_id).ok_or_else(|| {
@@ -115,9 +127,10 @@ impl SeriesState {
     }
 
     pub(super) fn step_smalls(&self, step_id: u64) -> Result<(Vec<SegSmallEntry>, StepLoc)> {
-        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
-            ChronosError::InvalidState(format!("step {step_id} not found in series"))
-        })?;
+        let loc = *self
+            .step_to_loc
+            .get(&step_id)
+            .ok_or_else(|| self.missing_restorable_step_err(step_id))?;
         match loc {
             StepLoc::Segment(seg_id) => {
                 let seg = self.segments.get(&seg_id).ok_or_else(|| {
@@ -134,78 +147,132 @@ impl SeriesState {
         }
     }
 
-    pub(super) fn step_summaries(&self, step_id: u64) -> Result<(Vec<SegSummaryEntry>, StepLoc)> {
-        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
-            ChronosError::InvalidState(format!("step {step_id} not found in series"))
-        })?;
-        match loc {
-            StepLoc::Segment(seg_id) => {
-                let seg = self.segments.get(&seg_id).ok_or_else(|| {
-                    ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
-                })?;
-                Ok((seg.step_summaries(step_id).into_iter().cloned().collect(), loc))
-            }
-            StepLoc::Wal => {
-                let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
-                    ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
-                })?;
-                Ok((wstep.summaries.clone(), loc))
-            }
+    /// Resolves `CKSU` summary entries across both restorable `Full`/WAL steps and tiered `AnalyticsOnly` batches.
+    pub(super) fn step_summaries_any(
+        &self,
+        step_id: u64,
+    ) -> Result<(Vec<SegSummaryEntry>, StepLoc)> {
+        if let Some(&loc) = self.step_to_loc.get(&step_id) {
+            return match loc {
+                StepLoc::Segment(seg_id) => {
+                    let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                    })?;
+                    Ok((seg.step_summaries(step_id).into_iter().cloned().collect(), loc))
+                }
+                StepLoc::Wal => {
+                    let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
+                    })?;
+                    Ok((wstep.summaries.clone(), loc))
+                }
+            };
         }
+        if let Some(&seg_opt) = self.analytics_only_locs.get(&step_id) {
+            return match seg_opt {
+                Some(seg_id) => {
+                    let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                    })?;
+                    Ok((
+                        seg.step_summaries(step_id).into_iter().cloned().collect(),
+                        StepLoc::Segment(seg_id),
+                    ))
+                }
+                None => Ok((Vec::new(), StepLoc::Wal)),
+            };
+        }
+        Err(ChronosError::InvalidState(format!(
+            "step {step_id} not found in series"
+        )))
     }
 
-    pub(super) fn step_views(&self, step_id: u64) -> Result<(Vec<SegViewEntry>, StepLoc)> {
-        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
-            ChronosError::InvalidState(format!("step {step_id} not found in series"))
-        })?;
-        match loc {
-            StepLoc::Segment(seg_id) => {
-                let seg = self.segments.get(&seg_id).ok_or_else(|| {
-                    ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
-                })?;
-                Ok((seg.step_views(step_id).into_iter().cloned().collect(), loc))
-            }
-            StepLoc::Wal => {
-                let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
-                    ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
-                })?;
-                Ok((wstep.views.clone(), loc))
-            }
+    /// Resolves `CKVW` view entries across both restorable `Full`/WAL steps and tiered `AnalyticsOnly` batches.
+    pub(super) fn step_views_any(&self, step_id: u64) -> Result<(Vec<SegViewEntry>, StepLoc)> {
+        if let Some(&loc) = self.step_to_loc.get(&step_id) {
+            return match loc {
+                StepLoc::Segment(seg_id) => {
+                    let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                    })?;
+                    Ok((seg.step_views(step_id).into_iter().cloned().collect(), loc))
+                }
+                StepLoc::Wal => {
+                    let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
+                    })?;
+                    Ok((wstep.views.clone(), loc))
+                }
+            };
         }
+        if let Some(&seg_opt) = self.analytics_only_locs.get(&step_id) {
+            if self.analytics_step_had_stripped_views(step_id) {
+                return Err(ChronosError::InvalidState(format!(
+                    "step {step_id} views were removed during auto-prune (auto_prune_keep_views=false)"
+                )));
+            }
+            return match seg_opt {
+                Some(seg_id) => {
+                    let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                    })?;
+                    let entries: Vec<SegViewEntry> =
+                        seg.step_views(step_id).into_iter().cloned().collect();
+                    Ok((entries, StepLoc::Segment(seg_id)))
+                }
+                None => Ok((Vec::new(), StepLoc::Wal)),
+            };
+        }
+        Err(ChronosError::InvalidState(format!(
+            "step {step_id} not found in series"
+        )))
     }
 
     pub(super) fn get_view_entry(&self, step_id: u64, tensor_id: u32) -> Result<(&SegViewEntry, StepLoc)> {
-        let loc = *self.step_to_loc.get(&step_id).ok_or_else(|| {
-            ChronosError::InvalidState(format!("step {step_id} not found in series"))
-        })?;
-        match loc {
-            StepLoc::Segment(seg_id) => {
-                let seg = self.segments.get(&seg_id).ok_or_else(|| {
-                    ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
-                })?;
-                let entry = seg.find_view(step_id, tensor_id).ok_or_else(|| {
-                    ChronosError::CorruptBlock(format!(
-                        "ViewUnit (step={step_id}, tensor_id={tensor_id}) missing in segment {seg_id}"
-                    ))
-                })?;
-                Ok((entry, loc))
-            }
-            StepLoc::Wal => {
-                let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
-                    ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
-                })?;
-                let entry = wstep
-                    .views
-                    .iter()
-                    .find(|v| v.step_id == step_id && v.tensor_id == tensor_id)
-                    .ok_or_else(|| {
+        if let Some(&loc) = self.step_to_loc.get(&step_id) {
+            return match loc {
+                StepLoc::Segment(seg_id) => {
+                    let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+                    })?;
+                    let entry = seg.find_view(step_id, tensor_id).ok_or_else(|| {
                         ChronosError::CorruptBlock(format!(
-                            "ViewUnit (step={step_id}, tensor_id={tensor_id}) missing in WAL"
+                            "ViewUnit (step={step_id}, tensor_id={tensor_id}) missing in segment {seg_id}"
                         ))
                     })?;
-                Ok((entry, loc))
-            }
+                    Ok((entry, loc))
+                }
+                StepLoc::Wal => {
+                    let wstep = self.wal_steps.get(&step_id).ok_or_else(|| {
+                        ChronosError::InvalidState(format!("step {step_id} missing from WAL index"))
+                    })?;
+                    let entry = wstep
+                        .views
+                        .iter()
+                        .find(|v| v.step_id == step_id && v.tensor_id == tensor_id)
+                        .ok_or_else(|| {
+                            ChronosError::CorruptBlock(format!(
+                                "ViewUnit (step={step_id}, tensor_id={tensor_id}) missing in WAL"
+                            ))
+                        })?;
+                    Ok((entry, loc))
+                }
+            };
         }
+        if let Some(&Some(seg_id)) = self.analytics_only_locs.get(&step_id) {
+            let seg = self.segments.get(&seg_id).ok_or_else(|| {
+                ChronosError::InvalidState(format!("missing SegmentReader {seg_id}"))
+            })?;
+            let entry = seg.find_view(step_id, tensor_id).ok_or_else(|| {
+                ChronosError::CorruptBlock(format!(
+                    "ViewUnit (step={step_id}, tensor_id={tensor_id}) missing in AnalyticsOnly segment {seg_id}"
+                ))
+            })?;
+            return Ok((entry, StepLoc::Segment(seg_id)));
+        }
+        Err(ChronosError::InvalidState(format!(
+            "step {step_id} not found in series"
+        )))
     }
 
     pub(super) fn read_and_validate_block(
@@ -686,54 +753,61 @@ impl SeriesState {
                     }
                 }
 
-                let decode_one = |&(c_idx, c_start, c_end): &(usize, u64, u64)| -> Result<Vec<u8>> {
-                    let slice_start = elem_start.max(c_start);
-                    let slice_end = elem_end.min(c_end);
-                    let mut piece: Option<Vec<u8>> = None;
-                    chunked.decode_chunk_forest(c_idx, None, |tb, raw_buf| {
-                        let part = match tb {
-                            TargetBinding::Direct { .. } => {
-                                let local_start =
-                                    usize::try_from(slice_start - c_start).unwrap() * elem_size;
-                                let local_end =
-                                    usize::try_from(slice_end - c_start).unwrap() * elem_size;
-                                raw_buf[local_start..local_end].to_vec()
-                            }
-                            TargetBinding::DerivedRne { parsed, .. } => {
-                                materialize_derived_slice_bytes(
-                                    raw_buf,
-                                    c_start,
-                                    slice_start,
-                                    slice_end,
-                                    parsed,
-                                )
-                            }
-                        };
-                        piece = Some(part);
-                        Ok(())
-                    })?;
-                    piece.ok_or_else(|| {
-                        ChronosError::CorruptBlock("missing target binding in forest slice".to_string())
-                    })
-                };
-
-                let pieces: Vec<Vec<u8>> = if selected_chunks.len() > 1 {
-                    selected_chunks
-                        .par_iter()
-                        .map(decode_one)
-                        .collect::<Result<Vec<_>>>()?
-                } else {
-                    selected_chunks
-                        .iter()
-                        .map(decode_one)
-                        .collect::<Result<Vec<_>>>()?
-                };
-
+                let batch_chunks = chunked.adaptive_batch_chunks(FOREST_BATCH_PREFETCH_BUDGET_BYTES);
                 let mut out = Vec::with_capacity(slice_bytes);
-                for part in pieces {
-                    out.extend_from_slice(&part);
+                for sel_batch in selected_chunks.chunks(batch_chunks) {
+                    let b_first_c = sel_batch.first().unwrap().0;
+                    let b_end_c = sel_batch.last().unwrap().0 + 1;
+                    let node_spans = chunked.prefetch_batch_spans(b_first_c, b_end_c)?;
+                    let decode_one = |&(c_idx, c_start, c_end): &(usize, u64, u64)| -> Result<Vec<u8>> {
+                        let slice_start = elem_start.max(c_start);
+                        let slice_end = elem_end.min(c_end);
+                        let mut piece: Option<Vec<u8>> = None;
+                        chunked.decode_chunk_forest_from_spans(c_idx, &node_spans, None, |tb, raw_buf| {
+                            let part = match tb {
+                                TargetBinding::Direct { .. } => {
+                                    let local_start =
+                                        usize::try_from(slice_start - c_start).unwrap() * elem_size;
+                                    let local_end =
+                                        usize::try_from(slice_end - c_start).unwrap() * elem_size;
+                                    raw_buf[local_start..local_end].to_vec()
+                                }
+                                TargetBinding::DerivedRne { parsed, .. } => {
+                                    materialize_derived_slice_bytes(
+                                        raw_buf,
+                                        c_start,
+                                        slice_start,
+                                        slice_end,
+                                        parsed,
+                                    )
+                                }
+                            };
+                            piece = Some(part);
+                            Ok(())
+                        })?;
+                        piece.ok_or_else(|| {
+                            ChronosError::CorruptBlock(
+                                "missing target binding in forest slice".to_string(),
+                            )
+                        })
+                    };
+
+                    let pieces: Vec<Vec<u8>> = if sel_batch.len() > 1 {
+                        sel_batch
+                            .par_iter()
+                            .map(decode_one)
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        sel_batch
+                            .iter()
+                            .map(decode_one)
+                            .collect::<Result<Vec<_>>>()?
+                    };
+                    for part in pieces {
+                        out.extend_from_slice(&part);
+                    }
                 }
-        self.metrics.add_blocks_decoded(nodes.len() as u64);
+                self.metrics.add_blocks_decoded(nodes.len() as u64);
                 Ok((dtype, shape.clone(), out))
             }
         }
@@ -910,106 +984,167 @@ impl SeriesState {
                     }
                 }
 
+                type SelectedChunkSpec = (usize, u64, u64, usize, usize);
                 type ChunkSliceParts = (Vec<u8>, Vec<(usize, usize)>);
-                let decode_chunk = |&(c_idx, c_start, c_end, first_iv, end_iv): &(
-                    usize,
-                    u64,
-                    u64,
-                    usize,
-                    usize,
-                )|
-                 -> Result<ChunkSliceParts> {
-                    let mut total_chunk_bytes = 0usize;
-                    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(end_iv - first_iv);
-                    for (iv_idx, &(iv_s, iv_e)) in intervals[first_iv..end_iv]
-                        .iter()
-                        .enumerate()
-                        .map(|(rel, iv)| (first_iv + rel, iv))
-                    {
-                        let s0 = iv_s.max(c_start);
-                        let s1 = iv_e.min(c_end);
-                        if s0 >= s1 {
-                            continue;
-                        }
-                        let span_bytes = usize::try_from(s1 - s0)
-                            .ok()
-                            .and_then(|e| e.checked_mul(elem_size))
-                            .ok_or_else(|| {
-                                ChronosError::CorruptBlock("N-D chunk span overflow".to_string())
-                            })?;
-                        let dst_byte_off = iv_out_offsets[iv_idx]
-                            + usize::try_from(s0 - iv_s).map_err(|_| {
-                                ChronosError::CorruptBlock("N-D interval offset overflow".to_string())
-                            })? * elem_size;
-                        spans.push((dst_byte_off, span_bytes));
-                        total_chunk_bytes = total_chunk_bytes.checked_add(span_bytes).ok_or_else(|| {
-                            ChronosError::CorruptBlock("N-D chunk byte sum overflow".to_string())
-                        })?;
-                    }
-                    let mut chunk_buf = Vec::with_capacity(total_chunk_bytes);
-                    let mut hit_target = false;
-                    chunked.decode_chunk_forest(c_idx, None, |tb, raw_buf| {
-                        hit_target = true;
-                        for &(iv_s, iv_e) in &intervals[first_iv..end_iv] {
-                            let s0 = iv_s.max(c_start);
-                            let s1 = iv_e.min(c_end);
-                            if s0 >= s1 {
-                                continue;
-                            }
-                            match tb {
-                                TargetBinding::Direct { .. } => {
-                                    let local_start =
-                                        usize::try_from(s0 - c_start).unwrap() * elem_size;
-                                    let local_end =
-                                        usize::try_from(s1 - c_start).unwrap() * elem_size;
-                                    chunk_buf.extend_from_slice(&raw_buf[local_start..local_end]);
-                                }
-                                TargetBinding::DerivedRne { parsed, .. } => {
-                                    let part = materialize_derived_slice_bytes(
-                                        raw_buf, c_start, s0, s1, parsed,
-                                    );
-                                    chunk_buf.extend_from_slice(&part);
-                                }
-                            }
-                        }
-                        Ok(())
-                    })?;
-                    if !hit_target {
-                        return Err(ChronosError::CorruptBlock(
-                            "missing target binding in forest N-D slice".to_string(),
-                        ));
-                    }
-                    if chunk_buf.len() != total_chunk_bytes {
-                        return Err(ChronosError::CorruptBlock(format!(
-                            "N-D chunk slice decoded {} bytes != expected {total_chunk_bytes}",
-                            chunk_buf.len()
-                        )));
-                    }
-                    Ok((chunk_buf, spans))
-                };
 
-                let all_chunks: Vec<ChunkSliceParts> = if selected_chunks.len() > 1 {
-                    selected_chunks
-                        .par_iter()
-                        .map(decode_chunk)
-                        .collect::<Result<Vec<_>>>()?
-                } else {
-                    selected_chunks
-                        .iter()
-                        .map(decode_chunk)
-                        .collect::<Result<Vec<_>>>()?
-                };
+                // Group selected chunks into contiguous chunk runs (each capped to `batch_chunks`)
+                // so contiguous spans execute 1 `pread64` per node while sparse N-D selections
+                // skip unselected gaps on disk.
+                let batch_chunks = chunked.adaptive_batch_chunks(FOREST_BATCH_PREFETCH_BUDGET_BYTES);
+                let mut contig_runs: Vec<&[SelectedChunkSpec]> = Vec::new();
+                let mut r_start = 0usize;
+                while r_start < selected_chunks.len() {
+                    let mut r_end = r_start + 1;
+                    while r_end < selected_chunks.len()
+                        && (r_end - r_start) < batch_chunks
+                        && selected_chunks[r_end].0 == selected_chunks[r_end - 1].0 + 1
+                    {
+                        r_end += 1;
+                    }
+                    contig_runs.push(&selected_chunks[r_start..r_end]);
+                    r_start = r_end;
+                }
 
                 let mut out = vec![0u8; out_bytes];
                 let mut total_copied = 0usize;
-                for (chunk_buf, spans) in all_chunks {
-                    let mut pos = 0usize;
-                    for (dst_off, span_len) in spans {
-                        out[dst_off..dst_off + span_len]
-                            .copy_from_slice(&chunk_buf[pos..pos + span_len]);
-                        pos += span_len;
-                        total_copied += span_len;
+                let mut run_cursor = 0usize;
+                while run_cursor < contig_runs.len() {
+                    let mut sb_end = run_cursor;
+                    let mut sb_chunks = 0usize;
+                    while sb_end < contig_runs.len()
+                        && (sb_chunks == 0 || sb_chunks + contig_runs[sb_end].len() <= batch_chunks)
+                    {
+                        sb_chunks += contig_runs[sb_end].len();
+                        sb_end += 1;
                     }
+                    let sb_runs = &contig_runs[run_cursor..sb_end];
+                    let mut sb_spans: Vec<Vec<NodeBatchSpan>> = Vec::with_capacity(sb_runs.len());
+                    let mut sb_items: Vec<(usize, &SelectedChunkSpec)> =
+                        Vec::with_capacity(sb_chunks);
+                    for (local_run_idx, run) in sb_runs.iter().enumerate() {
+                        let first_c = run.first().unwrap().0;
+                        let end_c = run.last().unwrap().0 + 1;
+                        sb_spans.push(chunked.prefetch_batch_spans(first_c, end_c)?);
+                        for item in *run {
+                            sb_items.push((local_run_idx, item));
+                        }
+                    }
+
+                    let decode_chunk =
+                        |&(local_run_idx, &(c_idx, c_start, c_end, first_iv, end_iv)): &(
+                            usize,
+                            &SelectedChunkSpec,
+                        )|
+                         -> Result<ChunkSliceParts> {
+                            let node_spans = &sb_spans[local_run_idx];
+                            let mut total_chunk_bytes = 0usize;
+                            let mut spans: Vec<(usize, usize)> =
+                                Vec::with_capacity(end_iv - first_iv);
+                            for (iv_idx, &(iv_s, iv_e)) in intervals[first_iv..end_iv]
+                                .iter()
+                                .enumerate()
+                                .map(|(rel, iv)| (first_iv + rel, iv))
+                            {
+                                let s0 = iv_s.max(c_start);
+                                let s1 = iv_e.min(c_end);
+                                if s0 >= s1 {
+                                    continue;
+                                }
+                                let span_bytes = usize::try_from(s1 - s0)
+                                    .ok()
+                                    .and_then(|e| e.checked_mul(elem_size))
+                                    .ok_or_else(|| {
+                                        ChronosError::CorruptBlock(
+                                            "N-D chunk span overflow".to_string(),
+                                        )
+                                    })?;
+                                let dst_byte_off = iv_out_offsets[iv_idx]
+                                    + usize::try_from(s0 - iv_s).map_err(|_| {
+                                        ChronosError::CorruptBlock(
+                                            "N-D interval offset overflow".to_string(),
+                                        )
+                                    })? * elem_size;
+                                spans.push((dst_byte_off, span_bytes));
+                                total_chunk_bytes =
+                                    total_chunk_bytes.checked_add(span_bytes).ok_or_else(|| {
+                                        ChronosError::CorruptBlock(
+                                            "N-D chunk byte sum overflow".to_string(),
+                                        )
+                                    })?;
+                            }
+                            let mut chunk_buf = Vec::with_capacity(total_chunk_bytes);
+                            let mut hit_target = false;
+                            chunked.decode_chunk_forest_from_spans(
+                                c_idx,
+                                node_spans,
+                                None,
+                                |tb, raw_buf| {
+                                    hit_target = true;
+                                    for &(iv_s, iv_e) in &intervals[first_iv..end_iv] {
+                                        let s0 = iv_s.max(c_start);
+                                        let s1 = iv_e.min(c_end);
+                                        if s0 >= s1 {
+                                            continue;
+                                        }
+                                        match tb {
+                                            TargetBinding::Direct { .. } => {
+                                                let local_start =
+                                                    usize::try_from(s0 - c_start).unwrap()
+                                                        * elem_size;
+                                                let local_end =
+                                                    usize::try_from(s1 - c_start).unwrap()
+                                                        * elem_size;
+                                                chunk_buf.extend_from_slice(
+                                                    &raw_buf[local_start..local_end],
+                                                );
+                                            }
+                                            TargetBinding::DerivedRne { parsed, .. } => {
+                                                let part = materialize_derived_slice_bytes(
+                                                    raw_buf, c_start, s0, s1, parsed,
+                                                );
+                                                chunk_buf.extend_from_slice(&part);
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                            if !hit_target {
+                                return Err(ChronosError::CorruptBlock(
+                                    "missing target binding in forest N-D slice".to_string(),
+                                ));
+                            }
+                            if chunk_buf.len() != total_chunk_bytes {
+                                return Err(ChronosError::CorruptBlock(format!(
+                                    "N-D chunk slice decoded {} bytes != expected {total_chunk_bytes}",
+                                    chunk_buf.len()
+                                )));
+                            }
+                            Ok((chunk_buf, spans))
+                        };
+
+                    let batch_parts: Vec<ChunkSliceParts> = if sb_items.len() > 1 {
+                        sb_items
+                            .par_iter()
+                            .map(decode_chunk)
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        sb_items
+                            .iter()
+                            .map(decode_chunk)
+                            .collect::<Result<Vec<_>>>()?
+                    };
+
+                    for (chunk_buf, spans) in batch_parts {
+                        let mut pos = 0usize;
+                        for (dst_off, span_len) in spans {
+                            out[dst_off..dst_off + span_len]
+                                .copy_from_slice(&chunk_buf[pos..pos + span_len]);
+                            pos += span_len;
+                            total_copied += span_len;
+                        }
+                    }
+                    run_cursor = sb_end;
                 }
                 if total_copied != out_bytes {
                     return Err(ChronosError::CorruptBlock(format!(
@@ -1191,9 +1326,7 @@ impl SeriesStore {
                 let mut out = Vec::with_capacity(step_ids.len());
                 for &sid in step_ids {
                     if !st.step_to_loc.contains_key(&sid) {
-                        return Err(ChronosError::InvalidState(format!(
-                            "step {sid} not found in series"
-                        )));
+                        return Err(st.missing_restorable_step_err(sid));
                     }
                     out.push((sid, Vec::new()));
                 }
@@ -1329,7 +1462,7 @@ impl SeriesStore {
         })?;
         let target_steps: Vec<u64> = match step_ids {
             Some(s) => s.to_vec(),
-            None => st.step_ids(),
+            None => st.view_step_ids(),
         };
         let filter_set: Option<HashSet<&str>> =
             tensor_names.map(|names| names.iter().map(String::as_str).collect());
@@ -1338,7 +1471,7 @@ impl SeriesStore {
         let mut out = Vec::with_capacity(target_steps.len());
 
         for sid in target_steps {
-            let (views, _) = st.step_views(sid)?;
+            let (views, _) = st.step_views_any(sid)?;
             let mut step_out = Vec::new();
             for v in views {
                 let schema = st.manifest.tensor_by_id(v.tensor_id).ok_or_else(|| {
@@ -1375,7 +1508,7 @@ impl SeriesStore {
         })?;
         let target_steps: Vec<u64> = match step_ids {
             Some(s) => s.to_vec(),
-            None => st.step_ids(),
+            None => st.analytics_step_ids(),
         };
         let filter_set: Option<HashSet<&str>> =
             tensor_names.map(|names| names.iter().map(String::as_str).collect());
@@ -1383,7 +1516,7 @@ impl SeriesStore {
         let mut seg_summary_cache: HashMap<u32, (u64, Vec<u8>)> = HashMap::new();
         let mut out = Vec::with_capacity(target_steps.len());
         for sid in target_steps {
-            let (entries, loc) = st.step_summaries(sid)?;
+            let (entries, loc) = st.step_summaries_any(sid)?;
             let mut step_out = Vec::new();
             for se in entries {
                 let schema = st.manifest.tensor_by_id(se.tensor_id).ok_or_else(|| {
@@ -1508,9 +1641,7 @@ impl SeriesStore {
                 ChronosError::InvalidState("state lock poisoned".to_string())
             })?;
             if !st.step_to_loc.contains_key(&step_id) {
-                return Err(ChronosError::InvalidState(format!(
-                    "step {step_id} not found in series"
-                )));
+                return Err(st.missing_restorable_step_err(step_id));
             }
             return Ok(Vec::new());
         }
@@ -1619,7 +1750,6 @@ impl SeriesStore {
             return Ok(Vec::new());
         }
 
-        const TRAJ_PAR_BATCH_CHUNKS: usize = 32;
         let mut out = Vec::with_capacity(present.len());
         let mut idx = 0usize;
         while idx < present.len() {
@@ -1658,53 +1788,98 @@ impl SeriesStore {
                     else {
                         unreachable!();
                     };
-                    let total_bytes: usize = chunk_elem_counts
-                        .iter()
-                        .map(|&c| c as usize * dtype.byte_size())
-                        .sum();
-                    let mut run_bufs: Vec<Vec<u8>> =
-                        (0..n_targets).map(|_| Vec::with_capacity(total_bytes)).collect();
+                    let elem_size = dtype.byte_size();
                     let n_chunks = chunk_elem_counts.len();
-
-                    for batch_start in (0..n_chunks).step_by(TRAJ_PAR_BATCH_CHUNKS) {
-                        let batch_end = (batch_start + TRAJ_PAR_BATCH_CHUNKS).min(n_chunks);
-                        let decode_chunk_targets = |c_idx: usize| -> Result<Vec<Vec<u8>>> {
-                            let c_start = chunk_elem_starts[c_idx];
-                            let mut slots: Vec<Option<Vec<u8>>> = vec![None; n_targets];
-                            chunked.decode_chunk_forest(c_idx, None, |tb, raw_buf| {
-                                let piece = match tb {
-                                    TargetBinding::Direct { .. } => raw_buf.to_vec(),
-                                    TargetBinding::DerivedRne { parsed, .. } => {
-                                        materialize_derived_chunk_bytes(raw_buf, c_start, parsed)
-                                    }
-                                };
-                                slots[tb.target_idx()] = Some(piece);
-                                Ok(())
+                    let mut chunk_byte_starts = Vec::with_capacity(n_chunks + 1);
+                    let mut total_bytes = 0usize;
+                    for &c in chunk_elem_counts {
+                        chunk_byte_starts.push(total_bytes);
+                        total_bytes = total_bytes
+                            .checked_add((c as usize).saturating_mul(elem_size))
+                            .ok_or_else(|| {
+                                ChronosError::CorruptBlock(
+                                    "trajectory byte length overflow".to_string(),
+                                )
                             })?;
-                            slots
-                                .into_iter()
-                                .map(|s| {
-                                    s.ok_or_else(|| {
-                                        ChronosError::CorruptBlock(
-                                            "missing target piece in forest trajectory".to_string(),
-                                        )
-                                    })
-                                })
-                                .collect()
-                        };
-                        let batch_pieces: Vec<Vec<Vec<u8>>> = if batch_end - batch_start > 1 {
+                    }
+                    chunk_byte_starts.push(total_bytes);
+
+                    let mut run_bufs: Vec<Vec<u8>> =
+                        (0..n_targets).map(|_| vec![0u8; total_bytes]).collect();
+                    let batch_chunks =
+                        chunked.adaptive_batch_chunks(FOREST_BATCH_PREFETCH_BUDGET_BYTES);
+
+                    for batch_start in (0..n_chunks).step_by(batch_chunks) {
+                        let batch_end = (batch_start + batch_chunks).min(n_chunks);
+                        // 1) Prefetch 1 contiguous `pread64` per node on the calling thread (`0` syscalls inside Rayon).
+                        let node_spans = chunked.prefetch_batch_spans(batch_start, batch_end)?;
+
+                        // 2) Partition each target's pre-allocated output slice into disjoint per-chunk `&mut [u8]`
+                        //    slices in 100% safe Rust so Rayon threads write directly in place with zero per-chunk Vec mallocs.
+                        let batch_byte_start = chunk_byte_starts[batch_start];
+                        let batch_byte_end = chunk_byte_starts[batch_end];
+                        let mut target_tails: Vec<&mut [u8]> = run_bufs
+                            .iter_mut()
+                            .map(|buf| &mut buf[batch_byte_start..batch_byte_end])
+                            .collect();
+                        let mut per_chunk_dsts: Vec<Vec<&mut [u8]>> =
+                            Vec::with_capacity(batch_end - batch_start);
+                        for c_idx in batch_start..batch_end {
+                            let c_bytes =
+                                chunk_byte_starts[c_idx + 1] - chunk_byte_starts[c_idx];
+                            let mut dsts = Vec::with_capacity(n_targets);
+                            for tail in &mut target_tails {
+                                let (head, rest) = std::mem::take(tail).split_at_mut(c_bytes);
+                                dsts.push(head);
+                                *tail = rest;
+                            }
+                            per_chunk_dsts.push(dsts);
+                        }
+
+                        let decode_chunk_into =
+                            |(c_idx, mut dsts): (usize, Vec<&mut [u8]>)| -> Result<()> {
+                                let c_start = chunk_elem_starts[c_idx];
+                                let mut seen = vec![false; n_targets];
+                                let mut hits = 0usize;
+                                chunked.decode_chunk_forest_from_spans(
+                                    c_idx,
+                                    &node_spans,
+                                    None,
+                                    |tb, raw_buf| {
+                                        let t_idx = tb.target_idx();
+                                        let dst = &mut *dsts[t_idx];
+                                        match tb {
+                                            TargetBinding::Direct { .. } => {
+                                                dst.copy_from_slice(raw_buf);
+                                            }
+                                            TargetBinding::DerivedRne { parsed, .. } => {
+                                                materialize_derived_chunk_into(
+                                                    raw_buf, c_start, parsed, dst,
+                                                );
+                                            }
+                                        }
+                                        if !std::mem::replace(&mut seen[t_idx], true) {
+                                            hits += 1;
+                                        }
+                                        Ok(())
+                                    },
+                                )?;
+                                if hits != n_targets {
+                                    return Err(ChronosError::CorruptBlock(
+                                        "missing target piece in forest trajectory".to_string(),
+                                    ));
+                                }
+                                Ok(())
+                            };
+
+                        if batch_end - batch_start > 1 {
                             (batch_start..batch_end)
                                 .into_par_iter()
-                                .map(decode_chunk_targets)
-                                .collect::<Result<Vec<_>>>()?
+                                .zip(per_chunk_dsts.into_par_iter())
+                                .try_for_each(decode_chunk_into)?;
                         } else {
-                            (batch_start..batch_end)
-                                .map(decode_chunk_targets)
-                                .collect::<Result<Vec<_>>>()?
-                        };
-                        for chunk_slots in batch_pieces {
-                            for (t_idx, piece) in chunk_slots.into_iter().enumerate() {
-                                run_bufs[t_idx].extend_from_slice(&piece);
+                            for pair in (batch_start..batch_end).zip(per_chunk_dsts) {
+                                decode_chunk_into(pair)?;
                             }
                         }
                     }
@@ -1742,14 +1917,27 @@ impl SeriesStore {
         let mut block_memo = HashMap::new();
         let mut view_memo = HashMap::new();
 
-        // Re-validate segment footers/indices and decode every record across all steps
+        // Re-validate segment footers/indices and tier invariants across all segments
+        let tier_by_seg: HashMap<u32, SegmentTierState> = st
+            .manifest
+            .segments
+            .iter()
+            .map(|m| (m.segment_id, m.tier_state))
+            .collect();
         for (&seg_id, seg) in &st.segments {
-            let _reopened = SegmentReader::open(seg.path(), seg_id)?;
+            let reopened = SegmentReader::open(seg.path(), seg_id)?;
+            if tier_by_seg.get(&seg_id) == Some(&SegmentTierState::AnalyticsOnly)
+                && (!reopened.index().blocks.is_empty() || !reopened.index().smalls.is_empty())
+            {
+                return Err(ChronosError::CorruptBlock(format!(
+                    "AnalyticsOnly segment {seg_id} contains exact blocks or small records"
+                )));
+            }
         }
 
-        let all_steps = st.step_ids();
-        for &sid in &all_steps {
-            let (sums, sum_loc) = st.step_summaries(sid)?;
+        let all_analytics_steps = st.analytics_step_ids();
+        for &sid in &all_analytics_steps {
+            let (sums, sum_loc) = st.step_summaries_any(sid)?;
             for su in sums {
                 let raw = st.read_entry_bytes(sum_loc, su.file_offset, su.total_len)?;
                 let decoded = TensorSummary::decode(&raw)?;
@@ -1761,37 +1949,41 @@ impl SeriesStore {
                 verified_summaries += 1;
             }
 
-            let (views, _) = st.step_views(sid)?;
-            for v in views {
-                let _ = st.decode_view_cached(sid, v.tensor_id, &mut view_memo)?;
-                verified_views += 1;
-            }
-
-            let (blocks, _) = st.step_blocks(sid)?;
-            block_memo.clear();
-            for b in blocks {
-                let _ = st.decode_block_cached(sid, b.tensor_id, b.tensor_class, &mut block_memo)?;
-                verified_blocks += 1;
-            }
-            block_memo.clear();
-
-            let (smalls, small_loc) = st.step_smalls(sid)?;
-            for sm in smalls {
-                let raw = st.read_entry_bytes(small_loc, sm.file_offset, sm.total_len)?;
-                let (rec, _) = SmallRecord::decode(&raw)?;
-                if rec.step_id != sid || rec.name != sm.name {
-                    return Err(ChronosError::CorruptBlock(
-                        "SmallRecord verification mismatch".to_string(),
-                    ));
+            if let Ok((views, _)) = st.step_views_any(sid) {
+                for v in views {
+                    let _ = st.decode_view_cached(sid, v.tensor_id, &mut view_memo)?;
+                    verified_views += 1;
                 }
-                verified_smalls += 1;
+            }
+
+            if st.step_to_loc.contains_key(&sid) {
+                let (blocks, _) = st.step_blocks(sid)?;
+                block_memo.clear();
+                for b in blocks {
+                    let _ =
+                        st.decode_block_cached(sid, b.tensor_id, b.tensor_class, &mut block_memo)?;
+                    verified_blocks += 1;
+                }
+                block_memo.clear();
+
+                let (smalls, small_loc) = st.step_smalls(sid)?;
+                for sm in smalls {
+                    let raw = st.read_entry_bytes(small_loc, sm.file_offset, sm.total_len)?;
+                    let (rec, _) = SmallRecord::decode(&raw)?;
+                    if rec.step_id != sid || rec.name != sm.name {
+                        return Err(ChronosError::CorruptBlock(
+                            "SmallRecord verification mismatch".to_string(),
+                        ));
+                    }
+                    verified_smalls += 1;
+                }
             }
         }
 
         Ok(VerifyReport {
             n_segments: st.segments.len(),
             n_wal_steps: st.wal_steps.len(),
-            n_steps: all_steps.len(),
+            n_steps: all_analytics_steps.len(),
             verified_summaries,
             verified_views,
             verified_blocks,
@@ -1877,8 +2069,8 @@ impl SeriesStore {
         let _ = self.wait_until_idle();
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
-        for &sid in &st.step_ids() {
-            if let Ok((views, _)) = st.step_views(sid) {
+        for &sid in &st.view_step_ids() {
+            if let Ok((views, _)) = st.step_views_any(sid) {
                 for v in views {
                     out.push((v.step_id, v.tensor_id, v.ref_step_id));
                 }

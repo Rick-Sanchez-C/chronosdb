@@ -1,6 +1,6 @@
 # chronosdb-core
 
-Core Rust storage engine for **ChronosDB** (`CKMF` / `CKSG` / `CKCM` / `CKBK` / `CKVW` / `CKSU` / `CKSM`) — a lossless checkpoint time-series and controlled-lossy weight view binary storage engine for ML training.
+Core Rust storage engine for **ChronosDB** (`CKMF` / `CKSG` / `CKCM` / `CKBK` / `CKVW` / `CKSU` / `CKSM`, Wire Format v3) — a lossless checkpoint time-series and controlled-lossy weight view binary storage engine for ML training.
 
 [![crates.io](https://img.shields.io/crates/v/chronosdb-core.svg)](https://crates.io/crates/chronosdb-core)
 [![docs.rs](https://docs.rs/chronosdb-core/badge.svg)](https://docs.rs/chronosdb-core)
@@ -16,10 +16,11 @@ cargo add chronosdb-core
 
 ## Features
 
-- **Bit-exact checkpoint series (`SeriesStore`):** Temporal delta encoding (`PredMode::SubPrev` / `PredMode::SubKeyframe`), `ROTL1_BYTEPLANES` / `BYTEPLANES` + `zstd` compression, and exact `DERIVED_RNE` representation (`fp32 -> bf16`/`fp16` with sparse exceptions).
-- **WAL & unified segments:** Append-only `wal.log`, multi-section segment files (`sNNNNNN.seg`), schema registry (`manifest.bin`), CRC32C + `xxh3_64` checksums, and crash recovery via `SeriesStore::open_recover`.
-- **Two-phase async ingestion:** `ingest_step_async` / `ingest_step_async_shared` and `wait_async` / `flush` to overlap training compute with compression and disk writes.
-- **Selective & streaming reads:** Full restore (`read_step`), weight-only reads (`read_weights`), element-range slicing (`read_tensor_slice`), longitudinal trajectories (`read_tensor_trajectory`), streaming averaging (`average_steps`), and retention pruning (`prune_steps`).
+- **Wire Format v3 & 4-stream SIMD/BMI2 `Huff0` plane codec (`SeriesStore`):** Temporal delta encoding (`PredMode::SubPrev` / `PredMode::SubKeyframe`), `ROTL1_BYTEPLANES` / `BYTEPLANES` + canonical 4-stream `PlaneCodec::Huffman` / `Zstd` / `RleZero` / `ConstByte`, and exact `DERIVED_RNE` representation (`fp32 -> bf16`/`fp16` with sparse exceptions).
+- **Post-training variable-length Skip-Tree optimizer:** `SeriesStore::optimize_chains` and `SeriesStore::ingest_offline_series` solve optimal non-crossing Skip-Tree delta topologies via 3D-Pareto interval DP + Kneedle selection with bounded-RAM Tensor-Major Bélády materialization and `64 MiB` chunk-striping.
+- **Synchronized delta batches & O(1) zero-rebase auto-prune:** Configurable `delta_batch_steps`, `CKSU`-guided early batch reset, and O(1) `auto_prune_keep_steps` tiering expired batches into `AnalyticsOnly` segments without block rebasing.
+- **WAL & single-pass `C3` segments:** Append-only `wal.log`, single-pass `sNNNNNN.seg` segments, schema registry (`manifest.bin`), CRC32C + `xxh3_64` checksums, and crash recovery via `SeriesStore::open_recover`.
+- **Two-phase async ingestion & batched-syscall reads:** `ingest_step_async` / `ingest_step_async_shared`, single-`pread64` `64 KiB` metadata probes, and contiguous per-node batch `pread64` prefetching across `read_step`, `read_weights`, `read_tensor_slice`, `read_tensor_trajectory`, `average_steps`, and `prune_steps`.
 - **Controlled-lossy weight views & O(1) summaries:** Optional quantized weight views (`ViewConfig` / `read_view`) and per-tensor exact `f64` statistics + `v_hist` histograms (`TensorSummary` / `read_summary`).
 
 ## Quickstart

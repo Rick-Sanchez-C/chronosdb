@@ -13,7 +13,7 @@ use chronosdb_core::types::{Codec, DType, PlaneCodec, PredMode, TensorClass};
 use chronosdb_core::view::ViewConfig;
 use chronosdb_core::wire::{
     encode_standard_payload, parse_standard_payload, BlockHeader, PlaneDesc, SmallRecord,
-    BLOCK_HEADER_LEN_V2, WIRE_VERSION_V2,
+    BLOCK_HEADER_LEN_V2, WIRE_VERSION_V3,
 };
 
 fn bench_wire(c: &mut Criterion) {
@@ -33,7 +33,7 @@ fn bench_wire(c: &mut Criterion) {
         });
     }
     let header = BlockHeader {
-        version: WIRE_VERSION_V2,
+        version: WIRE_VERSION_V3,
         flags: 0,
         header_len: BLOCK_HEADER_LEN_V2,
         tensor_id: 0,
@@ -103,21 +103,6 @@ fn bench_segment_index_and_open(c: &mut Criterion) {
     }
     table.section_spans[SEC_SUMMARY] = (sum_start, off - sum_start);
 
-    let view_start = off;
-    for sid in 0..n_steps {
-        for tid in 0..n_tensors {
-            table.views.push(SegViewEntry {
-                step_id: sid,
-                tensor_id: tid,
-                ref_step_id: if sid == 0 { u64::MAX } else { sid - 1 },
-                file_offset: off,
-                total_len: 512,
-            });
-            off += 512;
-        }
-    }
-    table.section_spans[SEC_VIEW] = (view_start, off - view_start);
-
     let wts_start = off;
     for sid in 0..n_steps {
         for tid in 0..n_tensors {
@@ -153,6 +138,21 @@ fn bench_segment_index_and_open(c: &mut Criterion) {
         }
     }
     table.section_spans[SEC_OPTIMIZER] = (opt_start, off - opt_start);
+
+    let view_start = off;
+    for sid in 0..n_steps {
+        for tid in 0..n_tensors {
+            table.views.push(SegViewEntry {
+                step_id: sid,
+                tensor_id: tid,
+                ref_step_id: if sid == 0 { u64::MAX } else { sid - 1 },
+                file_offset: off,
+                total_len: 512,
+            });
+            off += 512;
+        }
+    }
+    table.section_spans[SEC_VIEW] = (view_start, off - view_start);
 
     let sml_start = off;
     for sid in 0..n_steps {
